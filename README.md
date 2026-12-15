@@ -2,9 +2,10 @@
 
 Local dictation and meeting notes for macOS, in one terminal program.
 
-- **Dictation:** hold Right Option, speak, let go. The text is pasted where your cursor is.
+- **Dictation:** hold Right Option (or your own shortcut), speak, let go. The text is pasted where
+  your cursor is.
 - **Teams calls:** when a call starts, whisp records it, transcribes it as you go, and writes
-  notes in Markdown when the call ends.
+  notes in Markdown when the call ends. Ctrl+Option+M starts and stops a recording by hand.
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Only text goes to a model,
   and only to your organization's own model access (Amazon Bedrock today; Vertex can be added).
 
@@ -45,7 +46,7 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 | Permission | Where | Used for |
 |---|---|---|
 | Microphone | asked on first use | dictation and your side of meetings |
-| Input Monitoring | Privacy & Security → Input Monitoring | the hold-to-talk key |
+| Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
 | Accessibility | Privacy & Security → Accessibility | pasting, and reading the Teams window |
 | System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in Teams calls |
 
@@ -56,7 +57,7 @@ is missing.
 
 | Command | What it does |
 |---|---|
-| `whisp` | Terminal UI (below), with the dictation hotkey and call recording running behind it |
+| `whisp` | Terminal UI (below), with the shortcuts and call recording running behind it |
 | `whisp run` | The same without the UI (headless, e.g. for a login item) |
 | `whisp run --no-meetings` | Dictation only |
 | `whisp meeting [title]` | Record a meeting now, until Ctrl+C |
@@ -102,7 +103,7 @@ it can contain meeting text, so check it before sharing any part of it.
 
 ## Terminal UI
 
-`whisp` opens a full-screen terminal UI. Keys `1`-`4` switch tabs, `q` quits.
+`whisp` opens a full-screen terminal UI. Keys `1`-`7` switch tabs, `q` quits.
 
 - **Home:** settings, current models, the last dictation (what was heard, what was pasted) and a
   live log. `m` starts or stops a manual meeting recording.
@@ -113,6 +114,17 @@ it can contain meeting text, so check it before sharing any part of it.
   with the current notes model, `o` opens, `e` opens in `$EDITOR`, `f` shows in Finder.
 - **Stats:** today, 7 days, 30 days or all time (`←` `→`): dictations, words, meetings, minutes,
   languages, and Bedrock calls, latency, tokens and estimated cost per model.
+- **Shortcuts:** the global shortcuts for dictation and for starting/stopping a meeting. Pick one
+  with `↑` `↓`, press `Enter`, then press the new shortcut. It can be a right-hand modifier on its
+  own (right option, right command, right control, right shift, fn; dictation only) or a key with
+  modifiers (`ctrl+option+m`, `cmd+shift+f5`, `f5`). `e` types it instead, `x` turns it off, `d`
+  restores the default. Changes apply at once and are saved to the config file. whisp only
+  listens, so the app in front still receives the key: pick one it does not use.
+- **Dictionary:** your personal dictionary. *Words & names* (`a` to add, comma-separated) help
+  Whisper hear them and tell the cleanup model how to spell them. *Replacements* (`r`, typed as
+  `heard = written`) fix what it still gets wrong, as whole words in any capitalisation, in
+  dictation, meeting transcripts and `whisp transcribe`. `Enter` edits, `x` removes. Changes are
+  saved to the config file and used from the next dictation, no restart needed.
 
 **About "accuracy":** there's no reference text to compare against, so whisp shows two proxies:
 *speech confidence* (Whisper's own mean token probability) and *words kept by cleanup* (how much
@@ -128,12 +140,14 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 
 ```toml
 [dictation]
-hotkey = "right_option"      # right_command, right_control, right_shift, fn
+hotkey = "right_option"      # right_command, right_control, right_shift, fn, or "ctrl+option+d"
 language = "en"
 cleanup = true               # send to the cleanup model before pasting
-words = ["Kubernetes", "Bedrock"]   # names and terms to spell right
+words = ["Kubernetes", "Bedrock"]   # your dictionary: names and terms to spell right
+replacements = { "cube control" = "kubectl" }   # heard = written, whole words, any case
 
 [meeting]
+hotkey = "ctrl+option+m"     # starts/stops a recording from any app; "" turns it off
 auto_record = true
 apps = ["com.microsoft.teams"]
 my_name = "Me"
@@ -166,7 +180,7 @@ freed after 10 idle minutes. Transcribing uses the GPU for a second or two per s
 
 ## Development
 
-`cargo test` runs anywhere; the macOS parts (hotkey, paste, call detection, Teams audio, probe)
+`cargo test` runs anywhere; the macOS parts (shortcuts, paste, call detection, Teams audio, probe)
 are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
 
 ## Releasing

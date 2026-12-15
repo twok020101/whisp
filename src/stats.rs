@@ -197,6 +197,22 @@ pub fn summarize(events: &[Event], since: Option<DateTime<Local>>, prices: &BTre
     s
 }
 
+/// Per day, oldest first, for the last `days` days ending today: (dictated words, meeting minutes).
+pub fn daily(events: &[Event], days: usize, today: chrono::NaiveDate) -> Vec<(chrono::NaiveDate, u64, u64)> {
+    let mut out: Vec<(chrono::NaiveDate, u64, u64)> =
+        (0..days).rev().map(|i| (today - chrono::Days::new(i as u64), 0, 0)).collect();
+    for e in events {
+        let day = e.at().date_naive();
+        let Some(slot) = out.iter_mut().find(|d| d.0 == day) else { continue };
+        match e {
+            Event::Dictation { words, .. } => slot.1 += u64::from(*words),
+            Event::Meeting { minutes, .. } => slot.2 += u64::from(*minutes),
+            Event::Llm { .. } => {}
+        }
+    }
+    out
+}
+
 pub fn since_days(days: i64) -> DateTime<Local> {
     Local::now() - Duration::days(days)
 }
@@ -272,5 +288,22 @@ mod tests {
         let line = serde_json::to_string(&e).unwrap();
         assert!(line.contains("\"kind\":\"llm\""));
         assert_eq!(serde_json::from_str::<Event>(&line).unwrap(), e);
+    }
+
+    #[test]
+    fn daily_counts_land_on_their_day() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 15).unwrap();
+        let at = |d: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap().and_hms_opt(10, 0, 0).unwrap().and_local_timezone(Local).unwrap();
+        let events = vec![
+            Event::Dictation { at: at(15), words: 10, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
+            Event::Dictation { at: at(14), words: 5, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
+            Event::Meeting { at: at(15), minutes: 30, words_me: 1, words_others: 1, confidence: 0.9, langs: Default::default(), notes: true },
+            Event::Dictation { at: at(1), words: 99, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
+        ];
+        let d = daily(&events, 3, today);
+        assert_eq!(d.len(), 3);
+        assert_eq!((d[2].1, d[2].2), (10, 30));
+        assert_eq!(d[1].1, 5);
+        assert_eq!(d[0].1, 0);
     }
 }

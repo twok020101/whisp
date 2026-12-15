@@ -1,5 +1,14 @@
-//! macOS integration (hotkey, paste, Teams call detection and audio, Teams window reading).
+//! macOS integration (shortcuts, paste, Teams call detection and audio, Teams window reading).
 //! Other systems get stubs, so the portable parts build and test anywhere.
+
+/// A global shortcut was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum Hit {
+    Dictation(KeyEvent),
+    /// Start or stop a meeting recording.
+    Meeting,
+}
 
 /// A change of the dictation key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,6 +10,8 @@ pub const OTHERS: &str = "Others";
 pub struct Line {
     /// Milliseconds since the recording started.
     pub at_ms: u64,
+    /// When the line's speech ends, on the same clock.
+    pub end_ms: u64,
     pub speaker: String,
     pub lang: String,
     pub text: String,
@@ -28,6 +30,16 @@ const ECHO_OVERLAP: f32 = 0.6;
 impl Transcript {
     pub fn lines(&self) -> &[Line] {
         &self.lines
+    }
+
+    pub fn lines_mut(&mut self) -> &mut [Line] {
+        &mut self.lines
+    }
+
+    /// Lines that started within the last `ms` of the newest line.
+    pub fn recent(&self, ms: u64) -> Transcript {
+        let end = self.lines.last().map(|l| l.at_ms).unwrap_or(0);
+        Transcript { lines: self.lines.iter().filter(|l| l.at_ms + ms >= end).cloned().collect() }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -145,6 +157,67 @@ pub fn replace_notes(md: &str, notes: &str) -> Option<String> {
     (transcript >= byline_end).then(|| format!("{}{}\n\n{}", &md[..byline_end], notes.trim(), &md[transcript..]))
 }
 
+/// Speaker labels in a note's transcript, in order of first appearance.
+pub fn speakers_in(md: &str) -> Vec<String> {
+    let Some((_, transcript)) = parse_note(md) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for line in transcript.lines() {
+        if let Some(who) = line_speaker(line) {
+            if !out.iter().any(|s| s == who) {
+                out.push(who.to_owned());
+            }
+        }
+    }
+    out
+}
+
+/// The speaker of a `[mm:ss] Speaker (lang): text` line.
+fn line_speaker(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('[')?;
+    let rest = &rest[rest.find("] ")? + 2..];
+    let head = &rest[..rest.find(": ")?];
+    Some(match head.rfind(" (") {
+        Some(i) if head.ends_with(')') => &head[..i],
+        _ => head,
+    })
+}
+
+/// Renames a speaker everywhere in a note: transcript lines and the notes above them.
+pub fn rename_speaker(md: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    for (i, line) in md.split_inclusive('\n').enumerate() {
+        if i == 0 {
+            out.push_str(line); // the title
+            continue;
+        }
+        if line_speaker(line) == Some(from) {
+            let start = line.find("] ").map(|i| i + 2).unwrap_or(0);
+            out.push_str(&line[..start]);
+            out.push_str(to);
+            out.push_str(&line[start + from.len()..]);
+        } else {
+            out.push_str(&replace_word(line, from, to));
+        }
+    }
+    out
+}
+
+/// Replaces `from` where it stands as a whole label (not inside "Speaker 10" for "Speaker 1").
+fn replace_word(text: &str, from: &str, to: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(from) {
+        let after = &rest[i + from.len()..];
+        let before_ok = rest[..i].chars().last().is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = after.chars().next().is_none_or(|c| !c.is_alphanumeric());
+        out.push_str(&rest[..i]);
+        out.push_str(if before_ok && after_ok { to } else { from });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 /// A file name safe on macOS: no slashes or colons, at most 80 characters.
 pub fn safe_file_name(title: &str) -> String {
     let cleaned: String = title
@@ -161,7 +234,7 @@ mod tests {
     use super::*;
 
     fn line(at: u64, who: &str, text: &str) -> Line {
-        Line { at_ms: at, speaker: who.into(), lang: "en".into(), text: text.into() }
+        Line { at_ms: at, end_ms: at + 2_000, speaker: who.into(), lang: "en".into(), text: text.into() }
     }
 
     #[test]
@@ -215,6 +288,23 @@ mod tests {
         assert!(again.contains("_2026-12-15 10:00 · 15 min · recorded by whisp_\n\n## Summary\n- said hi\n\n## Transcript"));
         assert!(!again.contains("No AI notes"));
         assert_eq!(parse_note(&again).unwrap().1, transcript);
+    }
+
+    #[test]
+    fn speakers_can_be_renamed_in_a_note() {
+        let md = note_markdown(
+            "Sync",
+            "2026-12-15 10:00",
+            5,
+            Some("## Summary\n- Speaker 1 will send the plan; Speaker 10 agreed"),
+            "[00:00] Me (en): hi\n[00:03] Speaker 1 (hi): namaste\n[00:09] Speaker 10: ok\n",
+        );
+        assert_eq!(speakers_in(&md), vec!["Me", "Speaker 1", "Speaker 10"]);
+        let renamed = rename_speaker(&md, "Speaker 1", "Rahul");
+        assert!(renamed.contains("[00:03] Rahul (hi): namaste"));
+        assert!(renamed.contains("- Rahul will send the plan; Speaker 10 agreed"));
+        assert!(renamed.contains("[00:09] Speaker 10: ok"));
+        assert!(renamed.starts_with("# Sync\n"));
     }
 
     #[test]

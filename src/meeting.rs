@@ -15,7 +15,9 @@ use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
 use crate::stt::{Options, Piece, Transcriber};
-use crate::{stats, status};
+use crate::diarize::{Diarizer, TrackFile};
+use crate::voices::{self, Voices};
+use crate::{mention, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
 /// A recording in progress. Dropping it without [`Session::stop`] still writes the note.
@@ -121,6 +123,39 @@ fn record(
         log::info!("microphone only: every line will be labelled {}", cfg.meeting.my_name);
     }
 
+    // Voices: the raw tracks go to temporary files so they can be told apart when the call ends.
+    let diarizer = if cfg.meeting.speakers && Diarizer::available(&cfg.models) {
+        match Diarizer::load(&cfg.models) {
+            Ok(d) => Some(d),
+            Err(e) => {
+                log::warn!("speakers will not be told apart: {e:#}");
+                None
+            }
+        }
+    } else {
+        if cfg.meeting.speakers {
+            log::info!("speaker models not downloaded: remote voices stay \"{OTHERS}\" (run `whisp models pull`)");
+        }
+        None
+    };
+    let tmp = crate::config::data_dir().join("tmp");
+    let mut tracks_on_disk = diarizer.as_ref().map(|_| {
+        (TrackFile::create(tmp.join(format!("{base}.app.pcm"))), TrackFile::create(tmp.join(format!("{base}.mic.pcm"))))
+    });
+    if let Some((Err(e), _) | (_, Err(e))) = &tracks_on_disk {
+        log::warn!("speakers will not be told apart: {e:#}");
+        tracks_on_disk = None;
+    }
+    let mut tracks_on_disk = tracks_on_disk.map(|(a, m)| (a.expect("checked"), m.expect("checked")));
+    let names = mention::names(&cfg.meeting.my_name, &cfg.meeting.name_heard_as);
+    let mut throttle = mention::Throttle::default();
+    let known_voices = Voices::load();
+    // Whisper spells your name right more often when it expects it.
+    let mut words = crate::dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
+    if cfg.meeting.my_name != "Me" {
+        words.push(cfg.meeting.my_name.clone());
+    }
+
     let chunk = Duration::from_secs(u64::from(cfg.meeting.chunk_seconds.max(5)));
     let mut transcript = Transcript::default();
     let mut chunk_start_ms: u64 = 0;
@@ -168,20 +203,45 @@ fn record(
 
         let mic_audio = std::mem::take(&mut pending_mic);
         let app_audio = std::mem::take(&mut pending_app);
-        let opts = Options { language: &cfg.meeting.language, words: &cfg.dictation.words, vad: true };
+        let opts = Options { language: &cfg.meeting.language, words: &words, vad: true };
         let mic_pieces = stt.transcribe(&mic_audio, &opts);
         let app_pieces = if app_audio.is_empty() { Ok(Vec::new()) } else { stt.transcribe(&app_audio, &opts) };
         for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
             conf_sum += f64::from(p.confidence) * p.text.len() as f64;
             conf_len += p.text.len() as f64;
         }
-        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name);
-        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS);
-        for line in transcript.add_chunk(mic_lines, app_lines) {
-            let text = format_line(&line);
+        if let Some((app_file, mic_file)) = tracks_on_disk.as_mut() {
+            app_file.append(&app_audio);
+            mic_file.append(&mic_audio);
+        }
+        let dict = &cfg.dictation.replacements;
+        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name, dict);
+        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
+        let added = transcript.add_chunk(mic_lines, app_lines);
+        for line in &added {
+            let text = format_line(line);
             log::info!("{text}");
             use std::io::Write;
             let _ = writeln!(live, "{text}");
+        }
+        if cfg.meeting.alert_on_name && !names.is_empty() {
+            for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name) {
+                if mention::find(&line.text, &names).is_some() && throttle.ready(Instant::now()) {
+                    // Whose voice it was, when they have been named in an earlier meeting.
+                    let who = diarizer
+                        .as_ref()
+                        .and_then(|d| {
+                            let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms)).min(app_audio.len());
+                            let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).min(app_audio.len());
+                            d.embed(&app_audio[a..b])
+                        })
+                        .and_then(|e| known_voices.identify(&e))
+                        .map(|(n, _)| n);
+                    let recent = transcript.recent(u64::from(cfg.meeting.catch_up_minutes.max(1)) * 60_000).render();
+                    alert(llm.clone(), &cfg.meeting.my_name, who, line, recent, &live_path);
+                    break;
+                }
+            }
         }
         chunk_start_ms += (len as u64) * 1000 / u64::from(WHISPER_RATE);
         if stopping {
@@ -191,6 +251,20 @@ fn record(
     drop(tracks);
 
     let minutes = started.elapsed().as_secs() / 60;
+    let mut heard_voices = std::collections::BTreeMap::new();
+    if let (Some(d), Some((app_file, mic_file))) = (&diarizer, tracks_on_disk) {
+        log::info!("telling the voices apart…");
+        let t0 = Instant::now();
+        let (label, audio) = if app_heard_anything {
+            mic_file.discard();
+            (OTHERS.to_owned(), app_file.finish())
+        } else {
+            app_file.discard();
+            (cfg.meeting.my_name.clone(), mic_file.finish())
+        };
+        heard_voices = tell_voices_apart(d, &known_voices, &mut transcript, &label, &audio, !app_heard_anything);
+        log::info!("{} voices in {:.0} s", heard_voices.len(), t0.elapsed().as_secs_f32());
+    }
     let rendered = transcript.render();
     let notes = if transcript.is_empty() {
         None
@@ -209,7 +283,7 @@ fn record(
     for l in transcript.lines() {
         *langs.entry(l.lang.clone()).or_insert(0u32) += 1;
         let n = l.text.split_whitespace().count() as u32;
-        if l.speaker == OTHERS { words_others += n } else { words_me += n }
+        if l.speaker == cfg.meeting.my_name { words_me += n } else { words_others += n }
     }
     stats::record(stats::Event::Meeting {
         at: started_wall,
@@ -224,26 +298,138 @@ fn record(
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
+    if !heard_voices.is_empty() {
+        if let Err(e) = voices::save_sidecar(&note_path, &heard_voices) {
+            log::warn!("voices of this meeting not saved: {e:#}");
+        }
+    }
     let _ = std::fs::remove_file(&live_path);
     platform::play_sound("Glass");
     log::info!("■ saved {}", note_path.display());
     Ok(note_path)
 }
 
+fn ms_index(ms: u64) -> usize {
+    (ms as usize) * WHISPER_RATE as usize / 1000
+}
+
+/// Splits the lines labelled `label` by voice, naming known voices. Returns each voice's
+/// embedding under the name used, for the note's sidecar. With `need_two`, a track with a
+/// single voice is left as it is (a recording of just you).
+fn tell_voices_apart(
+    d: &Diarizer,
+    known: &Voices,
+    transcript: &mut Transcript,
+    label: &str,
+    audio: &[f32],
+    need_two: bool,
+) -> std::collections::BTreeMap<String, Vec<f32>> {
+    let turns = d.turns(audio);
+    let clusters = d.cluster_embeddings(audio, &turns);
+    if clusters.is_empty() || (need_two && clusters.len() < 2) {
+        return Default::default();
+    }
+    let names = known.name_clusters(&clusters);
+    voices::relabel(transcript.lines_mut(), label, &turns, &names);
+    clusters.into_iter().filter_map(|(id, e)| Some((names.get(&id)?.clone(), e))).collect()
+}
+
+/// Shows a catch-up on screen, written by the model when it answers in time.
+fn alert(llm: Arc<dyn Provider>, me: &str, who: Option<String>, line: &Line, recent: String, live: &std::path::Path) {
+    let me = me.to_owned();
+    let said = format_line(line);
+    let live = live.to_owned();
+    let title = match &who {
+        Some(w) => format!("{w} said your name"),
+        None => "Your name came up in the call".to_owned(),
+    };
+    log::info!("🔔 {title}: {}", line.text);
+    std::thread::spawn(move || {
+        let body = match llm.catch_up(&recent, &me, &said) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("catch-up from the model unavailable: {e:#}");
+                format!("{said}\n\nLast lines:\n{}", mention::plain_catch_up(&recent, 8))
+            }
+        };
+        crate::platform::show_alert(&title, &body);
+        status::push_alert(title.clone(), body.clone());
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&live) {
+            use std::io::Write;
+            let _ = writeln!(f, "--- {title} ---\n{body}\n---");
+        }
+    });
+}
+
 fn take(buffer: &SharedBuffer) -> Vec<f32> {
     resample(&buffer.drain(), buffer.rate, WHISPER_RATE)
 }
 
-fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str) -> Vec<Line> {
+fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str, dict: &std::collections::BTreeMap<String, String>) -> Vec<Line> {
     match pieces {
         Ok(pieces) => pieces
             .into_iter()
-            .map(|p| Line { at_ms: offset_ms + p.start_ms, speaker: speaker.to_owned(), lang: p.lang, text: p.text })
+            .map(|p| Line {
+                at_ms: offset_ms + p.start_ms,
+                end_ms: offset_ms + p.end_ms,
+                speaker: speaker.to_owned(),
+                lang: p.lang,
+                text: crate::dictionary::apply(&p.text, dict),
+            })
             .collect(),
         Err(e) => {
             log::error!("transcribing {speaker}: {e:#}");
             Vec::new()
         }
+    }
+}
+
+/// A meeting started by hand, with the meeting shortcut or the UI's m key. One at a time, shared
+/// by both, so the shortcut can stop what the key started and the other way round.
+pub struct Manual {
+    cfg: Arc<Config>,
+    stt: Arc<Transcriber>,
+    llm: Arc<dyn Provider>,
+    session: Mutex<Option<Session>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Toggled {
+    Started(String),
+    /// Stopped: the notes are being written, and `on_saved` gets the result.
+    Stopping,
+}
+
+impl Manual {
+    pub fn new(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>) -> Self {
+        Self { cfg, stt, llm, session: Mutex::new(None) }
+    }
+
+    pub fn recording(&self) -> bool {
+        self.session.lock().map(|s| s.is_some()).unwrap_or(false)
+    }
+
+    /// Starts a recording, or stops the one in progress (writing its notes on another thread).
+    pub fn toggle(&self, on_saved: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<Toggled> {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.take() {
+            std::thread::spawn(move || on_saved(s.stop()));
+            return Ok(Toggled::Stopping);
+        }
+        if status::snapshot().meeting.is_some() {
+            anyhow::bail!("a call is already being recorded");
+        }
+        let objects = platform::call_state(&self.cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
+        let title = format!("Meeting {}", chrono::Local::now().format("%H:%M"));
+        let s = Session::start(crate::config::live_or(&self.cfg), self.stt.clone(), self.llm.clone(), title.clone(), objects)?;
+        *slot = Some(s);
+        Ok(Toggled::Started(title))
+    }
+
+    /// Stops a recording in progress and waits for its notes (when whisp quits).
+    pub fn finish(&self) -> Option<Result<PathBuf>> {
+        let s = self.session.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(s.stop())
     }
 }
 
@@ -268,7 +454,7 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         match (&mut session, state.in_call) {
             (None, true) => {
                 let title = format!("Teams call {}", chrono::Local::now().format("%H:%M"));
-                match Session::start(cfg.clone(), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
+                match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
                     Ok(s) => session = Some((s, state.process_objects)),
                     Err(e) => log::error!("could not start recording the call: {e:#}"),
                 }

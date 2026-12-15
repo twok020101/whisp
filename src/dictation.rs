@@ -12,7 +12,7 @@ use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, KeyEvent};
 use crate::stt::{self, Options, Transcriber};
-use crate::{stats, status};
+use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
 const TAP: Duration = Duration::from_millis(300);
@@ -113,7 +113,8 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                     platform::play_sound("Pop");
                 }
                 let audio = r.finish();
-                let cfg = cfg.clone();
+                // The dictionary can change in the UI while whisp runs: use what is in force now.
+                let cfg = crate::config::live_or(&cfg);
                 let stt = stt.clone();
                 let llm = llm.clone();
                 // Transcribe off the key thread so the next press is never missed.
@@ -131,17 +132,20 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
 
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
-    let opts = Options { language: &cfg.dictation.language, words: &cfg.dictation.words, vad: false };
+    let dict = &cfg.dictation.replacements;
+    let words = dictionary::vocabulary(&cfg.dictation.words, dict);
+    let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(audio, &opts)?;
-    let raw = stt::join_text(&pieces);
+    let raw = dictionary::apply(&stt::join_text(&pieces), dict);
     if raw.trim().is_empty() {
         log::info!("no speech heard");
         return Ok(());
     }
     let speech_ms = started.elapsed().as_millis();
     let (text, cleaned) = if cfg.dictation.cleanup {
-        match llm.clean(&raw, &cfg.dictation.words) {
-            Ok(t) => (t, true),
+        match llm.clean(&raw, &words) {
+            // The model may "fix" a replacement back: apply the dictionary once more.
+            Ok(t) => (dictionary::apply(&t, dict), true),
             Err(e) => {
                 log::warn!("cleanup skipped: {e:#}");
                 (raw.clone(), false)

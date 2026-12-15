@@ -14,6 +14,8 @@ pub struct ModelFile {
     pub url: String,
     /// Smallest plausible size, to catch an HTML error page saved as a model.
     pub min_bytes: u64,
+    /// A `.tar.bz2` that unpacks into a folder called `name`.
+    pub archive: bool,
 }
 
 pub fn wanted(models: &Models) -> Vec<ModelFile> {
@@ -25,6 +27,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             ),
             min_bytes: if models.whisper.contains("tiny") { 30_000_000 } else { 100_000_000 },
             name: models.whisper.clone(),
+            archive: false,
         },
         ModelFile {
             url: format!(
@@ -33,6 +36,27 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             ),
             min_bytes: 500_000,
             name: models.vad.clone(),
+            archive: false,
+        },
+        // Speaker models from sherpa-onnx's GitHub releases (Apache-2.0), for telling voices
+        // apart in meetings. Not on Hugging Face, so they download where it is blocked.
+        ModelFile {
+            url: format!(
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/{}.tar.bz2",
+                models.segmentation
+            ),
+            min_bytes: 3_000_000,
+            name: models.segmentation.clone(),
+            archive: true,
+        },
+        ModelFile {
+            url: format!(
+                "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{}",
+                models.speaker_embedding
+            ),
+            min_bytes: 5_000_000,
+            name: models.speaker_embedding.clone(),
+            archive: false,
         },
     ]
 }
@@ -48,21 +72,35 @@ pub async fn pull(models: &Models, from: Option<&Path>, force: bool) -> Result<(
             println!("✓ {} already present", file.name);
             continue;
         }
+        let fetched = if file.archive { models.dir.join(format!("{}.tar.bz2", file.name)) } else { dest.clone() };
         match from {
             Some(dir) => {
-                let src = dir.join(&file.name);
-                std::fs::copy(&src, &dest)
-                    .with_context(|| format!("copying {}", src.display()))?;
+                let src = dir.join(fetched.file_name().unwrap_or_default());
+                let src = if src.exists() { src } else { dir.join(&file.name) };
+                if src.is_dir() {
+                    copy_dir(&src, &dest)?;
+                } else {
+                    std::fs::copy(&src, &fetched).with_context(|| format!("copying {}", src.display()))?;
+                }
                 println!("✓ copied {}", file.name);
             }
-            None => download(&file, &dest).await?,
+            None => download(&file, &fetched).await?,
         }
-        let size = std::fs::metadata(&dest)?.len();
-        if size < file.min_bytes {
-            let _ = std::fs::remove_file(&dest);
-            bail!("{} is only {size} bytes; the download looks wrong", file.name);
+        if fetched.exists() {
+            let size = std::fs::metadata(&fetched)?.len();
+            if size < file.min_bytes {
+                let _ = std::fs::remove_file(&fetched);
+                bail!("{} is only {size} bytes; the download looks wrong", file.name);
+            }
+            println!("  sha256 {}", sha256_file(&fetched)?);
         }
-        println!("  sha256 {}", sha256_file(&dest)?);
+        if file.archive && fetched.exists() {
+            unpack(&fetched, &models.dir)?;
+            std::fs::remove_file(&fetched)?;
+            if !dest.is_dir() {
+                bail!("{} did not unpack into {}", fetched.display(), dest.display());
+            }
+        }
     }
     Ok(())
 }
@@ -80,8 +118,7 @@ async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
         let chunk = chunk?;
         out.write_all(&chunk)?;
         done += chunk.len() as u64;
-        if total > 0 {
-            let pct = done * 100 / total;
+        if let Some(pct) = (done * 100).checked_div(total) {
             if pct / 5 != last_pct / 5 {
                 last_pct = pct;
                 print!("\r  {pct:>3}% of {} MB", total / 1_000_000);
@@ -92,6 +129,34 @@ async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
     out.sync_all()?;
     println!();
     std::fs::rename(&part, dest)?;
+    Ok(())
+}
+
+/// Unpacks a `.tar.bz2` into `into`, refusing entries that would land outside it.
+fn unpack(archive: &Path, into: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive)?;
+    let mut tar = tar::Archive::new(bzip2::read::BzDecoder::new(file));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        if path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            bail!("{} holds an unsafe path: {}", archive.display(), path.display());
+        }
+        if !entry.unpack_in(into)? {
+            bail!("{} holds an unsafe path: {}", archive.display(), path.display());
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir(from: &Path, to: &Path) -> Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        if e.file_type()?.is_file() {
+            std::fs::copy(e.path(), to.join(e.file_name()))?;
+        }
+    }
     Ok(())
 }
 
@@ -118,6 +183,28 @@ mod tests {
         let w = wanted(&m);
         assert!(w[0].url.ends_with("/ggml-large-v3-turbo-q5_0.bin"));
         assert!(w[1].url.contains("whisper-vad"));
+        assert!(w[2].archive && w[2].url.ends_with("pyannote-segmentation-3-0.tar.bz2"));
+        assert!(w[3].url.ends_with("campplus_sv_zh_en_16k-common_advanced.onnx"));
+    }
+
+    #[test]
+    fn unpacks_a_tar_bz2() {
+        let dir = std::env::temp_dir().join(format!("whisp-tar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("m.tar.bz2");
+        {
+            let enc = bzip2::write::BzEncoder::new(std::fs::File::create(&archive).unwrap(), bzip2::Compression::fast());
+            let mut b = tar::Builder::new(enc);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(3);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "seg/model.onnx", &b"abc"[..]).unwrap();
+            b.into_inner().unwrap().finish().unwrap();
+        }
+        unpack(&archive, &dir).unwrap();
+        assert_eq!(std::fs::read(dir.join("seg/model.onnx")).unwrap(), b"abc");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

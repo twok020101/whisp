@@ -18,6 +18,15 @@ pub struct Status {
     pub meeting: Option<(String, String)>,
     pub last: Option<LastDictation>,
     pub log: VecDeque<String>,
+    /// Your name was said in a call: (who and when, catch-up), newest first.
+    pub alerts: Vec<Alert>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub title: String,
+    pub body: String,
+    pub at: std::time::Instant,
 }
 
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
@@ -45,6 +54,13 @@ pub fn set_meeting(title: Option<String>) {
 pub fn set_last_dictation(raw: &str, text: &str, speech_ms: u32, total_ms: u32) {
     let at = chrono::Local::now().format("%H:%M:%S").to_string();
     with(|s| s.last = Some(LastDictation { raw: raw.into(), text: text.into(), speech_ms, total_ms, at }));
+}
+
+pub fn push_alert(title: String, body: String) {
+    with(|s| {
+        s.alerts.insert(0, Alert { title, body, at: std::time::Instant::now() });
+        s.alerts.truncate(20);
+    });
 }
 
 pub fn push_log(line: String) {
