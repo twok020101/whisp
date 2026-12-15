@@ -1,7 +1,8 @@
 name: CI and release
 
 # One workflow, so every commit is built and tested once.
-#  - Push to main or a pull request: Linux tests + clippy, and an Apple Silicon test + build.
+#  - Push to main: Linux tests + clippy only.
+#  - Pull request or manual run: also an Apple Silicon test + build.
 #  - Push a tag like v0.1.0 (must match Cargo.toml): the same, plus an Intel build, then
 #    a GitHub release and the npm packages (whisp-cli, whisp-cli-darwin-arm64/-x64).
 # npm trusts this file by name (release.yml), so don't rename it.
@@ -33,6 +34,9 @@ jobs:
       - run: cargo clippy --locked
 
   macos:
+    # Mac runners are shared with your other repos and queue up, so a plain push to main
+    # only runs the Linux job. Pull requests, tags and manual runs build on the Mac.
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
         # Intel runners are only needed to ship a release.
