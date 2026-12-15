@@ -49,13 +49,16 @@ is missing.
 
 | Command | What it does |
 |---|---|
-| `whisp` / `whisp run` | Dictation hotkey, plus automatic recording of Teams calls |
+| `whisp` | Terminal UI (below), with the dictation hotkey and call recording running behind it |
+| `whisp run` | The same without the UI (headless, e.g. for a login item) |
 | `whisp run --no-meetings` | Dictation only |
 | `whisp meeting [title]` | Record a meeting now, until Ctrl+C |
 | `whisp transcribe file.m4a [--notes]` | Transcribe a recording (WAV, MP3, M4A, FLAC) |
 | `whisp calls` | Is Teams in a call right now, and which processes |
 | `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
 | `whisp models pull` / `list` | Download or list the speech models |
+| `whisp models bedrock [filter]` | Text models your AWS account can call |
+| `whisp stats [--days 30]` | Usage, accuracy proxies and Bedrock cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
 
@@ -90,6 +93,28 @@ It writes `~/Library/Application Support/whisp/probe/probe-teams-<time>.jsonl` a
 summary of anything that looks like captions or speaking indicators. The file stays on your Mac;
 it can contain meeting text, so check it before sharing any part of it.
 
+## Terminal UI
+
+`whisp` opens a full-screen terminal UI. Keys `1`-`4` switch tabs, `q` quits.
+
+- **Home:** settings, current models, the last dictation (what was heard, what was pasted) and a
+  live log. `m` starts or stops a manual meeting recording.
+- **Models:** every Bedrock text model and inference profile your account has, listed live.
+  `/` filters, `c` uses the selected one for cleanup, `n` for notes (saved to the config file),
+  `t` runs a speed test on your last dictation, `i` types a model ID by hand, `r` reloads.
+- **Notes:** your meeting notes, newest first, with a preview. `/` searches, `r` rewrites the notes
+  with the current notes model, `o` opens, `e` opens in `$EDITOR`, `f` shows in Finder.
+- **Stats:** today, 7 days, 30 days or all time (`←` `→`): dictations, words, meetings, minutes,
+  languages, and Bedrock calls, latency, tokens and estimated cost per model.
+
+**About "accuracy":** there's no reference text to compare against, so whisp shows two proxies:
+*speech confidence* (Whisper's own mean token probability) and *words kept by cleanup* (how much
+of what you said survived the cleanup model). High both means few corrections.
+
+**About cost:** estimated from the token counts Bedrock returns, at Anthropic list prices. Bedrock
+prices can differ by region and model; set your own in `[prices]`. Models without a price show
+"no price". The stats log (`stats.jsonl` in the data folder) holds counts and timings only, never text.
+
 ## Configuration
 
 `~/.config/whisp/config.toml` (every field is optional):
@@ -121,6 +146,10 @@ aws_region = ""              # empty uses the profile's Region
 cleanup_model = "global.anthropic.claude-haiku-5-5"
 notes_model = "global.anthropic.claude-sonnet-5-5"
 cleanup_timeout_seconds = 4  # paste the raw text if cleanup is slower
+fast_cleanup = true          # turn off thinking on Haiku 5.x for cleanup (much faster)
+
+[prices]                     # USD per million tokens, matched by part of the model ID
+"haiku-5-5" = { input = 0.10, output = 0.50 }
 ```
 
 ## Resource use

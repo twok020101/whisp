@@ -8,8 +8,11 @@ mod llm;
 mod meeting;
 mod models;
 mod platform;
+mod stats;
+mod status;
 mod stt;
 mod transcript;
+mod ui;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,7 +40,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Dictation hotkey plus automatic recording of Teams calls (the default).
+    /// The terminal UI: status, model picker, notes and stats (the default in a terminal).
+    Ui,
+    /// Dictation hotkey plus automatic recording of Teams calls, without the UI.
     Run {
         /// Don't record calls; dictation only.
         #[arg(long)]
@@ -65,6 +70,12 @@ enum Command {
     },
     /// Send one short request to each configured model to check access.
     TestLlm,
+    /// Usage so far: dictations, meetings, words, Bedrock tokens and estimated cost.
+    Stats {
+        /// Only the last N days.
+        #[arg(long)]
+        days: Option<i64>,
+    },
     /// Show what Teams is doing right now (call or not, which processes).
     Calls,
     /// Dump what the Teams window shows to Accessibility, to find captions and speaker names.
@@ -92,6 +103,11 @@ enum ModelsAction {
     },
     /// List the model files and their state.
     List,
+    /// List the text models your Bedrock account can call.
+    Bedrock {
+        /// Only models whose ID or name contains this.
+        filter: Option<String>,
+    },
 }
 
 fn runtime() -> &'static tokio::runtime::Runtime {
@@ -106,12 +122,22 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 fn main() {
-    let cli = Cli::parse();
-    let level = if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-        .format_timestamp(None)
-        .format_target(false)
-        .init();
+    let mut cli = Cli::parse();
+    if cli.command.is_none() {
+        use std::io::IsTerminal;
+        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false } });
+    }
+    if matches!(cli.command, Some(Command::Ui)) {
+        let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+        let _ = log::set_boxed_logger(Box::new(status::UiLogger { level }));
+        log::set_max_level(level);
+    } else {
+        let level = if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
+            .format_timestamp(None)
+            .format_target(false)
+            .init();
+    }
     whisper_rs::install_logging_hooks();
     if let Err(e) = real_main(cli) {
         eprintln!("whisp: {e:#}");
@@ -121,7 +147,7 @@ fn main() {
 
 fn real_main(cli: Cli) -> Result<()> {
     let cfg = Arc::new(Config::load(cli.config.as_deref())?);
-    let command = cli.command.unwrap_or(Command::Run { no_meetings: false });
+    let command = cli.command.unwrap_or(Command::Ui);
     match command {
         Command::InitConfig => {
             println!("{}", Config::write_default()?.display());
@@ -139,6 +165,33 @@ fn real_main(cli: Cli) -> Result<()> {
                 };
                 println!("{:<36} {state:>10}  {}", f.name, path.display());
             }
+            Ok(())
+        }
+        Command::Models { action: ModelsAction::Bedrock { filter } } => {
+            let llm = llm::from_config(&cfg.llm, runtime())?;
+            let f = filter.unwrap_or_default().to_lowercase();
+            for m in llm.list_models()? {
+                if f.is_empty() || format!("{} {}", m.id, m.name).to_lowercase().contains(&f) {
+                    println!("{:<60} {:<10} {}", m.id, m.kind, m.name);
+                }
+            }
+            Ok(())
+        }
+        Command::Stats { days } => {
+            let s = stats::summarize(&stats::load(), days.map(stats::since_days), &cfg.prices);
+            println!("dictations   {} ({} words, {:.1} min spoken)", s.dictations, s.dictated_words, s.dictated_audio_s / 60.0);
+            if let Some(c) = s.mean_confidence {
+                println!("confidence   {:.0}% (Whisper's own certainty)", c * 100.0);
+            }
+            if let Some(k) = s.mean_kept {
+                println!("kept         {:.0}% of spoken words survived cleanup", k * 100.0);
+            }
+            println!("meetings     {} ({} min, {} words, {} with notes)", s.meetings, s.meeting_minutes, s.meeting_words, s.meetings_with_notes);
+            for (id, m) in &s.models {
+                let cost = m.cost_usd.map(|c| format!("${c:.4}")).unwrap_or_else(|| "no price".into());
+                println!("model        {id}: {} calls, {} failed, {}/{} tokens, {}", m.calls, m.failures, m.input_tokens, m.output_tokens, cost);
+            }
+            println!("cost         ${:.4} estimated", s.cost_usd);
             Ok(())
         }
         Command::TestLlm => {
@@ -175,6 +228,14 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Run { no_meetings } => run(cfg, !no_meetings),
+        Command::Ui => {
+            let (stt, llm, quit) = start_background(&cfg, true)?;
+            let result = ui::run(cfg.clone(), cli.config.clone(), stt.clone(), llm, quit.clone());
+            quit.store(true, Ordering::Relaxed);
+            println!("finishing…");
+            finish_watcher();
+            result
+        }
     }
 }
 
@@ -201,22 +262,23 @@ fn ctrl_c() -> Result<Arc<AtomicBool>> {
     Ok(quit)
 }
 
-fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
+type Started = (Arc<Transcriber>, Arc<dyn llm::Provider>, Arc<AtomicBool>);
+
+/// Starts the dictation hotkey and, if wanted, the Teams call watcher on their own threads.
+fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     if !cfg.models.whisper_path().exists() {
         anyhow::bail!("speech model missing. Run `whisp models pull` first.");
     }
-    let (stt, llm) = engines(&cfg)?;
-    let quit = ctrl_c()?;
+    let (stt, llm) = engines(cfg)?;
+    let quit = Arc::new(AtomicBool::new(false));
     if !platform::accessibility_trusted(true) {
-        println!("⚠ Accessibility is off for this terminal: dictation will be copied, not pasted.");
+        log::warn!("Accessibility is off for this terminal: dictation will be copied, not pasted.");
     }
-
     let (key_tx, key_rx) = std::sync::mpsc::channel();
     let hotkey = cfg.dictation.hotkey.clone();
     std::thread::Builder::new().name("whisp-hotkey".into()).spawn(move || {
         if let Err(e) = platform::listen_hotkey(&hotkey, key_tx) {
-            eprintln!("whisp: {e:#}");
-            std::process::exit(1);
+            log::error!("dictation hotkey unavailable: {e:#}");
         }
     })?;
     {
@@ -227,29 +289,54 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
             }
         })?;
     }
-    let watcher = if meetings && cfg.meeting.auto_record {
+    if meetings && cfg.meeting.auto_record {
         let (cfg, stt, llm, quit) = (cfg.clone(), stt.clone(), llm.clone(), quit.clone());
-        Some(std::thread::Builder::new().name("whisp-calls".into()).spawn(move || meeting::watch_calls(cfg, stt, llm, quit))?)
-    } else {
-        None
-    };
-
-    println!(
-        "whisp ready. Hold {} to dictate (tap it for hands-free).{} Ctrl+C to quit.",
+        let watcher = std::thread::Builder::new()
+            .name("whisp-calls".into())
+            .spawn(move || meeting::watch_calls(cfg, stt, llm, quit))?;
+        WATCHER.lock().expect("watcher lock").replace(watcher);
+    }
+    {
+        let (stt, quit) = (stt.clone(), quit.clone());
+        std::thread::spawn(move || {
+            while !quit.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(60));
+                stt.unload_if_idle();
+            }
+        });
+    }
+    log::info!(
+        "ready: hold {} to dictate (tap for hands-free){}",
         cfg.dictation.hotkey.replace('_', " "),
-        if watcher.is_some() { " Teams calls are recorded and noted automatically." } else { "" }
+        if meetings && cfg.meeting.auto_record { "; Teams calls are recorded automatically" } else { "" }
     );
-    let mut idle_check = std::time::Instant::now();
+    Ok((stt, llm, quit))
+}
+
+static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// Waits for the call watcher, which finishes the notes of a call in progress.
+fn finish_watcher() {
+    if let Some(w) = WATCHER.lock().ok().and_then(|mut w| w.take()) {
+        let _ = w.join();
+    }
+}
+
+fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
+    let (_stt, _llm, quit) = start_background(&cfg, meetings)?;
+    let q = quit.clone();
+    ctrlc::set_handler(move || {
+        if q.swap(true, Ordering::Relaxed) {
+            std::process::exit(130);
+        }
+        eprintln!("\nstopping… (Ctrl+C again to quit at once)");
+    })
+    .context("installing the Ctrl+C handler")?;
+    println!("Ctrl+C to quit.");
     while !quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        if idle_check.elapsed() >= Duration::from_secs(60) {
-            idle_check = std::time::Instant::now();
-            stt.unload_if_idle();
-        }
     }
-    if let Some(w) = watcher {
-        let _ = w.join(); // finishes the notes of a call in progress
-    }
+    finish_watcher();
     Ok(())
 }
 

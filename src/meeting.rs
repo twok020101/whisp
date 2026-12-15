@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
 use crate::stt::{Options, Piece, Transcriber};
+use crate::{stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
 /// A recording in progress. Dropping it without [`Session::stop`] still writes the note.
@@ -115,9 +116,9 @@ fn record(
     let base = format!("{} {}", started_wall.format("%Y-%m-%d %H%M"), safe_file_name(&title));
     let live_path = cfg.meeting.notes_dir.join(format!("{base}.live.txt"));
     let mut live = std::fs::File::create(&live_path)?;
-    println!("● recording \"{title}\" (live transcript: {})", live_path.display());
+    log::info!("● recording \"{title}\" (live transcript: {})", live_path.display());
     if tracks.app.is_none() {
-        println!("  microphone only: every line will be labelled {}", cfg.meeting.my_name);
+        log::info!("microphone only: every line will be labelled {}", cfg.meeting.my_name);
     }
 
     let chunk = Duration::from_secs(u64::from(cfg.meeting.chunk_seconds.max(5)));
@@ -128,6 +129,8 @@ fn record(
     // Audio not yet transcribed, at 16 kHz.
     let mut pending_mic: Vec<f32> = Vec::new();
     let mut pending_app: Vec<f32> = Vec::new();
+    let (mut conf_sum, mut conf_len) = (0f64, 0f64);
+    status::set_meeting(Some(title.clone()));
 
     loop {
         let deadline = Instant::now() + chunk;
@@ -157,8 +160,8 @@ fn record(
         }
         if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(90) {
             warned_silent = true;
-            println!(
-                "  ⚠ no sound from the app yet. If others are talking, allow your terminal under System \
+            log::warn!(
+                "no sound from the app yet. If others are talking, allow your terminal under System \
                  Settings → Privacy & Security → Screen & System Audio Recording (System Audio only)."
             );
         }
@@ -166,15 +169,17 @@ fn record(
         let mic_audio = std::mem::take(&mut pending_mic);
         let app_audio = std::mem::take(&mut pending_app);
         let opts = Options { language: &cfg.meeting.language, words: &cfg.dictation.words, vad: true };
-        let mic_lines = lines(stt.transcribe(&mic_audio, &opts), chunk_start_ms, &cfg.meeting.my_name);
-        let app_lines = if app_audio.is_empty() {
-            Vec::new()
-        } else {
-            lines(stt.transcribe(&app_audio, &opts), chunk_start_ms, OTHERS)
-        };
+        let mic_pieces = stt.transcribe(&mic_audio, &opts);
+        let app_pieces = if app_audio.is_empty() { Ok(Vec::new()) } else { stt.transcribe(&app_audio, &opts) };
+        for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
+            conf_sum += f64::from(p.confidence) * p.text.len() as f64;
+            conf_len += p.text.len() as f64;
+        }
+        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name);
+        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS);
         for line in transcript.add_chunk(mic_lines, app_lines) {
             let text = format_line(&line);
-            println!("  {text}");
+            log::info!("{text}");
             use std::io::Write;
             let _ = writeln!(live, "{text}");
         }
@@ -190,7 +195,7 @@ fn record(
     let notes = if transcript.is_empty() {
         None
     } else {
-        println!("  writing notes…");
+        log::info!("writing notes…");
         match llm.notes(&rendered, &title, &cfg.meeting.my_name) {
             Ok(n) => Some(n),
             Err(e) => {
@@ -199,12 +204,29 @@ fn record(
             }
         }
     };
+    let mut langs = std::collections::BTreeMap::new();
+    let (mut words_me, mut words_others) = (0u32, 0u32);
+    for l in transcript.lines() {
+        *langs.entry(l.lang.clone()).or_insert(0u32) += 1;
+        let n = l.text.split_whitespace().count() as u32;
+        if l.speaker == OTHERS { words_others += n } else { words_me += n }
+    }
+    stats::record(stats::Event::Meeting {
+        at: started_wall,
+        minutes: minutes as u32,
+        words_me,
+        words_others,
+        confidence: if conf_len > 0.0 { (conf_sum / conf_len) as f32 } else { 0.0 },
+        langs,
+        notes: notes.is_some(),
+    });
+    status::set_meeting(None);
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
     let _ = std::fs::remove_file(&live_path);
     platform::play_sound("Glass");
-    println!("■ saved {}", note_path.display());
+    log::info!("■ saved {}", note_path.display());
     Ok(note_path)
 }
 

@@ -3,29 +3,68 @@
 //! A provider only has to clean a dictation and write meeting notes, so adding Vertex or another
 //! gateway later means one more implementation of [`Provider`].
 
+use std::collections::HashMap;
+use std::sync::RwLock;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use aws_sdk_bedrockruntime::types::{
     ContentBlock, ConversationRole, InferenceConfiguration, Message, SystemContentBlock,
 };
+use aws_smithy_types::Document;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
 use crate::config::Llm as LlmConfig;
+use crate::stats;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Cleanup,
+    Notes,
+}
+
+/// A model the account can call, as the picker lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    /// The ID to call: an inference profile (`global.…`, `us.…`) or a model ID.
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    /// "profile" (cross-Region inference profile) or "on-demand".
+    pub kind: &'static str,
+}
 
 pub trait Provider: Send + Sync {
-    /// Returns the dictation with filler removed and punctuation fixed, or an error.
-    fn clean(&self, text: &str, words: &[String]) -> Result<String>;
-    /// Returns meeting notes in Markdown from a speaker-labelled transcript.
-    fn notes(&self, transcript: &str, title: &str, my_name: &str) -> Result<String>;
-    /// One short request, to check access.
+    /// The model currently used for a role.
+    fn model(&self, role: Role) -> String;
+    /// Switches the model for a role from now on.
+    fn set_model(&self, role: Role, id: &str);
+    /// Returns the dictation with filler removed and punctuation fixed, using `model`.
+    fn clean_with(&self, model: &str, text: &str, words: &[String]) -> Result<String>;
+    /// Returns meeting notes in Markdown from a speaker-labelled transcript, using `model`.
+    fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String>;
+    /// Text models the account can see. May fail when listing is not allowed.
+    fn list_models(&self) -> Result<Vec<ModelInfo>>;
+    /// One short request to each configured model, to check access.
     fn ping(&self) -> Result<String>;
+
+    fn clean(&self, text: &str, words: &[String]) -> Result<String> {
+        self.clean_with(&self.model(Role::Cleanup), text, words)
+    }
+    fn notes(&self, transcript: &str, title: &str, my_name: &str) -> Result<String> {
+        self.notes_with(&self.model(Role::Notes), transcript, title, my_name)
+    }
 }
 
 pub fn from_config(cfg: &LlmConfig, rt: &'static Runtime) -> Result<Box<dyn Provider>> {
     match cfg.provider.as_str() {
-        "bedrock" => Ok(Box::new(Bedrock { cfg: cfg.clone(), rt, client: OnceCell::new() })),
+        "bedrock" => Ok(Box::new(Bedrock {
+            models: RwLock::new((cfg.cleanup_model.clone(), cfg.notes_model.clone())),
+            cfg: cfg.clone(),
+            rt,
+            sdk: OnceCell::new(),
+        })),
         "none" => Ok(Box::new(NoModel)),
         other => bail!("unknown llm.provider \"{other}\" (use \"bedrock\" or \"none\")"),
     }
@@ -35,11 +74,18 @@ pub fn from_config(cfg: &LlmConfig, rt: &'static Runtime) -> Result<Box<dyn Prov
 struct NoModel;
 
 impl Provider for NoModel {
-    fn clean(&self, text: &str, _: &[String]) -> Result<String> {
+    fn model(&self, _: Role) -> String {
+        "none".into()
+    }
+    fn set_model(&self, _: Role, _: &str) {}
+    fn clean_with(&self, _: &str, text: &str, _: &[String]) -> Result<String> {
         Ok(text.to_owned())
     }
-    fn notes(&self, _: &str, _: &str, _: &str) -> Result<String> {
+    fn notes_with(&self, _: &str, _: &str, _: &str, _: &str) -> Result<String> {
         bail!("no model configured (llm.provider = \"none\")")
+    }
+    fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        Ok(Vec::new())
     }
     fn ping(&self) -> Result<String> {
         Ok("llm.provider is \"none\": nothing to check".into())
@@ -48,40 +94,80 @@ impl Provider for NoModel {
 
 struct Bedrock {
     cfg: LlmConfig,
+    /// (cleanup, notes) model IDs; the picker changes them while running.
+    models: RwLock<(String, String)>,
     rt: &'static Runtime,
-    client: OnceCell<aws_sdk_bedrockruntime::Client>,
+    sdk: OnceCell<aws_config::SdkConfig>,
 }
 
 impl Bedrock {
-    async fn client(&self) -> &aws_sdk_bedrockruntime::Client {
-        self.client
+    async fn sdk(&self) -> &aws_config::SdkConfig {
+        self.sdk
             .get_or_init(|| async {
                 let mut loader = aws_config::from_env().profile_name(&self.cfg.aws_profile);
                 if !self.cfg.aws_region.is_empty() {
                     loader = loader.region(aws_config::Region::new(self.cfg.aws_region.clone()));
                 }
-                aws_sdk_bedrockruntime::Client::new(&loader.load().await)
+                loader.load().await
             })
             .await
     }
 
-    fn converse(&self, model: &str, system: &str, user: &str, max_tokens: i32, timeout: Duration) -> Result<String> {
-        self.rt.block_on(async {
+    async fn client(&self) -> aws_sdk_bedrockruntime::Client {
+        aws_sdk_bedrockruntime::Client::new(self.sdk().await)
+    }
+
+    fn converse(
+        &self,
+        purpose: &str,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: i32,
+        timeout: Duration,
+    ) -> Result<String> {
+        let fast = purpose == "cleanup" && self.cfg.fast_cleanup && thinking_can_be_off(model);
+        match self.converse_once(purpose, model, system, user, max_tokens, timeout, fast) {
+            // A model that refuses the thinking switch is asked again without it.
+            Err(e) if fast && format!("{e:#}").contains("thinking") => {
+                self.converse_once(purpose, model, system, user, max_tokens, timeout, false)
+            }
+            other => other,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn converse_once(
+        &self,
+        purpose: &str,
+        model: &str,
+        system: &str,
+        user: &str,
+        max_tokens: i32,
+        timeout: Duration,
+        thinking_off: bool,
+    ) -> Result<String> {
+        let started = std::time::Instant::now();
+        let result = self.rt.block_on(async {
             let request = async {
                 let client = self.client().await;
                 let message = Message::builder()
                     .role(ConversationRole::User)
                     .content(ContentBlock::Text(user.to_owned()))
                     .build()?;
-                let resp = client
+                let mut req = client
                     .converse()
                     .model_id(model)
                     .system(SystemContentBlock::Text(system.to_owned()))
                     .messages(message)
-                    .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens).build())
-                    .send()
-                    .await
-                    .map_err(|e| anyhow!("Bedrock ({model}): {}", aws_sdk_bedrockruntime::error::DisplayErrorContext(e)))?;
+                    .inference_config(InferenceConfiguration::builder().max_tokens(max_tokens).build());
+                if thinking_off {
+                    req = req.additional_model_request_fields(thinking_disabled());
+                }
+                let resp = req.send().await.map_err(|e| {
+                    anyhow!("Bedrock ({model}): {}", aws_sdk_bedrockruntime::error::DisplayErrorContext(e))
+                })?;
+                let usage = resp.usage().map(|u| (u.input_tokens().max(0) as u32, u.output_tokens().max(0) as u32));
                 let msg = resp
                     .output()
                     .and_then(|o| o.as_message().ok())
@@ -93,20 +179,65 @@ impl Bedrock {
                     .map(String::as_str)
                     .collect::<Vec<_>>()
                     .join("");
-                Ok::<_, anyhow::Error>(text.trim().to_owned())
+                Ok::<_, anyhow::Error>((text.trim().to_owned(), usage.unwrap_or((0, 0))))
             };
             tokio::time::timeout(timeout, request)
                 .await
                 .map_err(|_| anyhow!("Bedrock did not answer within {}s", timeout.as_secs()))?
-        })
+        });
+        let ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        let (ok, (input_tokens, output_tokens)) = match &result {
+            Ok((_, u)) => (true, *u),
+            Err(_) => (false, (0, 0)),
+        };
+        stats::record(stats::Event::Llm {
+            at: chrono::Local::now(),
+            model: model.to_owned(),
+            purpose: purpose.to_owned(),
+            input_tokens,
+            output_tokens,
+            ms,
+            ok,
+        });
+        result.map(|(t, _)| t)
     }
 }
 
+/// Claude Haiku 5.x thinks by default; it allows turning that off. Sonnet/Opus 5.5 do not.
+fn thinking_can_be_off(model: &str) -> bool {
+    model.contains("anthropic.claude-haiku-5")
+}
+
+fn thinking_disabled() -> Document {
+    let mut thinking = HashMap::new();
+    thinking.insert("type".to_string(), Document::String("disabled".into()));
+    let mut root = HashMap::new();
+    root.insert("thinking".to_string(), Document::Object(thinking));
+    Document::Object(root)
+}
+
 impl Provider for Bedrock {
-    fn clean(&self, text: &str, words: &[String]) -> Result<String> {
+    fn model(&self, role: Role) -> String {
+        let m = self.models.read().expect("model lock");
+        match role {
+            Role::Cleanup => m.0.clone(),
+            Role::Notes => m.1.clone(),
+        }
+    }
+
+    fn set_model(&self, role: Role, id: &str) {
+        let mut m = self.models.write().expect("model lock");
+        match role {
+            Role::Cleanup => m.0 = id.to_owned(),
+            Role::Notes => m.1 = id.to_owned(),
+        }
+    }
+
+    fn clean_with(&self, model: &str, text: &str, words: &[String]) -> Result<String> {
         let user = cleanup_request(text, words);
         let out = self.converse(
-            &self.cfg.cleanup_model,
+            "cleanup",
+            model,
             CLEANUP_SYSTEM,
             &user,
             1024.max((text.len() / 2) as i32),
@@ -115,18 +246,54 @@ impl Provider for Bedrock {
         accept_cleanup(text, &out)
     }
 
-    fn notes(&self, transcript: &str, title: &str, my_name: &str) -> Result<String> {
+    fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String> {
         let user = format!(
             "Meeting: {title}\nThe person taking these notes is \"{my_name}\" (lines labelled {my_name}).\n\n<transcript>\n{transcript}\n</transcript>"
         );
-        self.converse(&self.cfg.notes_model, NOTES_SYSTEM, &user, 4096, Duration::from_secs(180))
-            .context("writing meeting notes")
+        self.converse("notes", model, NOTES_SYSTEM, &user, 4096, Duration::from_secs(180)).context("writing meeting notes")
+    }
+
+    fn list_models(&self) -> Result<Vec<ModelInfo>> {
+        self.rt.block_on(async {
+            let client = aws_sdk_bedrock::Client::new(self.sdk().await);
+            let mut out = Vec::new();
+            let mut profiles = client.list_inference_profiles().max_results(1000).into_paginator().send();
+            while let Some(page) = profiles.next().await {
+                let page = page.map_err(|e| anyhow!("listing inference profiles: {}", aws_sdk_bedrock::error::DisplayErrorContext(e)))?;
+                for p in page.inference_profile_summaries() {
+                    let name = p.inference_profile_name().to_owned();
+                    let provider = name.split_whitespace().next().unwrap_or("").to_owned();
+                    out.push(ModelInfo { id: p.inference_profile_id().to_owned(), name, provider, kind: "profile" });
+                }
+            }
+            let fms = client
+                .list_foundation_models()
+                .by_output_modality(aws_sdk_bedrock::types::ModelModality::Text)
+                .send()
+                .await
+                .map_err(|e| anyhow!("listing models: {}", aws_sdk_bedrock::error::DisplayErrorContext(e)))?;
+            for m in fms.model_summaries() {
+                if !m.inference_types_supported().contains(&aws_sdk_bedrock::types::InferenceType::OnDemand) {
+                    continue; // callable only through a profile, listed above
+                }
+                out.push(ModelInfo {
+                    id: m.model_id().to_owned(),
+                    name: m.model_name().unwrap_or(m.model_id()).to_owned(),
+                    provider: m.provider_name().unwrap_or("").to_owned(),
+                    kind: "on-demand",
+                });
+            }
+            out.sort_by(|a, b| a.provider.to_lowercase().cmp(&b.provider.to_lowercase()).then(a.id.cmp(&b.id)));
+            out.dedup_by(|a, b| a.id == b.id);
+            Ok(out)
+        })
     }
 
     fn ping(&self) -> Result<String> {
         let mut report = String::new();
-        for (label, model) in [("cleanup", &self.cfg.cleanup_model), ("notes", &self.cfg.notes_model)] {
-            let out = self.converse(model, "Reply with the single word: ok", "ping", 16, Duration::from_secs(30))?;
+        for (label, role) in [("cleanup", Role::Cleanup), ("notes", Role::Notes)] {
+            let model = self.model(role);
+            let out = self.converse("test", &model, "Reply with the single word: ok", "ping", 16, Duration::from_secs(30))?;
             report.push_str(&format!("{label}: {model} answered \"{out}\"\n"));
         }
         Ok(report)
@@ -195,8 +362,16 @@ mod tests {
     }
 
     #[test]
+    fn only_haiku_5_gets_thinking_off() {
+        assert!(thinking_can_be_off("global.anthropic.claude-haiku-5-5"));
+        assert!(!thinking_can_be_off("global.anthropic.claude-sonnet-5-5"));
+        assert!(!thinking_can_be_off("amazon.nova-micro-v1:0"));
+    }
+
+    #[test]
     fn none_provider_passes_text_through() {
         assert_eq!(NoModel.clean("raw words", &[]).unwrap(), "raw words");
         assert!(NoModel.notes("", "", "").is_err());
+        assert_eq!(NoModel.model(Role::Notes), "none");
     }
 }

@@ -12,6 +12,7 @@ use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, KeyEvent};
 use crate::stt::{self, Options, Transcriber};
+use crate::{stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
 const TAP: Duration = Duration::from_millis(300);
@@ -87,6 +88,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             Some(Action::Start) => match MicRecorder::start() {
                 Ok(r) => {
                     recorder = Some(r);
+                    status::set_dictating(true);
                     if sounds {
                         platform::play_sound("Tink");
                     }
@@ -102,9 +104,11 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             },
             Some(Action::Cancel) => {
                 recorder = None;
+                status::set_dictating(false);
             }
             Some(Action::Finish) => {
                 let Some(r) = recorder.take() else { continue };
+                status::set_dictating(false);
                 if sounds {
                     platform::play_sound("Pop");
                 }
@@ -128,29 +132,37 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
     let opts = Options { language: &cfg.dictation.language, words: &cfg.dictation.words, vad: false };
-    let raw = stt::join_text(&stt.transcribe(audio, &opts)?);
+    let pieces = stt.transcribe(audio, &opts)?;
+    let raw = stt::join_text(&pieces);
     if raw.trim().is_empty() {
         log::info!("no speech heard");
         return Ok(());
     }
     let speech_ms = started.elapsed().as_millis();
-    let text = if cfg.dictation.cleanup {
+    let (text, cleaned) = if cfg.dictation.cleanup {
         match llm.clean(&raw, &cfg.dictation.words) {
-            Ok(t) => t,
+            Ok(t) => (t, true),
             Err(e) => {
                 log::warn!("cleanup skipped: {e:#}");
-                raw.clone()
+                (raw.clone(), false)
             }
         }
     } else {
-        raw.clone()
+        (raw.clone(), false)
     };
-    log::info!(
-        "{} words in {:.1}s audio, speech {speech_ms} ms, total {} ms",
-        text.split_whitespace().count(),
-        audio.len() as f32 / crate::audio::WHISPER_RATE as f32,
-        started.elapsed().as_millis()
-    );
+    let audio_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
+    let words = text.split_whitespace().count() as u32;
+    stats::record(stats::Event::Dictation {
+        at: chrono::Local::now(),
+        words,
+        audio_s,
+        stt_ms: speech_ms as u32,
+        confidence: stt::mean_confidence(&pieces),
+        kept: stats::kept_share(&raw, &text),
+        cleaned,
+    });
+    status::set_last_dictation(&raw, &text, speech_ms as u32, started.elapsed().as_millis() as u32);
+    log::info!("dictated {words} words ({audio_s:.1}s): speech {speech_ms} ms, total {} ms", started.elapsed().as_millis());
     platform::paste_text(&text)
 }
 

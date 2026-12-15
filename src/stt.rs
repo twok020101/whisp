@@ -22,6 +22,8 @@ pub struct Piece {
     pub text: String,
     /// Language Whisper detected or was told ("en", "hi", ...).
     pub lang: String,
+    /// Mean token probability Whisper gave this piece, 0–1.
+    pub confidence: f32,
 }
 
 pub struct Options<'a> {
@@ -143,7 +145,11 @@ impl Transcriber {
             if text.is_empty() || is_hallucination(&text) || seg.no_speech_probability() > 0.8 {
                 continue;
             }
+            let n = seg.n_tokens();
+            let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
+            let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
             pieces.push(Piece {
+                confidence,
                 start_ms: (seg.start_timestamp().max(0) as u64) * 10,
                 end_ms: (seg.end_timestamp().max(0) as u64) * 10,
                 text,
@@ -185,6 +191,15 @@ fn is_hallucination(text: &str) -> bool {
         || text.starts_with('(') && text.ends_with(')')
 }
 
+/// Mean confidence over pieces, weighted by text length.
+pub fn mean_confidence(pieces: &[Piece]) -> f32 {
+    let total: usize = pieces.iter().map(|p| p.text.len()).sum();
+    if total == 0 {
+        return 0.0;
+    }
+    pieces.iter().map(|p| p.confidence * p.text.len() as f32).sum::<f32>() / total as f32
+}
+
 /// Joins pieces into one line of text.
 pub fn join_text(pieces: &[Piece]) -> String {
     pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ")
@@ -213,7 +228,8 @@ mod tests {
 
     #[test]
     fn join_keeps_order() {
-        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into() };
+        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into(), confidence: 0.5 };
         assert_eq!(join_text(&[p("Hello"), p("world.")]), "Hello world.");
+        assert_eq!(mean_confidence(&[p("Hello"), p("world.")]), 0.5);
     }
 }

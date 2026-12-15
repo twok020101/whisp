@@ -1,6 +1,7 @@
 //! Settings, read from `~/.config/whisp/config.toml`. Every field has a default, so the file is
 //! optional. Credentials never live here: AWS access comes from the machine's own profiles.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -13,6 +14,15 @@ pub struct Config {
     pub meeting: Meeting,
     pub models: Models,
     pub llm: Llm,
+    /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates.
+    /// Known Claude models fall back to Anthropic's list prices.
+    pub prices: BTreeMap<String, Price>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Price {
+    pub input: f64,
+    pub output: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,6 +87,9 @@ pub struct Llm {
     pub notes_model: String,
     /// Seconds to wait for cleanup before pasting the raw text instead.
     pub cleanup_timeout_seconds: u64,
+    /// Turn model thinking off for cleanup where the model allows it (Claude Haiku 5.x
+    /// thinks by default, which makes a short cleanup much slower).
+    pub fast_cleanup: bool,
 }
 
 impl Default for Config {
@@ -86,6 +99,7 @@ impl Default for Config {
             meeting: Meeting::default(),
             models: Models::default(),
             llm: Llm::default(),
+            prices: BTreeMap::new(),
         }
     }
 }
@@ -136,6 +150,7 @@ impl Default for Llm {
             cleanup_model: "global.anthropic.claude-haiku-5-5".into(),
             notes_model: "global.anthropic.claude-sonnet-5-5".into(),
             cleanup_timeout_seconds: 4,
+            fast_cleanup: true,
         }
     }
 }
@@ -187,6 +202,22 @@ impl Config {
     }
 }
 
+/// Saves one `[llm]` setting in the config file, keeping everything else as written.
+pub fn save_llm_setting(path: Option<&Path>, key: &str, value: &str) -> Result<PathBuf> {
+    let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    if !doc.contains_key("llm") {
+        doc["llm"] = toml_edit::table();
+    }
+    doc["llm"][key] = toml_edit::value(value);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&path, doc.to_string())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +235,27 @@ mod tests {
         assert_eq!(c.meeting.my_name, "Kshitij");
         assert_eq!(c.meeting.chunk_seconds, 30);
         assert!(c.dictation.cleanup);
+    }
+
+    #[test]
+    fn saving_a_model_keeps_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("whisp-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "# mine\n[meeting]\nmy_name = \"K\"\n").unwrap();
+        save_llm_setting(Some(&p), "cleanup_model", "x.model").unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.starts_with("# mine"));
+        let c = Config::load(Some(&p)).unwrap();
+        assert_eq!(c.llm.cleanup_model, "x.model");
+        assert_eq!(c.meeting.my_name, "K");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prices_parse() {
+        let c: Config = toml::from_str("[prices.\"haiku\"]\ninput = 0.1\noutput = 0.5\n").unwrap();
+        assert_eq!(c.prices["haiku"].output, 0.5);
     }
 
     #[test]

@@ -26,7 +26,6 @@ const ECHO_WINDOW_MS: u64 = 8_000;
 const ECHO_OVERLAP: f32 = 0.6;
 
 impl Transcript {
-    #[cfg(test)]
     pub fn lines(&self) -> &[Line] {
         &self.lines
     }
@@ -131,6 +130,21 @@ pub fn note_markdown(title: &str, date: &str, duration_min: u64, notes: Option<&
     md
 }
 
+/// The title and transcript of a note written by [`note_markdown`].
+pub fn parse_note(md: &str) -> Option<(String, String)> {
+    let title = md.lines().next()?.strip_prefix("# ")?.trim().to_owned();
+    let start = md.find("## Transcript\n\n```text\n")? + "## Transcript\n\n```text\n".len();
+    let end = md.rfind("```")?;
+    (end >= start).then(|| (title, md[start..end].to_owned()))
+}
+
+/// Replaces the notes between the byline and the transcript, keeping both.
+pub fn replace_notes(md: &str, notes: &str) -> Option<String> {
+    let byline_end = md.find("_\n\n")? + 3;
+    let transcript = md.find("## Transcript")?;
+    (transcript >= byline_end).then(|| format!("{}{}\n\n{}", &md[..byline_end], notes.trim(), &md[transcript..]))
+}
+
 /// A file name safe on macOS: no slashes or colons, at most 80 characters.
 pub fn safe_file_name(title: &str) -> String {
     let cleaned: String = title
@@ -189,6 +203,18 @@ mod tests {
         let mut l = line(3_725_000, OTHERS, "ठीक है");
         l.lang = "hi".into();
         assert_eq!(format_line(&l), "[1:02:05] Others (hi): ठीक है");
+    }
+
+    #[test]
+    fn notes_can_be_regenerated_in_place() {
+        let md = note_markdown("Standup", "2026-12-15 10:00", 15, None, "[00:00] Me: hi\n");
+        let (title, transcript) = parse_note(&md).unwrap();
+        assert_eq!(title, "Standup");
+        assert_eq!(transcript, "[00:00] Me: hi\n");
+        let again = replace_notes(&md, "## Summary\n- said hi").unwrap();
+        assert!(again.contains("_2026-12-15 10:00 · 15 min · recorded by whisp_\n\n## Summary\n- said hi\n\n## Transcript"));
+        assert!(!again.contains("No AI notes"));
+        assert_eq!(parse_note(&again).unwrap().1, transcript);
     }
 
     #[test]
