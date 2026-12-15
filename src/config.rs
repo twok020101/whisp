@@ -15,9 +15,27 @@ pub struct Config {
     pub meeting: Meeting,
     pub models: Models,
     pub llm: Llm,
+    pub update: Update,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates.
     /// Known Claude models fall back to Anthropic's list prices.
     pub prices: BTreeMap<String, Price>,
+}
+
+/// Keeping whisp up to date (also `whisp update`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Update {
+    /// "install" (default): install a new version by itself, used from the next start.
+    /// "notify": only say one is available. "off": never check.
+    pub auto: String,
+    /// Hours between checks.
+    pub check_hours: u32,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { auto: "install".into(), check_hours: 24 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +63,14 @@ pub struct Dictation {
     pub replacements: BTreeMap<String, String>,
     /// Play a short sound when recording starts and stops.
     pub sounds: bool,
+    /// Hands-free dictation (a tap of the key) finishes by itself after this many seconds of
+    /// silence once you have said something. 0 turns it off (then the next press finishes it).
+    pub auto_stop_seconds: f32,
+    /// Show the words as you speak (re-transcribes the recent audio about once a second).
+    pub live_preview: bool,
+    /// A small floating panel at the bottom of the screen while you dictate: the level, the
+    /// words so far, the pause countdown, then what was pasted.
+    pub overlay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,6 +151,9 @@ impl Default for Dictation {
             words: Vec::new(),
             replacements: BTreeMap::new(),
             sounds: true,
+            auto_stop_seconds: 2.0,
+            live_preview: true,
+            overlay: true,
         }
     }
 }

@@ -26,6 +26,14 @@ impl SharedBuffer {
             buf.extend_from_slice(samples);
         }
     }
+    /// Samples captured so far.
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|b| b.len()).unwrap_or(0)
+    }
+    /// A copy of the samples from `start` on, leaving them in place (for the live views).
+    pub fn copy_from(&self, start: usize) -> Vec<f32> {
+        self.inner.lock().map(|b| b.get(start..).map(<[f32]>::to_vec).unwrap_or_default()).unwrap_or_default()
+    }
     /// Takes everything captured so far.
     pub fn drain(&self) -> Vec<f32> {
         self.inner.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()

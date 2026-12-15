@@ -1,0 +1,358 @@
+//! What happens while the microphone is open: the level meter, the words heard so far, and the
+//! pause that ends hands-free dictation by itself.
+//!
+//! Two threads per recording. The *meter* runs every 100 ms: it measures the level, tells speech
+//! from silence and counts down the pause. The *preview* re-transcribes the recent audio about
+//! once a second so the words appear while you speak. Both stop when the recording does.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::audio::{self, SharedBuffer, WHISPER_RATE};
+use crate::config::Config;
+use crate::stt::{self, Options, Transcriber};
+use crate::{dictionary, overlay, status};
+
+const TICK: Duration = Duration::from_millis(100);
+/// The preview transcribes at most this much of the most recent audio, so it stays quick.
+const PREVIEW_WINDOW_S: usize = 25;
+/// The countdown appears once the pause is this long, so ordinary gaps between words don't flash it.
+const SHOW_COUNTDOWN_AFTER: f32 = 0.6;
+/// Hands-free dictation with no speech at all ends after this long.
+const NOTHING_SAID_S: f32 = 15.0;
+
+/// Microphone level as 0..1 for display: -60 dBFS and below is 0, -10 dBFS and above is 1.
+pub fn display_level(rms: f32) -> f32 {
+    if rms <= 0.0 {
+        return 0.0;
+    }
+    let db = 20.0 * rms.log10();
+    ((db + 60.0) / 50.0).clamp(0.0, 1.0)
+}
+
+/// Tells speech from silence on 100 ms frames, against the room's noise: the quietest frame of
+/// the last 3 seconds (speech always has gaps that fall back to it).
+#[derive(Debug, Clone, Default)]
+pub struct Pause {
+    recent: std::collections::VecDeque<f32>,
+    speech_s: f32,
+    silence_s: f32,
+    listened_s: f32,
+}
+
+const FLOOR_FRAMES: usize = 30;
+
+/// What the pause detector says after a frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Heard {
+    /// Speech, or not enough of it yet to count a pause.
+    Talking,
+    /// A pause after speech, with seconds left before it counts as the end.
+    Pausing { left: f32 },
+    /// The pause was long enough (or nothing was said for a long time): finish.
+    Done,
+}
+
+impl Pause {
+    /// Feeds one frame (its RMS and length) and says where the dictation is, given the pause
+    /// that ends it (`stop_after` seconds; None: pauses never end it, as while the key is held).
+    pub fn frame(&mut self, rms: f32, secs: f32, stop_after: Option<f32>) -> Heard {
+        self.listened_s += secs;
+        if self.recent.len() >= FLOOR_FRAMES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(rms);
+        let floor = self.recent.iter().copied().fold(f32::MAX, f32::min);
+        let speech = rms > (floor * 4.0).max(0.008);
+        if speech {
+            self.speech_s += secs;
+            self.silence_s = 0.0;
+        } else {
+            self.silence_s += secs;
+        }
+        let Some(stop_after) = stop_after else { return Heard::Talking };
+        // A cough or a click is not speech yet: wait for about a third of a second of it.
+        if self.speech_s < 0.3 {
+            return if self.listened_s >= NOTHING_SAID_S { Heard::Done } else { Heard::Talking };
+        }
+        if speech || self.silence_s < SHOW_COUNTDOWN_AFTER.min(stop_after) {
+            return Heard::Talking;
+        }
+        let left = stop_after - self.silence_s;
+        if left <= 0.0 {
+            Heard::Done
+        } else {
+            Heard::Pausing { left }
+        }
+    }
+
+    pub fn heard_speech(&self) -> bool {
+        self.speech_s >= 0.3
+    }
+}
+
+/// Sent to the dictation loop when the pause has ended a hands-free dictation.
+pub struct AutoStop(pub u64);
+
+/// The running meter and preview of one recording. Dropping it stops both.
+pub struct Session {
+    stop: Arc<AtomicBool>,
+    pub hands_free: Arc<AtomicBool>,
+    partial: Arc<Mutex<String>>,
+}
+
+impl Session {
+    /// Starts the meter (and the preview when `[dictation] live_preview` is on).
+    pub fn start(
+        cfg: &Config,
+        buffer: SharedBuffer,
+        stt: Arc<Transcriber>,
+        id: u64,
+        auto_stop: Sender<AutoStop>,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let hands_free = Arc::new(AtomicBool::new(false));
+        let partial = Arc::new(Mutex::new(String::new()));
+        let stop_after = cfg.dictation.auto_stop_seconds;
+        let show_overlay = cfg.dictation.overlay;
+        {
+            let (stop, hands_free, partial, buffer) = (stop.clone(), hands_free.clone(), partial.clone(), buffer.clone());
+            std::thread::Builder::new()
+                .name("whisp-meter".into())
+                .spawn(move || meter(buffer, stop, hands_free, partial, stop_after, show_overlay, id, auto_stop))
+                .ok();
+        }
+        if cfg.dictation.live_preview {
+            let (stop, partial) = (stop.clone(), partial.clone());
+            let dict = cfg.dictation.replacements.clone();
+            let words = dictionary::vocabulary(&cfg.dictation.words, &dict);
+            let language = cfg.dictation.language.clone();
+            std::thread::Builder::new()
+                .name("whisp-preview".into())
+                .spawn(move || preview(buffer, stt, stop, partial, &words, &dict, &language))
+                .ok();
+        }
+        Self { stop, hands_free, partial }
+    }
+
+    /// The words the preview has so far.
+    pub fn partial(&self) -> String {
+        self.partial.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        status::set_auto_stop_in(None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn meter(
+    buffer: SharedBuffer,
+    stop: Arc<AtomicBool>,
+    hands_free: Arc<AtomicBool>,
+    partial: Arc<Mutex<String>>,
+    stop_after: f32,
+    show_overlay: bool,
+    id: u64,
+    auto_stop: Sender<AutoStop>,
+) {
+    let mut read = 0usize;
+    let mut pause = Pause::default();
+    let mut levels: Vec<f32> = Vec::new();
+    let started = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(TICK);
+        let fresh = buffer.copy_from(read);
+        read += fresh.len();
+        let secs = fresh.len() as f32 / buffer.rate.max(1) as f32;
+        let rms = audio::rms(&fresh);
+        let level = display_level(rms);
+        status::set_level(level);
+        levels.push(level);
+        if levels.len() > overlay::LEVELS {
+            levels.remove(0);
+        }
+        let free = hands_free.load(Ordering::Relaxed);
+        let auto = free && stop_after > 0.0;
+        let heard = if secs > 0.0 { pause.frame(rms, secs, auto.then_some(stop_after)) } else { Heard::Talking };
+        let countdown = match heard {
+            Heard::Pausing { left } if auto => Some(left),
+            _ => None,
+        };
+        status::set_auto_stop_in(countdown);
+        if show_overlay {
+            overlay::show(&overlay::State {
+                phase: overlay::Phase::Listening,
+                text: partial.lock().map(|p| p.clone()).unwrap_or_default(),
+                levels: levels.clone(),
+                hands_free: free,
+                auto_stop_in: countdown,
+                seconds: started.elapsed().as_secs_f32(),
+            });
+        }
+        if auto && heard == Heard::Done {
+            let _ = auto_stop.send(AutoStop(id));
+            break;
+        }
+    }
+}
+
+fn preview(
+    buffer: SharedBuffer,
+    stt: Arc<Transcriber>,
+    stop: Arc<AtomicBool>,
+    partial: Arc<Mutex<String>>,
+    words: &[String],
+    dict: &std::collections::BTreeMap<String, String>,
+    language: &str,
+) {
+    let opts = Options { language, words, vad: false };
+    let mut last_len = 0usize;
+    let mut speech = Pause::default();
+    let mut read = 0usize;
+    while !stop.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(250));
+        // Wait for speech, and for at least half a second more of it since the last pass.
+        let fresh = buffer.copy_from(read);
+        read += fresh.len();
+        for frame in fresh.chunks((buffer.rate as usize / 10).max(1)) {
+            speech.frame(audio::rms(frame), frame.len() as f32 / buffer.rate.max(1) as f32, None);
+        }
+        let len = buffer.len();
+        if !speech.heard_speech() || len < last_len + buffer.rate as usize / 2 {
+            continue;
+        }
+        last_len = len;
+        let window = PREVIEW_WINDOW_S * buffer.rate as usize;
+        let start = len.saturating_sub(window);
+        let clip = audio::resample(&buffer.copy_from(start), buffer.rate, WHISPER_RATE);
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        match stt.transcribe(&clip, &opts) {
+            Ok(pieces) => {
+                let mut text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
+                if start > 0 && !text.is_empty() {
+                    text = format!("… {text}");
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                status::set_partial(&text);
+                if let Ok(mut p) = partial.lock() {
+                    *p = text;
+                }
+            }
+            Err(e) => {
+                log::debug!("live preview: {e:#}");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn feed(p: &mut Pause, rms: f32, secs: f32, stop_after: impl Into<Option<f32>> + Copy) -> Heard {
+        let mut last = Heard::Talking;
+        for _ in 0..(secs / 0.1).round() as usize {
+            last = p.frame(rms, 0.1, stop_after.into());
+        }
+        last
+    }
+
+    #[test]
+    fn levels_scale_from_quiet_to_loud() {
+        assert_eq!(display_level(0.0), 0.0);
+        assert_eq!(display_level(0.0005), 0.0, "-66 dB is silence");
+        assert!((display_level(0.0178) - 0.5).abs() < 0.01, "-35 dB is half way");
+        assert_eq!(display_level(0.5), 1.0);
+    }
+
+    #[test]
+    fn a_pause_after_speech_counts_down_then_finishes() {
+        let mut p = Pause::default();
+        assert_eq!(feed(&mut p, 0.002, 1.0, 2.0), Heard::Talking, "room noise before speaking");
+        assert_eq!(feed(&mut p, 0.1, 2.0, 2.0), Heard::Talking);
+        assert_eq!(feed(&mut p, 0.002, 0.3, 2.0), Heard::Talking, "a gap between words");
+        match feed(&mut p, 0.002, 0.7, 2.0) {
+            Heard::Pausing { left } => assert!((left - 1.0).abs() < 0.05, "{left}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(feed(&mut p, 0.002, 1.0, 2.0), Heard::Done);
+    }
+
+    #[test]
+    fn speaking_again_resets_the_pause() {
+        let mut p = Pause::default();
+        feed(&mut p, 0.002, 0.3, 2.0);
+        feed(&mut p, 0.1, 1.0, 2.0);
+        assert!(matches!(feed(&mut p, 0.002, 1.5, 2.0), Heard::Pausing { .. }));
+        assert_eq!(feed(&mut p, 0.1, 0.2, 2.0), Heard::Talking);
+        assert!(matches!(feed(&mut p, 0.002, 1.5, 2.0), Heard::Pausing { .. }));
+    }
+
+    #[test]
+    fn clicks_and_noise_are_not_speech() {
+        let mut p = Pause::default();
+        assert_eq!(feed(&mut p, 0.2, 0.1, 2.0), Heard::Talking, "one click");
+        assert_eq!(feed(&mut p, 0.002, 5.0, 2.0), Heard::Talking, "no countdown without speech");
+        assert_eq!(feed(&mut p, 0.002, 10.0, 2.0), Heard::Done, "but give up after 15 s of nothing");
+    }
+
+    #[test]
+    fn a_noisy_room_raises_the_bar() {
+        let mut p = Pause::default();
+        feed(&mut p, 0.02, 3.0, 2.0);
+        assert!(!p.heard_speech(), "steady fan noise is learned as the floor");
+        feed(&mut p, 0.2, 0.5, 2.0);
+        assert!(p.heard_speech());
+    }
+
+    /// The meter thread end to end, on a fake microphone: speech, then a pause, then AutoStop.
+    #[test]
+    fn hands_free_session_stops_itself_after_the_pause() {
+        let mut cfg = Config::default();
+        cfg.dictation.auto_stop_seconds = 1.0;
+        cfg.dictation.live_preview = false;
+        cfg.dictation.overlay = false;
+        let rate = 16_000u32;
+        let buffer = SharedBuffer::new(rate);
+        let stt = Arc::new(Transcriber::new("/nonexistent".into(), "/nonexistent".into(), 0));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let session = Session::start(&cfg, buffer.clone(), stt, 7, tx);
+        session.hands_free.store(true, Ordering::Relaxed);
+        let tone = move |secs: f32, amp: f32| -> Vec<f32> {
+            (0..(secs * rate as f32) as usize).map(|i| amp * (i as f32 * 0.07).sin() * if i % 1600 < 800 { 1.0 } else { 0.6 }).collect()
+        };
+        let feeder = std::thread::spawn(move || {
+            let started = Instant::now();
+            // 0.3 s of room, 1 s of "speech", then quiet, in 100 ms pieces like a real mic.
+            let script = [tone(0.3, 0.002), tone(1.0, 0.2), tone(3.0, 0.002)].concat();
+            for chunk in script.chunks(rate as usize / 10) {
+                buffer.push(chunk);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            started
+        });
+        let got = rx.recv_timeout(Duration::from_secs(5)).expect("auto-stop");
+        assert_eq!(got.0, 7);
+        drop(session);
+        let _ = feeder.join();
+    }
+
+    #[test]
+    fn no_auto_stop_while_holding_the_key() {
+        let mut p = Pause::default();
+        feed(&mut p, 0.002, 0.3, None);
+        feed(&mut p, 0.1, 1.0, None);
+        assert_eq!(feed(&mut p, 0.002, 20.0, None), Heard::Talking);
+    }
+}

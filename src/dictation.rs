@@ -1,7 +1,9 @@
 //! Push-to-talk dictation: hold the key and speak, release to paste. A quick tap starts
-//! hands-free dictation instead, which the next press ends.
+//! hands-free dictation instead, which the next press ends, or a pause once you have spoken
+//! (`[dictation] auto_stop_seconds`). While you speak, the words show in the overlay and the UI.
 
-use std::sync::mpsc::Receiver;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,6 +14,8 @@ use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, KeyEvent};
 use crate::stt::{self, Options, Transcriber};
+use crate::live::{AutoStop, Session};
+use crate::overlay;
 use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
@@ -77,17 +81,73 @@ impl Gesture {
             }
         }
     }
+
+    pub fn hands_free(&self) -> bool {
+        self.recording && self.hands_free
+    }
+
+    /// A pause ended hands-free dictation.
+    pub fn pause_ended(&mut self) -> Option<Action> {
+        if !self.hands_free() {
+            return None;
+        }
+        self.recording = false;
+        self.hands_free = false;
+        self.pressed_at = None;
+        Some(Action::Finish)
+    }
+}
+
+enum Msg {
+    Key(KeyEvent),
+    Pause(AutoStop),
 }
 
 pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys: Receiver<KeyEvent>) -> Result<()> {
     let mut gesture = Gesture::default();
-    let mut recorder: Option<MicRecorder> = None;
+    let mut recorder: Option<(MicRecorder, Session)> = None;
     let sounds = cfg.dictation.sounds;
-    for event in keys {
-        match gesture.on(event, Instant::now()) {
+    // Key events and the end of a pause arrive on one channel, in order.
+    let (tx, rx) = mpsc::channel::<Msg>();
+    let (pause_tx, pause_rx) = mpsc::channel::<AutoStop>();
+    {
+        let key_tx = tx.clone();
+        std::thread::spawn(move || {
+            for k in keys {
+                if key_tx.send(Msg::Key(k)).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for p in pause_rx {
+                if tx.send(Msg::Pause(p)).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    let mut recording_id = 0u64;
+    for msg in rx {
+        let action = match msg {
+            Msg::Key(event) => gesture.on(event, Instant::now()),
+            // Only the pause of the recording still running counts.
+            Msg::Pause(AutoStop(id)) if id == recording_id => gesture.pause_ended(),
+            Msg::Pause(_) => None,
+        };
+        if let Some((_, session)) = &recorder {
+            let free = gesture.hands_free();
+            if session.hands_free.swap(free, Ordering::Relaxed) != free {
+                status::set_hands_free(free);
+            }
+        }
+        match action {
             Some(Action::Start) => match MicRecorder::start() {
                 Ok(r) => {
-                    recorder = Some(r);
+                    recording_id += 1;
+                    let live_cfg = crate::config::live_or(&cfg);
+                    let session = Session::start(&live_cfg, r.buffer.clone(), stt.clone(), recording_id, pause_tx.clone());
+                    recorder = Some((r, session));
                     status::set_dictating(true);
                     if sounds {
                         platform::play_sound("Tink");
@@ -106,14 +166,20 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 recorder = None;
                 status::set_dictating(false);
                 status::set_phase(status::Phase::Idle);
+                overlay::hide();
             }
             Some(Action::Finish) => {
-                let Some(r) = recorder.take() else { continue };
+                let Some((r, session)) = recorder.take() else { continue };
+                let partial = session.partial();
+                drop(session);
                 status::set_dictating(false);
                 if sounds {
                     platform::play_sound("Pop");
                 }
                 let audio = r.finish();
+                if cfg.dictation.overlay {
+                    overlay::show(&overlay::State { phase: overlay::Phase::Transcribing, text: partial, ..Default::default() });
+                }
                 // The dictionary can change in the UI while whisp runs: use what is in force now.
                 let cfg = crate::config::live_or(&cfg);
                 let stt = stt.clone();
@@ -131,6 +197,14 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     Ok(())
 }
 
+/// The overlay's last word on a dictation, shown for a moment.
+fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
+    if cfg.dictation.overlay {
+        let state = overlay::State { phase, text: text.to_owned(), ..Default::default() };
+        overlay::flash(state, Duration::from_millis(if phase == overlay::Phase::Done { 1_400 } else { 3_000 }));
+    }
+}
+
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
     let dict = &cfg.dictation.replacements;
@@ -142,18 +216,23 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) ->
         Ok(p) => p,
         Err(e) => {
             status::set_phase(status::Phase::Idle);
+            overlay_result(cfg, overlay::Phase::Failed, "Could not transcribe: see whisp's log");
             return Err(e);
         }
     };
     let raw = dictionary::apply(&stt::join_text(&pieces), dict);
     if raw.trim().is_empty() {
         status::set_phase(status::Phase::Idle);
+        overlay_result(cfg, overlay::Phase::Failed, "No speech heard");
         log::info!("no speech heard");
         return Ok(());
     }
     let speech_ms = started.elapsed().as_millis();
     let (text, cleaned) = if cfg.dictation.cleanup {
         status::set_phase(status::Phase::Cleaning);
+        if cfg.dictation.overlay {
+            overlay::show(&overlay::State { phase: overlay::Phase::Cleaning, text: raw.clone(), ..Default::default() });
+        }
         match llm.clean(&raw, &words) {
             // The model may "fix" a replacement back: apply the dictionary once more.
             Ok(t) => (dictionary::apply(&t, dict), true),
@@ -179,7 +258,10 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) ->
     status::set_last_dictation(&raw, &text, speech_ms as u32, started.elapsed().as_millis() as u32);
     status::set_phase(status::Phase::Idle);
     log::info!("dictated {words} words ({audio_s:.1}s): speech {speech_ms} ms, total {} ms", started.elapsed().as_millis());
-    platform::paste_text(&text)
+    let pasted = platform::paste_text(&text);
+    let phase = if pasted.is_ok() { overlay::Phase::Done } else { overlay::Phase::Copied };
+    overlay_result(cfg, phase, &text);
+    pasted
 }
 
 #[cfg(test)]
@@ -217,5 +299,20 @@ mod tests {
         g.on(KeyEvent::Down, t);
         assert_eq!(g.on(KeyEvent::Chord, at(t, 50)), Some(Action::Cancel));
         assert_eq!(g.on(KeyEvent::Up, at(t, 400)), None);
+    }
+
+    #[test]
+    fn a_pause_finishes_hands_free_only() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.on(KeyEvent::Down, t);
+        assert!(!g.hands_free());
+        assert_eq!(g.pause_ended(), None, "holding the key: the release finishes it");
+        g.on(KeyEvent::Up, at(t, 100));
+        assert!(g.hands_free());
+        assert_eq!(g.pause_ended(), Some(Action::Finish));
+        assert!(!g.hands_free());
+        assert_eq!(g.pause_ended(), None, "only once");
+        assert_eq!(g.on(KeyEvent::Down, at(t, 5_000)), Some(Action::Start), "the next press starts a new one");
     }
 }
