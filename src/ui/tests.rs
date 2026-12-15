@@ -327,7 +327,7 @@ fn palette_finds_and_runs_commands() {
     app.run_cmd(items[0].cmd.clone());
     assert_eq!((app.screen, app.section), (Screen::Settings, Section::Dictionary));
 
-    app.overlay = Some(Overlay::Palette { query: "words".into(), sel: 0 });
+    app.overlay = Some(Overlay::Palette { query: "add words".into(), sel: 0 });
     let cmd = app.palette_items()[0].cmd.clone();
     assert_eq!(cmd, Cmd::AddWords);
     app.run_cmd(cmd);

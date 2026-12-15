@@ -393,7 +393,7 @@ impl App {
             Some(s) => lines.push(Line::from(vec![
                 label("Hold "),
                 keycap(&key_label(&s)),
-                label(" and speak, let go to paste. Tap it for hands-free."),
+                label(" and speak, let go to paste."),
             ])),
             None => lines.push(Line::from(vec![
                 Span::styled("No dictation shortcut yet. ", fg(WARN)),
@@ -407,6 +407,15 @@ impl App {
         } else {
             "Pasted as heard, no cleanup".to_owned()
         };
+        if dictation.is_some() {
+            let stop = self.cfg.dictation.auto_stop_seconds;
+            lines.push(Line::from(if stop > 0.0 {
+                vec![label("Or tap it and talk hands-free: whisp finishes after "), Span::styled(format!("{stop:.1} s").replace(".0 s", " s"), bold(FG)), label(" of quiet.")]
+            } else {
+                vec![label("Or tap it to talk hands-free, and tap again to finish.")]
+            }));
+        }
+        lines.push(Line::default());
         let mut info = vec![dim(&format!("{cleanup} · {}", super::settings::lang_name(&self.cfg.dictation.language)))];
         if let Some(last) = st.history.front() {
             info.push(dim(&format!("  ·  last at {}", last.at)));

@@ -59,6 +59,10 @@ impl Section {
 const LANGS: [(&str, &str); 3] = [("en", "English"), ("hi", "Hindi"), ("auto", "Detect (English or Hindi)")];
 /// Minutes a catch-up can cover.
 const CATCH_UP: [u32; 4] = [2, 5, 10, 15];
+/// Seconds of quiet that finish hands-free dictation (0: never).
+const AUTO_STOP: [f32; 5] = [1.5, 2.0, 3.0, 5.0, 0.0];
+/// What whisp does when a new version is out, and how it reads.
+const UPDATE_MODES: [(&str, &str); 3] = [("install", "install by themselves"), ("notify", "tell me, I'll run whisp update"), ("off", "never check")];
 
 pub(crate) fn lang_name(code: &str) -> String {
     LANGS.iter().find(|(c, _)| *c == code).map(|(_, n)| (*n).to_owned()).unwrap_or_else(|| code.to_owned())
@@ -82,6 +86,10 @@ pub(crate) enum Act {
     TestName,
     Alerts,
     CatchUp,
+    AutoStop,
+    LivePreview,
+    Overlay,
+    UpdateMode,
     Speakers,
     AutoRecord,
     NotesDir,
@@ -164,6 +172,16 @@ pub(crate) fn key_label(s: &Shortcut) -> String {
     }
 }
 
+/// 1.5 → "1.5", 2.0 → "2".
+fn secs(s: f32) -> String {
+    let t = format!("{s:.1}");
+    t.trim_end_matches(".0").to_owned()
+}
+
+fn update_mode_name(mode: &str) -> &'static str {
+    UPDATE_MODES.iter().find(|(m, _)| *m == mode).map(|(_, n)| *n).unwrap_or("install by themselves")
+}
+
 fn on_off(on: bool, rest: &str) -> Vec<Span<'static>> {
     let mut v = theme::switch(on);
     if !rest.is_empty() {
@@ -206,7 +224,7 @@ impl App {
                 vec![
                     shortcut_row(
                         Action::Dictation,
-                        "Hold it to talk and let go to paste. Tap it instead for hands-free, and tap again to finish. Enter records a new one, e types it, x turns it off, d restores the default.",
+                        "Hold it to talk and let go to paste. Or tap it to talk hands-free: whisp finishes when you pause (see Finish on a pause), or tap it again. Enter records a new one, e types it, x turns it off, d restores the default.",
                     )
                     .group("Shortcuts"),
                     shortcut_row(
@@ -225,6 +243,28 @@ impl App {
                         vec![Span::styled(lang_name(&d.language), theme::bold(theme::FG))],
                         "The language you dictate in. Detect is slower and can mistake one language for another, so pick yours if you always use the same one.",
                         Act::DictLang,
+                    ),
+                    Row::new(
+                        "Finish on a pause",
+                        if d.auto_stop_seconds > 0.0 {
+                            on_off(true, &format!("after {} s of quiet, in hands-free dictation", secs(d.auto_stop_seconds)))
+                        } else {
+                            on_off(false, "tap the shortcut again to finish")
+                        },
+                        "Tap the shortcut (instead of holding it) to dictate hands-free. whisp then finishes by itself once you stop talking for this long, and pastes. Enter changes it: 1.5, 2, 3 or 5 seconds, or off.",
+                        Act::AutoStop,
+                    ),
+                    Row::new(
+                        "Words as you speak",
+                        on_off(d.live_preview, "shown while you talk, then replaced by the final text"),
+                        "Re-reads the last few seconds about once a second so the words appear while you speak. Uses a little more of the Mac while you talk; the pasted text is always the full, careful pass.",
+                        Act::LivePreview,
+                    ),
+                    Row::new(
+                        "Floating overlay",
+                        on_off(d.overlay, "a small panel over every app while you dictate"),
+                        "Shows the level, the words, the pause countdown and what was pasted, at the bottom of the screen, whichever app you are in.",
+                        Act::Overlay,
                     ),
                     Row::new(
                         "Sounds",
@@ -397,7 +437,7 @@ impl App {
                     Some(status::Update::Installing(v)) => vec![Span::styled(format!("installing {v}…"), theme::fg(WARN))],
                     Some(status::Update::Installed(v)) => vec![Span::styled(format!("{v} installed"), theme::bold(OK)), theme::label("   restart whisp to use it")],
                     Some(status::Update::Failed(e)) => vec![Span::styled(format!("could not update: {e}"), theme::fg(theme::BAD))],
-                    None => vec![theme::label("up to date")],
+                    None => vec![theme::label("checked once a day"), theme::dim("   whisp update checks now")],
                 };
                 let cfg_path = self.cfg_path.clone().unwrap_or_else(crate::config::config_path);
                 vec![
@@ -409,6 +449,12 @@ impl App {
                     )
                     .group("Version"),
                     Row::new("Updates", update, "whisp checks for a new version once a day. whisp update installs it.", Act::Update),
+                    Row::new(
+                        "New versions",
+                        vec![Span::styled(update_mode_name(&self.cfg.update.auto).to_owned(), theme::bold(theme::FG))],
+                        "What whisp does when a new version is out: install it by itself (it is used from the next start), only tell you, or not check at all. Applies when whisp next starts.",
+                        Act::UpdateMode,
+                    ),
                     Row::new(
                         "Speech model",
                         vec![ok(speech), theme::label(&self.cfg.models.whisper)],
@@ -575,6 +621,34 @@ impl App {
                 );
                 self.cfg = crate::config::update_live(&self.cfg, |c| c.meeting.catch_up_minutes = next);
                 self.after_save(saved, &format!("Catch-ups cover the last {next} minutes"), "from the next call");
+            }
+            Act::AutoStop => {
+                let cur = self.cfg.dictation.auto_stop_seconds;
+                let i = AUTO_STOP.iter().position(|s| (s - cur).abs() < 0.05).map(|i| i + 1).unwrap_or(0);
+                let next = AUTO_STOP[i % AUTO_STOP.len()];
+                let saved = crate::config::save_setting_item(
+                    self.cfg_path.as_deref(),
+                    "dictation",
+                    "auto_stop_seconds",
+                    toml_edit::value(f64::from(next)),
+                );
+                self.cfg = crate::config::update_live(&self.cfg, |c| c.dictation.auto_stop_seconds = next);
+                let what = if next > 0.0 { format!("Hands-free finishes after {} s of quiet", secs(next)) } else { "Hands-free finishes when you tap again".to_owned() };
+                self.after_save(saved, &what, "from the next dictation");
+            }
+            Act::LivePreview => {
+                let on = !self.cfg.dictation.live_preview;
+                self.save_flag("dictation", "live_preview", on, "Words as you speak", "from the next dictation", |c| c.dictation.live_preview = on);
+            }
+            Act::Overlay => {
+                let on = !self.cfg.dictation.overlay;
+                self.save_flag("dictation", "overlay", on, "Floating overlay", "from the next dictation", |c| c.dictation.overlay = on);
+            }
+            Act::UpdateMode => {
+                let cur = self.cfg.update.auto.clone();
+                let i = UPDATE_MODES.iter().position(|(m, _)| *m == cur).map(|i| i + 1).unwrap_or(0);
+                let (mode, name) = UPDATE_MODES[i % UPDATE_MODES.len()];
+                self.save_text("update", "auto", mode, &format!("New versions: {name}"), "when whisp next starts", |c| c.update.auto = mode.into());
             }
             Act::Speakers => {
                 let on = !self.cfg.meeting.speakers;
