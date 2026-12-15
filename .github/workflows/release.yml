@@ -3,8 +3,12 @@ name: CI and release
 # One workflow, so every commit is built and tested once.
 #  - Push to main: Linux tests + clippy only.
 #  - Pull request or manual run: also an Apple Silicon test + build.
+#  - Release: Actions → "CI and release" → Run workflow on main with a version (0.3.0) or
+#    patch/minor/major. It bumps Cargo.toml, commits and tags vX.Y.Z on main, then does the
+#    same as a pushed tag.
 #  - Push a tag like v0.1.0 (must match Cargo.toml): the same, plus an Intel build, then
 #    a GitHub release and the npm packages (whisp-cli, whisp-cli-darwin-arm64/-x64).
+#    Installed copies of whisp pick the new version up by themselves (see src/update.rs).
 # npm trusts this file by name (release.yml), so don't rename it.
 on:
   push:
@@ -12,19 +16,77 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release:
+        description: "Release a new version: patch, minor, major or e.g. 0.3.0 (empty = only build)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release }}
 
 jobs:
+  # Works out whether this run ships a release, and for a manual release bumps and tags it.
+  prepare:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # push the version bump and tag (manual releases only)
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      ref: ${{ steps.v.outputs.ref }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: v
+        env:
+          WANT: ${{ inputs.release }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ -z "$WANT" ]]; then
+            echo "ref=$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Release from main only"; exit 1; }
+          have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          IFS=. read -r ma mi pa <<< "$have"
+          case "$WANT" in
+            patch) v="$ma.$mi.$((pa + 1))" ;;
+            minor) v="$ma.$((mi + 1)).0" ;;
+            major) v="$((ma + 1)).0.0" ;;
+            *) v="${WANT#v}" ;;
+          esac
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::\"$WANT\" is not patch, minor, major or X.Y.Z"; exit 1; }
+          if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
+            echo "::error::v$v already exists"; exit 1
+          fi
+          if [[ "$v" != "$have" ]]; then
+            perl -0pi -e "s/^version = \".*?\"/version = \"$v\"/m" Cargo.toml
+            # the lock file's entry for whisp itself
+            perl -0pi -e "s/(name = \"whisp\"\nversion = \")[^\"]+/\${1}$v/" Cargo.lock
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -am "Release $v"
+          fi
+          git tag "v$v"
+          git push origin HEAD:main "v$v"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "Releasing $v (was $have)" >> "$GITHUB_STEP_SUMMARY"
+
   linux:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -36,20 +98,24 @@ jobs:
   macos:
     # Mac runners are shared with your other repos and queue up, so a plain push to main
     # only runs the Linux job. Pull requests, tags and manual runs build on the Mac.
+    needs: prepare
     if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
         # Intel runners are only needed to ship a release.
-        arch: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["arm64","x64"]' || '["arm64"]') }}
+        arch: ${{ fromJSON(needs.prepare.outputs.version && '["arm64","x64"]' || '["arm64"]') }}
     runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
-      - name: Tag matches Cargo.toml
-        if: startsWith(github.ref, 'refs/tags/v')
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - name: Version matches Cargo.toml
+        if: env.VERSION
         run: |
-          want="${GITHUB_REF_NAME#v}"
           have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-          test "$want" = "$have" || { echo "::error::Tag $GITHUB_REF_NAME but Cargo.toml says $have"; exit 1; }
+          test "$VERSION" = "$have" || { echo "::error::Releasing $VERSION but Cargo.toml says $have"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
@@ -57,7 +123,7 @@ jobs:
       - run: ./target/release/whisp --help && ./target/release/whisp models list
       - name: Package
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-dev"; fi
+          v="${VERSION:-0.0.0-dev}"
           npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}"
           tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
       - uses: actions/upload-artifact@v7
@@ -66,15 +132,20 @@ jobs:
           path: dist/
 
   publish:
-    needs: [linux, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, linux, macos]
+    if: needs.prepare.outputs.version
     runs-on: ubuntu-latest
     environment: release
     permissions:
       contents: write   # create the GitHub release
       id-token: write   # npm provenance and trusted publishing
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: v${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
       - uses: actions/download-artifact@v8
         with:
           path: dist
@@ -87,13 +158,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
-          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
+          gh release upload "$TAG" dist/*.tar.gz --clobber
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |
           npm install -g npm@latest
-          v="${GITHUB_REF_NAME#v}"
+          v="$VERSION"
           publish() {  # skips a version that is already on npm (e.g. published by hand)
             name="$(node -p "require('./package.json').name")"
             if npm view "$name@$v" version >/dev/null 2>&1; then

@@ -17,6 +17,7 @@ mod status;
 mod stt;
 mod theme;
 mod transcript;
+mod update;
 mod ui;
 mod voices;
 
@@ -92,6 +93,12 @@ enum Command {
     },
     /// Check models, permissions and settings.
     Doctor,
+    /// Update whisp to the latest version (through npm if it was installed with npm).
+    Update {
+        /// Only say whether a newer version exists.
+        #[arg(long)]
+        check: bool,
+    },
     /// Write the default config file and print its path.
     InitConfig,
 }
@@ -220,6 +227,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
         Command::Meeting { title } => {
             let title = if title.is_empty() { format!("Meeting {}", chrono::Local::now().format("%H:%M")) } else { title.join(" ") };
@@ -292,6 +300,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
+    runtime().spawn(update::background(cfg.update.clone()));
     if !platform::accessibility_trusted(true) {
         log::warn!("Accessibility is off for this terminal: dictation will be copied, not pasted.");
     }
