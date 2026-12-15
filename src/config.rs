@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct Config {
     pub dictation: Dictation,
     pub meeting: Meeting,
@@ -62,9 +63,6 @@ pub struct Meeting {
     pub end_after_seconds: u32,
     /// Folder the notes are written to.
     pub notes_dir: PathBuf,
-    /// Shortcut that starts and stops a meeting recording from any app, such as
-    /// "ctrl+option+m". Empty turns it off.
-    pub shortcut: String,
     /// Tell the remote voices apart after the call (Speaker 1, Speaker 2, or the names you gave
     /// them) instead of labelling them all "Others". Runs on the Mac.
     pub speakers: bool,
@@ -113,17 +111,6 @@ pub struct Llm {
     pub fast_cleanup: bool,
 }
 
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            dictation: Dictation::default(),
-            meeting: Meeting::default(),
-            models: Models::default(),
-            llm: Llm::default(),
-            prices: BTreeMap::new(),
-        }
-    }
-}
 
 impl Default for Dictation {
     fn default() -> Self {
@@ -148,7 +135,6 @@ impl Default for Meeting {
             chunk_seconds: 15,
             end_after_seconds: 20,
             notes_dir: home().join("Notes").join("whisp"),
-            shortcut: "ctrl+option+m".into(),
             speakers: true,
             name_heard_as: Vec::new(),
             alert_on_name: true,
@@ -208,8 +194,17 @@ static LIVE: std::sync::RwLock<Option<std::sync::Arc<Config>>> = std::sync::RwLo
 
 /// The settings in force now. The terminal UI changes some of them while whisp runs (your name,
 /// shortcuts); work that starts later (a new call) reads them from here.
-pub fn live() -> std::sync::Arc<Config> {
-    LIVE.read().ok().and_then(|g| g.clone()).unwrap_or_default()
+pub fn live_or(fallback: &std::sync::Arc<Config>) -> std::sync::Arc<Config> {
+    LIVE.read().ok().and_then(|g| g.clone()).unwrap_or_else(|| fallback.clone())
+}
+
+/// Changes the live settings with `f`, starting from `base` when none are set yet.
+pub fn update_live(base: &std::sync::Arc<Config>, f: impl FnOnce(&mut Config)) -> std::sync::Arc<Config> {
+    let mut c = (*live_or(base)).clone();
+    f(&mut c);
+    let c = std::sync::Arc::new(c);
+    set_live(c.clone());
+    c
 }
 
 pub fn set_live(cfg: std::sync::Arc<Config>) {

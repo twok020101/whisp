@@ -14,6 +14,7 @@ mod shortcut;
 mod stats;
 mod status;
 mod stt;
+mod theme;
 mod transcript;
 mod ui;
 mod voices;
@@ -151,6 +152,7 @@ fn main() {
 
 fn real_main(cli: Cli) -> Result<()> {
     let cfg = Arc::new(Config::load(cli.config.as_deref())?);
+    config::set_live(cfg.clone());
     let command = cli.command.unwrap_or(Command::Ui);
     match command {
         Command::InitConfig => {
@@ -235,7 +237,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone() };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone() };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -275,6 +277,7 @@ fn ctrl_c() -> Result<Arc<AtomicBool>> {
 }
 
 struct Started {
+    stt: Arc<Transcriber>,
     llm: Arc<dyn llm::Provider>,
     quit: Arc<AtomicBool>,
     shortcuts: Arc<shortcut::Shortcuts>,
@@ -358,7 +361,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         describe(shortcut::Action::Meeting),
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { llm, quit, shortcuts, manual })
+    Ok(Started { stt, llm, quit, shortcuts, manual })
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);

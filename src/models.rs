@@ -118,8 +118,7 @@ async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
         let chunk = chunk?;
         out.write_all(&chunk)?;
         done += chunk.len() as u64;
-        if total > 0 {
-            let pct = done * 100 / total;
+        if let Some(pct) = (done * 100).checked_div(total) {
             if pct / 5 != last_pct / 5 {
                 last_pct = pct;
                 print!("\r  {pct:>3}% of {} MB", total / 1_000_000);

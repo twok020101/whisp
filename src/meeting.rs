@@ -414,7 +414,7 @@ impl Manual {
         }
         let objects = platform::call_state(&self.cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
         let title = format!("Meeting {}", chrono::Local::now().format("%H:%M"));
-        let s = Session::start(self.cfg.clone(), self.stt.clone(), self.llm.clone(), title.clone(), objects)?;
+        let s = Session::start(crate::config::live_or(&self.cfg), self.stt.clone(), self.llm.clone(), title.clone(), objects)?;
         *slot = Some(s);
         Ok(Toggled::Started(title))
     }
@@ -447,7 +447,7 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         match (&mut session, state.in_call) {
             (None, true) => {
                 let title = format!("Teams call {}", chrono::Local::now().format("%H:%M"));
-                match Session::start(cfg.clone(), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
+                match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
                     Ok(s) => session = Some((s, state.process_objects)),
                     Err(e) => log::error!("could not start recording the call: {e:#}"),
                 }
