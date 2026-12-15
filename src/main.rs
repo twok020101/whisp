@@ -6,10 +6,12 @@ mod config;
 mod diarize;
 mod dictionary;
 mod dictation;
+mod live;
 mod llm;
 mod meeting;
 mod mention;
 mod models;
+mod overlay;
 mod platform;
 mod shortcut;
 mod stats;
@@ -93,6 +95,9 @@ enum Command {
     },
     /// Check models, permissions and settings.
     Doctor,
+    /// The dictation overlay window (started by whisp itself).
+    #[command(hide = true)]
+    Overlay,
     /// Update whisp to the latest version (through npm if it was installed with npm).
     Update {
         /// Only say whether a newer version exists.
@@ -227,6 +232,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
         Command::Meeting { title } => {

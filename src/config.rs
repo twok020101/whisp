@@ -63,6 +63,14 @@ pub struct Dictation {
     pub replacements: BTreeMap<String, String>,
     /// Play a short sound when recording starts and stops.
     pub sounds: bool,
+    /// Hands-free dictation (a tap of the key) finishes by itself after this many seconds of
+    /// silence once you have said something. 0 turns it off (then the next press finishes it).
+    pub auto_stop_seconds: f32,
+    /// Show the words as you speak (re-transcribes the recent audio about once a second).
+    pub live_preview: bool,
+    /// A small floating panel at the bottom of the screen while you dictate: the level, the
+    /// words so far, the pause countdown, then what was pasted.
+    pub overlay: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +151,9 @@ impl Default for Dictation {
             words: Vec::new(),
             replacements: BTreeMap::new(),
             sounds: true,
+            auto_stop_seconds: 2.0,
+            live_preview: true,
+            overlay: true,
         }
     }
 }
