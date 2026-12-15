@@ -1,0 +1,373 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::backend::TestBackend;
+use ratatui::widgets::ListState;
+use ratatui::Terminal;
+
+use super::draw::transcript_line;
+use super::palette::Cmd;
+use super::widgets::compact;
+use super::*;
+use crate::config::Config;
+use crate::llm::{ModelInfo, Provider};
+use crate::meeting::Manual;
+use crate::shortcut::{Action, Shortcut, Shortcuts};
+use crate::stt::Transcriber;
+use crate::{status, theme, transcript};
+
+fn app_with(cfg: Config, cfg_path: Option<PathBuf>) -> (App, Arc<Shortcuts>, Receiver<Msg>) {
+    let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+    let llm: Arc<dyn Provider> = Arc::from(crate::llm::from_config(&cfg.llm, rt).unwrap());
+    let stt = Arc::new(Transcriber::new("x".into(), "y".into(), 0));
+    let cfg = Arc::new(cfg);
+    let (shortcuts, _) = Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+    let shortcuts = Arc::new(shortcuts);
+    let manual = Arc::new(Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+    let (tx, rx) = channel();
+    let app = App::new(cfg, cfg_path, Parts { stt, llm, shortcuts: shortcuts.clone(), manual }, tx);
+    (app, shortcuts, rx)
+}
+
+fn screen(term: &Terminal<TestBackend>) -> String {
+    let buf = term.backend().buffer();
+    (0..buf.area.height)
+        .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+        .collect()
+}
+
+fn press(c: KeyCode) -> KeyEvent {
+    KeyEvent::new(c, KeyModifiers::NONE)
+}
+
+fn type_in(app: &mut App, text: &str) {
+    for c in text.chars() {
+        app.on_input_key(press(KeyCode::Char(c)));
+    }
+    app.on_input_key(press(KeyCode::Enter));
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("whisp-ui-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Draws and, with WHISP_DUMP_UI set, writes the screen as text and HTML for screenshots.
+fn draw(app: &mut App, term: &mut Terminal<TestBackend>, name: &str) -> String {
+    term.draw(|f| app.draw(f)).unwrap();
+    let text = screen(term);
+    if let Ok(dir) = std::env::var("WHISP_DUMP_UI") {
+        std::fs::write(format!("{dir}/{name}.txt"), &text).unwrap();
+        std::fs::write(format!("{dir}/{name}.html"), crate::snapshot::html(term.backend().buffer(), "#15141b")).unwrap();
+    }
+    text
+}
+
+#[test]
+fn selection_stays_in_range() {
+    let mut s = ListState::default();
+    move_sel(&mut s, 3, 1);
+    assert_eq!(s.selected(), Some(1));
+    move_sel(&mut s, 3, 10);
+    assert_eq!(s.selected(), Some(2));
+    move_sel(&mut s, 3, -10);
+    assert_eq!(s.selected(), Some(0));
+    move_sel(&mut s, 0, 1);
+    assert_eq!(s.selected(), None);
+}
+
+#[test]
+fn every_screen_draws() {
+    theme::set_true_color(true);
+    let dir = temp_dir("draw");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    cfg.meeting.my_name = "Kshitij".into();
+    cfg.meeting.name_heard_as = vec!["Shitij".into()];
+    cfg.dictation.words = vec!["Kubernetes".into(), "Bedrock".into()];
+    cfg.dictation.replacements.insert("cube control".into(), "kubectl".into());
+    cfg.meeting.notes_dir = dir.clone();
+    let note = transcript::note_markdown(
+        "Standup",
+        "2026-12-15 10:00",
+        5,
+        Some("## Summary\n- Launch moves to Thursday\n- Pricing goes to the team before the call\n## Action items\n- [ ] ship it — Speaker 1\n- [x] send the deck — Kshitij"),
+        "[00:00] Kshitij (en): hi everyone, quick one today\n[00:04] Speaker 1 (hi): namaste, I have two updates\n[00:09] Asha (en): pricing is ready\n",
+    );
+    std::fs::write(dir.join("2026-12-15 1000 Standup.md"), note).unwrap();
+    std::fs::write(dir.join("2026-12-14 1600 Pricing review.md"), transcript::note_markdown("Pricing review", "2026-12-14 16:00", 30, None, "[00:00] Kshitij (en): ok\n")).unwrap();
+    let (mut app, _, _) = app_with(cfg, None);
+    app.models = vec![
+        ModelInfo { id: "global.anthropic.claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), provider: "Anthropic".into(), kind: "profile" },
+        ModelInfo { id: "global.anthropic.claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), provider: "Anthropic".into(), kind: "profile" },
+        ModelInfo { id: "amazon.nova-lite-v1:0".into(), name: "Nova Lite".into(), provider: "Amazon".into(), kind: "on demand" },
+    ];
+    app.models_state.select(Some(0));
+    app.tests.insert(app.models[0].id.clone(), Ok(("Cleaned.".into(), 420)));
+    app.reload_notes();
+    app.refresh_summary();
+    status::set_last_dictation("um so the launch moves to thursday", "So the launch moves to Thursday.", 300, 700);
+    status::set_last_dictation("tell the team about the new pricing", "Tell the team about the new pricing.", 280, 650);
+
+    let mut all = String::new();
+    for (w, h) in [(130, 40), (96, 30)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for s in Screen::ALL {
+            app.go(s);
+            app.load_preview();
+            if s == Screen::Settings {
+                for sec in Section::ALL {
+                    app.section = sec;
+                    all.push_str(&draw(&mut app, &mut term, &format!("{w}-settings-{}", sec.name().to_lowercase())));
+                }
+            } else {
+                all.push_str(&draw(&mut app, &mut term, &format!("{w}-{}", s.name().to_lowercase())));
+            }
+        }
+        // Dialogs.
+        app.go(Screen::Now);
+        app.overlay = Some(Overlay::Palette { query: String::new(), sel: 0 });
+        all.push_str(&draw(&mut app, &mut term, &format!("{w}-palette")));
+        app.overlay = Some(Overlay::Palette { query: "dict".into(), sel: 0 });
+        all.push_str(&draw(&mut app, &mut term, &format!("{w}-palette-query")));
+        app.overlay = Some(Overlay::Help);
+        all.push_str(&draw(&mut app, &mut term, &format!("{w}-help")));
+        app.overlay = None;
+        app.go(Screen::Notes);
+        let standup = app.visible_notes().iter().position(|p| p.to_string_lossy().contains("Standup")).unwrap();
+        app.notes_state.select(Some(standup));
+        app.load_preview();
+        app.start_naming();
+        assert!(app.naming.is_some(), "the note has speakers to name");
+        all.push_str(&draw(&mut app, &mut term, &format!("{w}-naming")));
+        app.naming = None;
+    }
+    assert!(all.contains("⌃⌥M"), "shortcuts read the macOS way");
+    assert!(all.contains("Standup"));
+    assert!(all.contains("Kshitij"));
+    assert!(all.contains("1 voice without a name"), "the note says a voice needs a name");
+    assert!(all.contains("Bedrock") && all.contains("kubectl"));
+
+    // Live phases on Now.
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    app.go(Screen::Now);
+    status::set_phase(status::Phase::Listening);
+    for i in 0..60 {
+        status::set_level(((i as f32) * 0.3).sin().abs() * 0.6);
+    }
+    status::set_partial("so the launch moves to");
+    status::set_auto_stop_in(Some(1.2));
+    let text = draw(&mut app, &mut term, "130-now-listening");
+    assert!(text.contains("so the launch moves to"), "the live words show");
+    status::set_phase(status::Phase::Cleaning);
+    draw(&mut app, &mut term, "130-now-cleaning");
+    status::set_auto_stop_in(None);
+    status::set_partial("");
+    status::set_phase(status::Phase::Idle);
+
+    // Small and tiny terminals still draw.
+    for (w, h) in [(80, 24), (60, 16), (30, 8)] {
+        let mut small = Terminal::new(TestBackend::new(w, h)).unwrap();
+        for s in Screen::ALL {
+            app.go(s);
+            small.draw(|f| app.draw(f)).unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn settings_sets_and_saves_a_shortcut() {
+    let dir = temp_dir("keys");
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    let (mut app, shortcuts, rx) = app_with(cfg, Some(cfg_path.clone()));
+    app.go_section(Section::General);
+
+    // Meeting row, type a new shortcut.
+    app.settings_key(press(KeyCode::Down));
+    app.settings_key(press(KeyCode::Char('e')));
+    app.buffer.clear();
+    type_in(&mut app, "ctrl+cmd+r");
+    let want = Shortcut::parse("ctrl+cmd+r").unwrap();
+    assert_eq!(shortcuts.get(Action::Meeting), Some(want));
+    assert_eq!(Config::load(Some(&cfg_path)).unwrap().meeting.hotkey, "ctrl+cmd+r");
+
+    // A modifier on its own is refused for meetings.
+    app.set_shortcut(Action::Meeting, Shortcut::parse("fn").ok());
+    assert_eq!(shortcuts.get(Action::Meeting), Some(want));
+
+    // Recording one by pressing it: the key listener delivers what was pressed.
+    app.settings_key(press(KeyCode::Enter));
+    assert!(shortcuts.capturing());
+    let f5 = Shortcut::parse("f5").unwrap();
+    assert!(shortcuts.deliver_capture(Some(f5)));
+    while let Ok(m) = rx.try_recv() {
+        app.on_msg(m);
+    }
+    assert_eq!(shortcuts.get(Action::Meeting), Some(f5));
+    assert!(app.capturing.is_none());
+
+    // Off, and back to the default.
+    app.settings_key(press(KeyCode::Char('x')));
+    assert_eq!(shortcuts.get(Action::Meeting), None);
+    assert_eq!(Config::load(Some(&cfg_path)).unwrap().meeting.hotkey, "");
+    app.settings_key(press(KeyCode::Char('d')));
+    assert_eq!(shortcuts.get(Action::Meeting), Shortcut::parse("ctrl+option+m").ok());
+
+    // Toggles save too.
+    app.settings_key(press(KeyCode::End)); // Sounds
+    app.settings_key(press(KeyCode::Enter));
+    assert!(!Config::load(Some(&cfg_path)).unwrap().dictation.sounds);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn you_saves_name_spellings_and_a_heard_name() {
+    let dir = temp_dir("you");
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
+    app.go_section(Section::You);
+
+    app.settings_key(press(KeyCode::Enter)); // Your name
+    type_in(&mut app, "Kshitij");
+    assert_eq!(app.cfg.meeting.my_name, "Kshitij");
+    assert_eq!(crate::config::live_or(&app.cfg).meeting.my_name, "Kshitij");
+    assert_eq!(app.rows_sel[Section::You.index()], 2, "the next step, testing the name, is selected");
+
+    app.rows_sel[Section::You.index()] = 1;
+    app.settings_key(press(KeyCode::Enter)); // Also heard as
+    type_in(&mut app, "Shitij, क्षितिज");
+
+    // The name test heard something else: whisp asks, y adds it.
+    app.on_msg(Msg::NameHeard(Ok("Kshitiz".into())));
+    assert!(matches!(app.name_test, NameTest::Idle), "close spellings are already caught");
+    app.on_msg(Msg::NameHeard(Ok("Chitty".into())));
+    assert!(matches!(app.name_test, NameTest::Ask(_)));
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let text = draw(&mut app, &mut term, "100-ask-name");
+    assert!(text.contains("Chitty"));
+    app.ask_key(press(KeyCode::Char('y')));
+    let saved = Config::load(Some(&cfg_path)).unwrap();
+    assert_eq!(saved.meeting.my_name, "Kshitij");
+    assert_eq!(saved.meeting.name_heard_as, vec!["Shitij", "क्षितिज", "Chitty"]);
+
+    // Toggles and cycles.
+    app.rows_sel[Section::You.index()] = 3;
+    app.settings_key(press(KeyCode::Enter));
+    assert!(!Config::load(Some(&cfg_path)).unwrap().meeting.alert_on_name);
+    app.rows_sel[Section::You.index()] = 4;
+    app.settings_key(press(KeyCode::Enter));
+    assert_eq!(Config::load(Some(&cfg_path)).unwrap().meeting.catch_up_minutes, 10);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn dictionary_adds_edits_and_removes() {
+    let dir = temp_dir("dict");
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, "# mine\n[meeting]\nmy_name = \"K\"\n").unwrap();
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
+    app.go_section(Section::Dictionary);
+
+    app.settings_key(press(KeyCode::Char('a')));
+    type_in(&mut app, "Kubernetes, Bedrock, kubernetes");
+    assert_eq!(app.cfg.dictation.words, vec!["Kubernetes", "Bedrock"], "duplicates are skipped");
+    app.settings_key(press(KeyCode::Char('r')));
+    type_in(&mut app, "cube control = kubectl");
+    app.settings_key(press(KeyCode::Char('r')));
+    type_in(&mut app, "not a replacement");
+    assert_eq!(app.cfg.dictation.replacements.len(), 1, "a line without = is refused");
+
+    let saved = Config::load(Some(&cfg_path)).unwrap();
+    assert_eq!(saved.dictation.words, vec!["Kubernetes", "Bedrock"]);
+    assert_eq!(saved.dictation.replacements["cube control"], "kubectl");
+    assert_eq!(saved.meeting.my_name, "K", "the rest of the file is kept");
+    assert!(std::fs::read_to_string(&cfg_path).unwrap().starts_with("# mine"));
+
+    // Rows: Kubernetes, Bedrock, + Add words, cube control, + Add a replacement.
+    app.rows_sel[Section::Dictionary.index()] = 3;
+    app.settings_key(press(KeyCode::Enter));
+    assert_eq!(app.buffer, "cube control = kubectl");
+    app.buffer.clear();
+    type_in(&mut app, "cube cuddle -> kubectl");
+    assert!(!app.cfg.dictation.replacements.contains_key("cube control"));
+    assert_eq!(app.cfg.dictation.replacements["cube cuddle"], "kubectl");
+    app.rows_sel[Section::Dictionary.index()] = 0;
+    app.settings_key(press(KeyCode::Char('x')));
+    assert_eq!(app.cfg.dictation.words, vec!["Bedrock"]);
+    assert_eq!(Config::load(Some(&cfg_path)).unwrap().dictation.words, vec!["Bedrock"]);
+
+    let mut term = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    app.go(Screen::Settings);
+    let text = draw(&mut app, &mut term, "110-dictionary");
+    assert!(text.contains("Bedrock") && text.contains("cube cuddle") && text.contains("kubectl"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn palette_finds_and_runs_commands() {
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    cfg.meeting.notes_dir = temp_dir("palette");
+    let (mut app, _, _) = app_with(cfg.clone(), None);
+    app.overlay = Some(Overlay::Palette { query: "dict".into(), sel: 0 });
+    let items = app.palette_items();
+    assert_eq!(items[0].cmd, Cmd::Section(Section::Dictionary), "best match first: {}", items[0].title);
+    app.overlay = None;
+    app.run_cmd(items[0].cmd.clone());
+    assert_eq!((app.screen, app.section), (Screen::Settings, Section::Dictionary));
+
+    app.overlay = Some(Overlay::Palette { query: "words".into(), sel: 0 });
+    let cmd = app.palette_items()[0].cmd.clone();
+    assert_eq!(cmd, Cmd::AddWords);
+    app.run_cmd(cmd);
+    assert_eq!(app.input, Input::DictWord(None), "typing words starts right away");
+    assert!(app.overlay.is_none());
+
+    app.input = Input::None;
+    app.overlay = Some(Overlay::Palette { query: String::new(), sel: 0 });
+    assert!(app.palette_items().iter().all(|i| i.group != "Switch"), "switches wait for a query");
+    app.run_cmd(Cmd::Quit);
+    assert!(app.quit);
+    std::fs::remove_dir_all(&cfg.meeting.notes_dir).unwrap();
+}
+
+#[test]
+fn heard_names_lose_filler_and_punctuation() {
+    assert_eq!(heard_name("Hi, I'm Kshitij."), "Kshitij");
+    assert_eq!(heard_name(" क्षितिज। "), "क्षितिज");
+    assert_eq!(heard_name("um"), "");
+}
+
+#[test]
+fn transcript_lines_are_recognised() {
+    let l = transcript_line("[01:05] Speaker 2 (hi): ok", "Me").unwrap();
+    assert!(l.spans.iter().any(|s| s.content.contains("Speaker 2")));
+    assert!(transcript_line("[link] not: a line", "Me").is_none());
+    assert_eq!(compact(1234), "1.2k");
+    assert_eq!(short_model("global.anthropic.claude-haiku-5-5"), "claude-haiku-5-5");
+}
+
+#[test]
+fn notes_are_named_from_their_file() {
+    let p = PathBuf::from("/n/2026-12-15 1030 Standup call.md");
+    assert_eq!(note_parts(&p), ("2026-12-15".into(), "10:30".into(), "Standup call".into(), false));
+    let live = PathBuf::from("/n/2026-12-15 1030 Teams.live.md");
+    assert!(note_parts(&live).3);
+}
+
+#[test]
+fn errors_are_shortened() {
+    assert_eq!(short_error("a\nb"), "a");
+    assert_eq!(short_error(&"x".repeat(500)).len(), 160);
+}

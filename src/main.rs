@@ -12,6 +12,8 @@ mod mention;
 mod models;
 mod platform;
 mod shortcut;
+#[cfg(test)]
+mod snapshot;
 mod stats;
 mod status;
 mod stt;

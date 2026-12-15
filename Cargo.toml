@@ -34,6 +34,7 @@ ctrlc = "3"
 sherpa-onnx = "2.0.4"
 bzip2 = "0.4"
 tar = "0.4"
+unicode-width = "0.2"
 
 [dev-dependencies]
 hound = "3"

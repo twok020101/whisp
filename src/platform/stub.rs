@@ -19,6 +19,10 @@ pub fn paste_text(_text: &str) -> Result<()> {
     bail!(ONLY_MAC)
 }
 
+pub fn copy_text(_text: &str) -> Result<()> {
+    bail!(ONLY_MAC)
+}
+
 pub fn call_state(_apps: &[String]) -> Result<CallState> {
     bail!(ONLY_MAC)
 }
