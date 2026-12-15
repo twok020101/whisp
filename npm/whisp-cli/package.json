@@ -7,7 +7,7 @@
   "homepage": "https://github.com/twok020101/whisp#readme",
   "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "meeting-notes"],
   "bin": { "whisp": "bin/whisp.js" },
-  "files": ["bin/whisp.js", "README.md"],
+  "files": ["bin/whisp.js", "README.md", "LICENSE"],
   "os": ["darwin"],
   "engines": { "node": ">=18" },
   "optionalDependencies": {

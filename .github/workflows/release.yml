@@ -61,18 +61,28 @@ jobs:
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --generate-notes --verify-tag
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 || gh release create "$GITHUB_REF_NAME" --generate-notes --verify-tag
+          gh release upload "$GITHUB_REF_NAME" dist/*.tar.gz --clobber
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |
           npm install -g npm@latest
           v="${GITHUB_REF_NAME#v}"
+          publish() {  # skips a version that is already on npm (e.g. published by hand)
+            name="$(node -p "require('./package.json').name")"
+            if npm view "$name@$v" version >/dev/null 2>&1; then
+              echo "$name@$v is already on npm, skipping"
+            else
+              npm publish --access public --provenance
+            fi
+          }
           for arch in arm64 x64; do
-            (cd "dist/npm-$arch" && npm publish --access public --provenance)
+            (cd "dist/npm-$arch" && publish)
           done
           cd npm/whisp-cli
-          cp ../../README.md .
+          cp ../../README.md ../../LICENSE .
           npm pkg set version="$v" \
             "optionalDependencies.whisp-cli-darwin-arm64=$v" \
             "optionalDependencies.whisp-cli-darwin-x64=$v"
-          npm publish --access public --provenance
+          publish
