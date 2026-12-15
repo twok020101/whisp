@@ -174,7 +174,7 @@ are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
 1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock` follows. Commit.
 2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
 
-The Release workflow tests and builds on Apple Silicon and Intel runners, creates the GitHub
+The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon and Intel runners, creates the GitHub
 release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plus
 `whisp-cli-darwin-arm64` and `whisp-cli-darwin-x64`, which hold the binaries. npm installs only the
 one that matches the Mac.

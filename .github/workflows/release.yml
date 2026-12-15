@@ -1,39 +1,59 @@
-name: Release
+name: CI and release
 
-# Push a tag like v0.1.0 (it must match the version in Cargo.toml) to build
-# whisp for Apple Silicon and Intel Macs, attach both to a GitHub release,
-# and publish whisp-cli to npm.
+# One workflow, so every commit is built and tested once.
+#  - Push to main or a pull request: Linux tests + clippy, and an Apple Silicon test + build.
+#  - Push a tag like v0.1.0 (must match Cargo.toml): the same, plus an Intel build, then
+#    a GitHub release and the npm packages (whisp-cli, whisp-cli-darwin-arm64/-x64).
+# npm trusts this file by name (release.yml), so don't rename it.
 on:
   push:
+    branches: [main]
     tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
-  build:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo clippy --locked
+
+  macos:
     strategy:
       matrix:
-        include:
-          - arch: arm64
-            runner: macos-latest
-          - arch: x64
-            runner: macos-15-intel
-    runs-on: ${{ matrix.runner }}
+        # Intel runners are only needed to ship a release.
+        arch: ${{ fromJSON(startsWith(github.ref, 'refs/tags/v') && '["arm64","x64"]' || '["arm64"]') }}
+    runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v7
       - name: Tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
         run: |
           want="${GITHUB_REF_NAME#v}"
           have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           test "$want" = "$have" || { echo "::error::Tag $GITHUB_REF_NAME but Cargo.toml says $have"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: ./target/release/whisp --help
+      - run: ./target/release/whisp --help && ./target/release/whisp models list
       - name: Package
         run: |
-          v="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then v="${GITHUB_REF_NAME#v}"; else v="0.0.0-dev"; fi
           npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}"
           tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
       - uses: actions/upload-artifact@v7
@@ -42,7 +62,8 @@ jobs:
           path: dist/
 
   publish:
-    needs: build
+    needs: [linux, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: release
     permissions:
