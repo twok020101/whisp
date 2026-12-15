@@ -103,7 +103,7 @@ it can contain meeting text, so check it before sharing any part of it.
 
 ## Terminal UI
 
-`whisp` opens a full-screen terminal UI. Keys `1`-`5` switch tabs, `q` quits.
+`whisp` opens a full-screen terminal UI. Keys `1`-`7` switch tabs, `q` quits.
 
 - **Home:** settings, current models, the last dictation (what was heard, what was pasted) and a
   live log. `m` starts or stops a manual meeting recording.
@@ -120,6 +120,11 @@ it can contain meeting text, so check it before sharing any part of it.
   modifiers (`ctrl+option+m`, `cmd+shift+f5`, `f5`). `e` types it instead, `x` turns it off, `d`
   restores the default. Changes apply at once and are saved to the config file. whisp only
   listens, so the app in front still receives the key: pick one it does not use.
+- **Dictionary:** your personal dictionary. *Words & names* (`a` to add, comma-separated) help
+  Whisper hear them and tell the cleanup model how to spell them. *Replacements* (`r`, typed as
+  `heard = written`) fix what it still gets wrong, as whole words in any capitalisation, in
+  dictation, meeting transcripts and `whisp transcribe`. `Enter` edits, `x` removes. Changes are
+  saved to the config file and used from the next dictation, no restart needed.
 
 **About "accuracy":** there's no reference text to compare against, so whisp shows two proxies:
 *speech confidence* (Whisper's own mean token probability) and *words kept by cleanup* (how much
@@ -138,7 +143,8 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 hotkey = "right_option"      # right_command, right_control, right_shift, fn, or "ctrl+option+d"
 language = "en"
 cleanup = true               # send to the cleanup model before pasting
-words = ["Kubernetes", "Bedrock"]   # names and terms to spell right
+words = ["Kubernetes", "Bedrock"]   # your dictionary: names and terms to spell right
+replacements = { "cube control" = "kubectl" }   # heard = written, whole words, any case
 
 [meeting]
 hotkey = "ctrl+option+m"     # starts/stops a recording from any app; "" turns it off

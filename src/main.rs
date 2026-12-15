@@ -4,6 +4,7 @@
 mod audio;
 mod config;
 mod diarize;
+mod dictionary;
 mod dictation;
 mod llm;
 mod meeting;
@@ -397,12 +398,19 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
 fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: bool) -> Result<()> {
     let (stt, llm) = engines(cfg)?;
     let audio = audio::decode_file(file)?;
-    let opts = Options { language, words: &cfg.dictation.words, vad: true };
+    let words = dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
+    let opts = Options { language, words: &words, vad: true };
     let pieces = stt.transcribe(&audio, &opts)?;
     let mut t = transcript::Transcript::default();
     let lines = pieces
         .into_iter()
-        .map(|p| transcript::Line { at_ms: p.start_ms, end_ms: p.end_ms, speaker: "Speaker".into(), lang: p.lang, text: p.text })
+        .map(|p| transcript::Line {
+            at_ms: p.start_ms,
+            end_ms: p.end_ms,
+            speaker: "Speaker".into(),
+            lang: p.lang,
+            text: dictionary::apply(&p.text, &cfg.dictation.replacements),
+        })
         .collect();
     t.add_chunk(Vec::new(), lines);
     let rendered = t.render();

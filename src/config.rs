@@ -37,8 +37,12 @@ pub struct Dictation {
     pub language: String,
     /// Send the transcript through the organization's model before pasting.
     pub cleanup: bool,
-    /// Names and terms Whisper should expect, and the cleanup should spell as given.
+    /// Your dictionary: names and terms Whisper should expect, and the cleanup should spell as
+    /// given. Also edited in the UI's Dictionary tab.
     pub words: Vec<String>,
+    /// Things Whisper keeps getting wrong, heard → written ("cube control" = "kubectl"). Applied
+    /// to dictation and meeting transcripts, whole words, case ignored.
+    pub replacements: BTreeMap<String, String>,
     /// Play a short sound when recording starts and stops.
     pub sounds: bool,
 }
@@ -119,6 +123,7 @@ impl Default for Dictation {
             language: "en".into(),
             cleanup: true,
             words: Vec::new(),
+            replacements: BTreeMap::new(),
             sounds: true,
         }
     }
