@@ -5,7 +5,7 @@ mod probe;
 mod tap;
 
 pub use calls::call_state;
-pub use hotkey::listen_hotkey;
+pub use hotkey::listen_shortcuts;
 pub use paste::{accessibility_trusted, paste_text};
 pub use probe::probe_teams;
 pub use tap::AppAudioTap;
