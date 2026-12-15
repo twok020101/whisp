@@ -41,3 +41,5 @@ pub fn play_sound(_name: &str) {}
 pub fn accessibility_trusted(_prompt: bool) -> bool {
     false
 }
+
+pub fn show_alert(_title: &str, _body: &str) {}

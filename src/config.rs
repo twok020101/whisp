@@ -57,6 +57,18 @@ pub struct Meeting {
     pub end_after_seconds: u32,
     /// Folder the notes are written to.
     pub notes_dir: PathBuf,
+    /// Shortcut that starts and stops a meeting recording from any app, such as
+    /// "ctrl+option+m". Empty turns it off.
+    pub shortcut: String,
+    /// Tell the remote voices apart after the call (Speaker 1, Speaker 2, or the names you gave
+    /// them) instead of labelling them all "Others". Runs on the Mac.
+    pub speakers: bool,
+    /// Other ways your name is heard or spelled (nicknames, how Whisper writes it).
+    pub name_heard_as: Vec<String>,
+    /// When someone says your name during a call, show a catch-up of the last minutes.
+    pub alert_on_name: bool,
+    /// Minutes of the call the catch-up covers.
+    pub catch_up_minutes: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +80,10 @@ pub struct Models {
     pub whisper: String,
     /// Voice activity model file name (ggml Silero), used to skip silence in meetings.
     pub vad: String,
+    /// Speaker segmentation model folder (sherpa-onnx pyannote), for telling voices apart.
+    pub segmentation: String,
+    /// Speaker embedding model (sherpa-onnx), for recognising voices across meetings.
+    pub speaker_embedding: String,
     /// Free the model after this many idle minutes (0 keeps it loaded).
     pub unload_after_minutes: u32,
 }
@@ -123,9 +139,14 @@ impl Default for Meeting {
             apps: vec!["com.microsoft.teams".into()],
             my_name: "Me".into(),
             language: "auto".into(),
-            chunk_seconds: 30,
+            chunk_seconds: 15,
             end_after_seconds: 20,
             notes_dir: home().join("Notes").join("whisp"),
+            shortcut: "ctrl+option+m".into(),
+            speakers: true,
+            name_heard_as: Vec::new(),
+            alert_on_name: true,
+            catch_up_minutes: 5,
         }
     }
 }
@@ -136,6 +157,8 @@ impl Default for Models {
             dir: data_dir().join("models"),
             whisper: "ggml-large-v3-turbo-q5_0.bin".into(),
             vad: "ggml-silero-v5.1.2.bin".into(),
+            segmentation: "sherpa-onnx-pyannote-segmentation-3-0".into(),
+            speaker_embedding: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
             unload_after_minutes: 10,
         }
     }
@@ -159,6 +182,12 @@ impl Models {
     pub fn whisper_path(&self) -> PathBuf {
         self.dir.join(&self.whisper)
     }
+    pub fn segmentation_path(&self) -> PathBuf {
+        self.dir.join(&self.segmentation).join("model.onnx")
+    }
+    pub fn speaker_embedding_path(&self) -> PathBuf {
+        self.dir.join(&self.speaker_embedding)
+    }
     pub fn vad_path(&self) -> PathBuf {
         self.dir.join(&self.vad)
     }
@@ -169,6 +198,20 @@ fn home() -> PathBuf {
 }
 
 /// `~/Library/Application Support/whisp` on macOS.
+static LIVE: std::sync::RwLock<Option<std::sync::Arc<Config>>> = std::sync::RwLock::new(None);
+
+/// The settings in force now. The terminal UI changes some of them while whisp runs (your name,
+/// shortcuts); work that starts later (a new call) reads them from here.
+pub fn live() -> std::sync::Arc<Config> {
+    LIVE.read().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+pub fn set_live(cfg: std::sync::Arc<Config>) {
+    if let Ok(mut g) = LIVE.write() {
+        *g = Some(cfg);
+    }
+}
+
 pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(home).join("whisp")
 }
@@ -204,13 +247,18 @@ impl Config {
 
 /// Saves one `[llm]` setting in the config file, keeping everything else as written.
 pub fn save_llm_setting(path: Option<&Path>, key: &str, value: &str) -> Result<PathBuf> {
+    save_setting(path, "llm", key, toml_edit::value(value))
+}
+
+/// Saves one setting of `section` in the config file, keeping everything else as written.
+pub fn save_setting(path: Option<&Path>, section: &str, key: &str, value: toml_edit::Item) -> Result<PathBuf> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
-    if !doc.contains_key("llm") {
-        doc["llm"] = toml_edit::table();
+    if !doc.contains_key(section) {
+        doc[section] = toml_edit::table();
     }
-    doc["llm"][key] = toml_edit::value(value);
+    doc[section][key] = value;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -233,7 +281,7 @@ mod tests {
     fn partial_file_keeps_other_defaults() {
         let c: Config = toml::from_str("[meeting]\nmy_name = \"Kshitij\"\n").unwrap();
         assert_eq!(c.meeting.my_name, "Kshitij");
-        assert_eq!(c.meeting.chunk_seconds, 30);
+        assert_eq!(c.meeting.chunk_seconds, 15);
         assert!(c.dictation.cleanup);
     }
 

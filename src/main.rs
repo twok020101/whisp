@@ -3,9 +3,11 @@
 
 mod audio;
 mod config;
+mod diarize;
 mod dictation;
 mod llm;
 mod meeting;
+mod mention;
 mod models;
 mod platform;
 mod stats;
@@ -13,6 +15,7 @@ mod status;
 mod stt;
 mod transcript;
 mod ui;
+mod voices;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -348,7 +351,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     let mut t = transcript::Transcript::default();
     let lines = pieces
         .into_iter()
-        .map(|p| transcript::Line { at_ms: p.start_ms, speaker: "Speaker".into(), lang: p.lang, text: p.text })
+        .map(|p| transcript::Line { at_ms: p.start_ms, end_ms: p.end_ms, speaker: "Speaker".into(), lang: p.lang, text: p.text })
         .collect();
     t.add_chunk(Vec::new(), lines);
     let rendered = t.render();
