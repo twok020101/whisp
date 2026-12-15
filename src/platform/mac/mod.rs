@@ -8,7 +8,7 @@ mod tap;
 pub use calls::call_state;
 pub use hotkey::listen_shortcuts;
 pub use overlay::run_overlay;
-pub use paste::{accessibility_trusted, paste_text};
+pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;
 pub use tap::AppAudioTap;
 

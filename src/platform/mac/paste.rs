@@ -27,6 +27,12 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
     }
 }
 
+/// Puts text on the clipboard (no paste).
+pub fn copy_text(text: &str) -> Result<()> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|e| anyhow!("clipboard: {e}"))?;
+    clipboard.set_text(text.to_owned()).map_err(|e| anyhow!("clipboard: {e}"))
+}
+
 pub fn paste_text(text: &str) -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| anyhow!("clipboard: {e}"))?;
     let saved = clipboard.get_text().ok();

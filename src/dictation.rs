@@ -177,11 +177,11 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                     platform::play_sound("Pop");
                 }
                 let audio = r.finish();
+                // Settings can change in the UI while whisp runs: use what is in force now.
+                let cfg = crate::config::live_or(&cfg);
                 if cfg.dictation.overlay {
                     overlay::show(&overlay::State { phase: overlay::Phase::Transcribing, text: partial, ..Default::default() });
                 }
-                // The dictionary can change in the UI while whisp runs: use what is in force now.
-                let cfg = crate::config::live_or(&cfg);
                 let stt = stt.clone();
                 let llm = llm.clone();
                 // Transcribe off the key thread so the next press is never missed.
