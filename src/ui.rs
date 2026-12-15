@@ -971,12 +971,19 @@ impl App {
         };
         let mut lines = vec![
             Line::from(dict_key),
-            Line::from(vec![
-                label("Cleanup "),
-                on_off(self.cfg.dictation.cleanup),
-                label(" with "),
-                Span::styled(short_model(&self.llm.model(Role::Cleanup)), Style::new().fg(ACCENT)),
-            ]),
+            {
+                let model = self.llm.model(Role::Cleanup);
+                if model.is_empty() || model == "none" {
+                    Line::from(vec![label("Cleanup "), on_off(false), label(" no Bedrock model set (2 Models)")])
+                } else {
+                    Line::from(vec![
+                        label("Cleanup "),
+                        on_off(self.cfg.dictation.cleanup),
+                        label(" with "),
+                        Span::styled(short_model(&model), Style::new().fg(ACCENT)),
+                    ])
+                }
+            },
         ];
         match &st.last {
             Some(l) => {
@@ -1051,7 +1058,11 @@ impl App {
         }
         f.render_widget(Paragraph::new(Line::from(label("words dictated, last 14 days"))), spark_label);
         let data: Vec<u64> = self.daily.iter().map(|d| d.1).collect();
-        f.render_widget(Sparkline::default().data(&data).style(Style::new().fg(ACCENT)), spark);
+        if data.iter().all(|&n| n == 0) {
+            f.render_widget(Paragraph::new(Line::from(label("no dictations yet: hold your shortcut and talk"))), spark);
+        } else {
+            f.render_widget(Sparkline::default().data(&data).style(Style::new().fg(ACCENT)), spark);
+        }
 
         // Right: a catch-up if one came in, then the activity log.
         let alert = st.alerts.first().filter(|a| a.at.elapsed() < Duration::from_secs(3600));
@@ -1183,7 +1194,7 @@ impl App {
             render_markdown(&self.preview, &self.cfg.meeting.my_name)
         };
         let unnamed = transcript::speakers_in(&self.preview).iter().filter(|s| s.starts_with("Speaker ")).count();
-        let title = if unnamed > 0 { format!("◆ Note · {unnamed} unnamed voices: press s to name them") } else { "◆ Note".to_string() };
+        let title = if unnamed > 0 { format!("◆ Note · {unnamed} unnamed voice{}: press s to name {}", if unnamed == 1 { "" } else { "s" }, if unnamed == 1 { "it" } else { "them" }) } else { "◆ Note".to_string() };
         f.render_widget(
             Paragraph::new(body).wrap(Wrap { trim: false }).scroll((self.scroll, 0)).block(card(&title, if unnamed > 0 { WARN } else { ACCENT2 })),
             preview_area,
@@ -1390,7 +1401,7 @@ impl App {
                 let left = NAME_TEST_SECONDS.saturating_sub(t.elapsed().as_secs());
                 Span::styled(format!("● listening… say your name ({left})"), Style::new().fg(BAD).add_modifier(Modifier::BOLD))
             }
-            _ => label("press Enter, then say your name the way colleagues do"),
+            _ => label("Enter, then say your name"),
         };
         let speakers_state = if !m.speakers {
             label(" remote voices stay \"Others\"")
@@ -1411,7 +1422,7 @@ impl App {
             (
                 "Also heard as",
                 if m.name_heard_as.is_empty() {
-                    Line::from(label("nicknames, other spellings, Hindi (e.g. क्षितिज)"))
+                    Line::from(label("nicknames, other spellings, Hindi script too"))
                 } else {
                     Line::from(m.name_heard_as.iter().flat_map(|h| [keycap(h), Span::raw(" ")]).collect::<Vec<_>>())
                 },
@@ -1435,8 +1446,8 @@ impl App {
             &mut state,
         );
         let help = vec![
-            Line::from(label("When someone in a call says your name, whisp puts a catch-up over every app:")),
-            Line::from(label("what you were asked, and what was said in the last few minutes.")),
+            Line::from(label("When someone in a call says your name, whisp shows a catch-up over")),
+            Line::from(label("every app: what you were asked, and what was said just before.")),
             Line::default(),
             Line::from(vec![label("Whisper may spell a name its own way. "), keycap("t"), label(" records you saying it")]),
             Line::from(label("and, if it hears something else, asks whether to listen for that too.")),
@@ -1721,7 +1732,7 @@ mod tests {
         }
         assert!(all.contains("ctrl+option+m"), "the meeting shortcut is shown");
         assert!(all.contains("Standup"));
-        assert!(all.contains("1 unnamed voices"));
+        assert!(all.contains("1 unnamed voice: press s to name it"));
         assert!(all.contains("Kshitij"));
         // Small terminals still draw.
         let mut small = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 16)).unwrap();
