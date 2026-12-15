@@ -135,6 +135,7 @@ pub fn hide() {
 static LAST: Mutex<Option<State>> = Mutex::new(None);
 
 /// Shortens text to its last `max` characters, at a word boundary, so the newest words show.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn tail(text: &str, max: usize) -> String {
     let text = text.trim();
     let count = text.chars().count();

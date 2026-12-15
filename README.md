@@ -25,6 +25,10 @@ whisp test-llm                # checks Bedrock access
 whisp                         # start
 ```
 
+whisp keeps itself up to date: once a day it checks npm and installs a newer version in the
+background, used from the next start (`[update]` below turns that into a notice, or off). Run
+`whisp update` to update now, or `whisp update --check` to only look.
+
 Each release also attaches the binaries to its [GitHub release](https://github.com/twok020101/whisp/releases).
 Those are not signed, so after downloading run `xattr -d com.apple.quarantine whisp`.
 
@@ -69,6 +73,7 @@ is missing.
 | `whisp stats [--days 30]` | Usage, accuracy proxies and Bedrock cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
+| `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
@@ -179,6 +184,10 @@ notes_model = "global.anthropic.claude-sonnet-5-5"
 cleanup_timeout_seconds = 4  # paste the raw text if cleanup is slower
 fast_cleanup = true          # turn off thinking on Haiku 5.x for cleanup (much faster)
 
+[update]
+auto = "install"             # install new versions by itself; "notify" only tells you; "off"
+check_hours = 24
+
 [prices]                     # USD per million tokens, matched by part of the model ID
 "haiku-5-5" = { input = 0.10, output = 0.50 }
 ```
@@ -195,8 +204,13 @@ are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock` follows. Commit.
-2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
+On GitHub: **Actions → CI and release → Run workflow** on `main`, with *release* set to `patch`,
+`minor`, `major` or a version like `0.3.0`. The run bumps `Cargo.toml` and `Cargo.lock`, commits
+"Release X.Y.Z" to `main`, tags `vX.Y.Z` and ships it. From a terminal:
+`gh workflow run release.yml -f release=patch`.
+
+(Pushing a tag yourself still works: bump `version` in `Cargo.toml`, commit, then
+`git tag v0.3.0 && git push origin v0.3.0`.)
 
 The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon and Intel runners, creates the GitHub
 release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plus
@@ -205,4 +219,5 @@ one that matches the Mac.
 
 npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers): each of the
 three packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
-no npm token is stored anywhere.
+no npm token is stored anywhere. Installed copies pick the release up within a day (see
+`[update]`).
