@@ -1,5 +1,5 @@
-//! Terminal UI: live status, a Bedrock model picker with speed tests, a notes browser and
-//! usage statistics. Dictation and call recording keep running underneath.
+//! Terminal UI: live status, a Bedrock model picker with speed tests, a notes browser, usage
+//! statistics and the global shortcuts. Dictation and call recording keep running underneath.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,16 +18,16 @@ use ratatui::{DefaultTerminal, Frame};
 
 use crate::config::Config;
 use crate::llm::{ModelInfo, Provider, Role};
-use crate::meeting::Session;
+use crate::meeting::{Manual, Toggled};
+use crate::shortcut::{Action, Shortcut, Shortcuts};
 use crate::stats::{self, Summary};
 use crate::status;
-use crate::stt::Transcriber;
 use crate::transcript;
 
 const SAMPLE: &str = "um so I was thinking that we should uh move the launch to friday no wait thursday \
 and also you know tell the team about the new pricing before the call";
 
-const TABS: [&str; 4] = ["1 Home", "2 Models", "3 Notes", "4 Stats"];
+const TABS: [&str; 5] = ["1 Home", "2 Models", "3 Notes", "4 Stats", "5 Shortcuts"];
 const RANGES: [(&str, Option<i64>); 4] = [("today", Some(1)), ("7 days", Some(7)), ("30 days", Some(30)), ("all time", None)];
 
 enum Msg {
@@ -35,6 +35,8 @@ enum Msg {
     Tested(String, Result<(String, u32), String>),
     Regenerated(PathBuf, Result<(), String>),
     MeetingSaved(Result<PathBuf, String>),
+    /// The shortcut pressed while recording one (None: cancelled with Escape).
+    Captured(Action, Option<Shortcut>),
 }
 
 #[derive(PartialEq)]
@@ -43,13 +45,16 @@ enum Input {
     ModelFilter,
     CustomModel,
     NoteFilter,
+    /// Typing a shortcut by name, for when recording one by pressing it does not work.
+    Shortcut(Action),
 }
 
 struct App {
     cfg: Arc<Config>,
     cfg_path: Option<PathBuf>,
     llm: Arc<dyn Provider>,
-    stt: Arc<Transcriber>,
+    shortcuts: Arc<Shortcuts>,
+    manual: Arc<Manual>,
     tx: Sender<Msg>,
     tab: usize,
     input: Input,
@@ -74,38 +79,41 @@ struct App {
     range: usize,
     summary: Summary,
     summary_at: Instant,
-    // manual meeting
-    session: Option<Session>,
+    // shortcuts
+    keys_sel: usize,
+    /// The shortcut being recorded, waiting for the user to press it.
+    capturing: Option<Action>,
+    /// A meeting was being recorded at the last frame (to refresh the notes when it ends).
+    was_recording: bool,
 }
 
-pub fn run(
-    cfg: Arc<Config>,
-    cfg_path: Option<PathBuf>,
-    stt: Arc<Transcriber>,
-    llm: Arc<dyn Provider>,
-    quit: Arc<AtomicBool>,
-) -> Result<()> {
+/// What the UI shares with the parts of whisp running underneath it.
+pub struct Parts {
+    pub llm: Arc<dyn Provider>,
+    pub shortcuts: Arc<Shortcuts>,
+    pub manual: Arc<Manual>,
+}
+
+pub fn run(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, quit: Arc<AtomicBool>) -> Result<()> {
     let (tx, rx) = channel();
-    let mut app = App::new(cfg, cfg_path, stt, llm, tx);
+    let mut app = App::new(cfg, cfg_path, parts, tx);
     app.load_models();
     app.reload_notes();
     let mut terminal = ratatui::init();
     let result = app.event_loop(&mut terminal, &rx, &quit);
     ratatui::restore();
-    if let Some(s) = app.session.take() {
-        println!("saving the meeting you were recording…");
-        let _ = s.stop();
-    }
+    app.shortcuts.cancel_capture();
     result
 }
 
 impl App {
-    fn new(cfg: Arc<Config>, cfg_path: Option<PathBuf>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, tx: Sender<Msg>) -> Self {
+    fn new(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, tx: Sender<Msg>) -> Self {
         Self {
             cfg,
             cfg_path,
-            llm,
-            stt,
+            llm: parts.llm,
+            shortcuts: parts.shortcuts,
+            manual: parts.manual,
             tx,
             tab: 0,
             input: Input::None,
@@ -127,7 +135,9 @@ impl App {
             range: 1,
             summary: Summary::default(),
             summary_at: Instant::now() - Duration::from_secs(60),
-            session: None,
+            keys_sel: 0,
+            capturing: None,
+            was_recording: false,
         }
     }
 
@@ -139,6 +149,11 @@ impl App {
             if self.summary_at.elapsed() > Duration::from_secs(5) {
                 self.refresh_summary();
             }
+            let recording = status::snapshot().meeting.is_some();
+            if self.was_recording && !recording {
+                self.reload_notes();
+            }
+            self.was_recording = recording;
             self.load_preview();
             terminal.draw(|f| self.draw(f))?;
             if event::poll(Duration::from_millis(250))? {
@@ -188,6 +203,16 @@ impl App {
                 }
                 self.reload_notes();
             }
+            Msg::Captured(action, pressed) => {
+                if self.capturing != Some(action) {
+                    return; // cancelled meanwhile
+                }
+                self.capturing = None;
+                match pressed {
+                    Some(s) => self.set_shortcut(action, Some(s)),
+                    None => self.notify("kept the old shortcut"),
+                }
+            }
         }
     }
 
@@ -195,6 +220,23 @@ impl App {
 
     /// Returns false to quit.
     fn on_key(&mut self, key: KeyEvent, terminal: &mut DefaultTerminal) -> Result<bool> {
+        if let Some(action) = self.capturing {
+            // The key listener is waiting for the new shortcut; the terminal sees the keys too.
+            match key.code {
+                KeyCode::Esc => {
+                    self.shortcuts.cancel_capture();
+                    self.capturing = None;
+                    self.notify("kept the old shortcut");
+                }
+                KeyCode::Char('e') if key.modifiers.is_empty() => {
+                    self.shortcuts.cancel_capture();
+                    self.capturing = None;
+                    self.input = Input::Shortcut(action);
+                }
+                _ => {}
+            }
+            return Ok(true);
+        }
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Ok(false);
         }
@@ -204,14 +246,15 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Ok(false),
-            KeyCode::Char(c @ '1'..='4') => self.tab = c as usize - '1' as usize,
+            KeyCode::Char(c @ '1'..='5') => self.tab = c as usize - '1' as usize,
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             _ => match self.tab {
                 0 => self.home_key(key),
                 1 => self.models_key(key),
                 2 => self.notes_key(key, terminal)?,
-                _ => self.stats_key(key),
+                3 => self.stats_key(key),
+                _ => self.shortcuts_key(key),
             },
         }
         Ok(true)
@@ -229,6 +272,19 @@ impl App {
                 self.buffer.clear();
             }
             KeyCode::Enter => {
+                if let Input::Shortcut(action) = self.input {
+                    let text = std::mem::take(&mut self.buffer);
+                    self.input = Input::None;
+                    match text.trim() {
+                        "" => {}
+                        "off" => self.set_shortcut(action, None),
+                        t => match Shortcut::parse(t) {
+                            Ok(s) => self.set_shortcut(action, Some(s)),
+                            Err(e) => self.notify(format!("{e:#}")),
+                        },
+                    }
+                    return;
+                }
                 if self.input == Input::CustomModel && !self.buffer.trim().is_empty() {
                     let id = self.buffer.trim().to_owned();
                     self.models.retain(|m| m.id != id);
@@ -271,26 +327,58 @@ impl App {
     }
 
     fn toggle_meeting(&mut self) {
-        if let Some(s) = self.session.take() {
-            self.notify("finishing the meeting: writing notes…");
-            let tx = self.tx.clone();
-            std::thread::spawn(move || {
-                let _ = tx.send(Msg::MeetingSaved(s.stop().map_err(|e| format!("{e:#}"))));
-            });
-            return;
-        }
-        if status::snapshot().meeting.is_some() {
-            self.notify("a call is already being recorded");
-            return;
-        }
-        let objects = crate::platform::call_state(&self.cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
-        let title = format!("Meeting {}", chrono::Local::now().format("%H:%M"));
-        match Session::start(self.cfg.clone(), self.stt.clone(), self.llm.clone(), title, objects) {
-            Ok(s) => {
-                self.session = Some(s);
-                self.notify("recording: press m again to stop");
-            }
+        let tx = self.tx.clone();
+        match self.manual.toggle(move |r| {
+            let _ = tx.send(Msg::MeetingSaved(r.map_err(|e| format!("{e:#}"))));
+        }) {
+            Ok(Toggled::Started(_)) => self.notify("recording: press m again (or the meeting shortcut) to stop"),
+            Ok(Toggled::Stopping) => self.notify("finishing the meeting: writing notes…"),
             Err(e) => self.notify(format!("could not start: {e:#}")),
+        }
+    }
+
+    fn shortcuts_key(&mut self, key: KeyEvent) {
+        let action = Action::ALL[self.keys_sel.min(Action::ALL.len() - 1)];
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.keys_sel = (self.keys_sel + 1).min(Action::ALL.len() - 1),
+            KeyCode::Up | KeyCode::Char('k') => self.keys_sel = self.keys_sel.saturating_sub(1),
+            KeyCode::Enter => {
+                self.capturing = Some(action);
+                let tx = self.tx.clone();
+                self.shortcuts.start_capture(move |pressed| {
+                    let _ = tx.send(Msg::Captured(action, pressed));
+                });
+            }
+            KeyCode::Char('e') => self.input = Input::Shortcut(action),
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => self.set_shortcut(action, None),
+            KeyCode::Char('d') => {
+                let default = Config::default();
+                let text = match action {
+                    Action::Dictation => default.dictation.hotkey,
+                    Action::Meeting => default.meeting.hotkey,
+                };
+                self.set_shortcut(action, Shortcut::parse(&text).ok());
+            }
+            _ => {}
+        }
+    }
+
+    /// Uses a new shortcut at once and saves it in the config file.
+    fn set_shortcut(&mut self, action: Action, shortcut: Option<Shortcut>) {
+        if action == Action::Meeting && shortcut.is_some_and(|s| s.is_hold()) {
+            self.notify("a modifier on its own only works for dictation: add a key, like ctrl+option+m");
+            return;
+        }
+        if let Err(e) = self.shortcuts.set(action, shortcut) {
+            self.notify(format!("{e:#}"));
+            return;
+        }
+        let text = shortcut.map(|s| s.to_string()).unwrap_or_default();
+        let shown = shortcut.map(|s| s.describe()).unwrap_or_else(|| "off".into());
+        let what = action.label().to_lowercase();
+        match crate::config::save_setting(self.cfg_path.as_deref(), action.section(), "hotkey", &text) {
+            Ok(_) => self.notify(format!("{what} shortcut: {shown} (saved)")),
+            Err(e) => self.notify(format!("{what} shortcut is {shown} now, but not saved: {e:#}")),
         }
     }
 
@@ -493,15 +581,19 @@ impl App {
             0 => self.draw_home(f, body, &st),
             1 => self.draw_models(f, body),
             2 => self.draw_notes(f, body),
-            _ => self.draw_stats(f, body),
+            3 => self.draw_stats(f, body),
+            _ => self.draw_shortcuts(f, body),
         }
         let help = match (&self.input, self.tab) {
             (Input::ModelFilter | Input::NoteFilter, _) => format!("filter: {}▏  Enter keep · Esc clear", self.active_text_ref()),
             (Input::CustomModel, _) => format!("model ID: {}▏  Enter add · Esc cancel", self.buffer),
-            (_, 0) => "m start/stop a meeting · 1-4 tabs · q quit".into(),
+            (Input::Shortcut(a), _) => format!("{} shortcut (e.g. ctrl+option+m, f5, right_option, off): {}▏  Enter set · Esc cancel", a.label().to_lowercase(), self.buffer),
+            _ if self.capturing.is_some() => "press the new shortcut now · Esc keep the old one · e type it instead".into(),
+            (_, 0) => "m start/stop a meeting · 1-5 tabs · q quit".into(),
             (_, 1) => "↑↓ move · / filter · c use for cleanup · n use for notes · t speed test · i type an ID · r reload".into(),
             (_, 2) => "↑↓ note · space/K scroll · r rewrite notes · o open · e edit · f Finder · / filter · R reload".into(),
-            _ => "←→ period · costs are estimates from token counts".into(),
+            (_, 3) => "←→ period · costs are estimates from token counts".into(),
+            _ => "↑↓ choose · Enter record a new shortcut · e type it · x turn off · d default".into(),
         };
         let line = match &self.notice {
             Some((n, at)) if at.elapsed() < Duration::from_secs(6) => Line::from(n.clone().yellow()),
@@ -522,10 +614,26 @@ impl App {
         let [info, log] = Layout::vertical([Constraint::Length(11), Constraint::Min(3)]).areas(area);
         let s = &self.summary;
         let mut lines = vec![
-            kv("Dictation", format!("hold {} · tap for hands-free · {}", self.cfg.dictation.hotkey.replace('_', " "), if self.cfg.dictation.cleanup { "cleanup on" } else { "cleanup off" })),
+            kv(
+                "Dictation",
+                match self.shortcuts.get(Action::Dictation) {
+                    Some(s) => format!("hold {} · tap for hands-free · {}", s.describe(), if self.cfg.dictation.cleanup { "cleanup on" } else { "cleanup off" }),
+                    None => "no shortcut (set one in 5 Shortcuts)".into(),
+                },
+            ),
             kv("Cleanup model", self.llm.model(Role::Cleanup)),
             kv("Notes model", self.llm.model(Role::Notes)),
-            kv("Meetings", if self.cfg.meeting.auto_record { "Teams calls recorded automatically" } else { "manual only (m)" }),
+            kv(
+                "Meetings",
+                format!(
+                    "{} · start/stop with {}",
+                    if self.cfg.meeting.auto_record { "Teams calls recorded automatically" } else { "manual only" },
+                    match self.shortcuts.get(Action::Meeting) {
+                        Some(s) => format!("{s} or m"),
+                        None => "m".into(),
+                    }
+                ),
+            ),
             kv(&format!("This {}", RANGES[self.range].0), format!("{} dictations · {} words · {} meetings · ${:.4}", s.dictations, s.dictated_words, s.meetings, s.cost_usd)),
         ];
         if let Some(l) = &st.last {
@@ -675,9 +783,48 @@ impl App {
         .block(Block::bordered().title(" models used (* = Anthropic list price; Bedrock may differ) "));
         f.render_widget(table, models);
     }
+    fn draw_shortcuts(&self, f: &mut Frame, area: Rect) {
+        let [table_area, help_area] = Layout::vertical([Constraint::Length(6), Constraint::Min(6)]).areas(area);
+        let rows: Vec<Row> = Action::ALL
+            .into_iter()
+            .map(|a| {
+                let current = if self.capturing == Some(a) {
+                    Cell::from("press it now…").style(Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD))
+                } else {
+                    Cell::from(self.shortcuts.get(a).map(|s| s.describe()).unwrap_or_else(|| "off".into()))
+                };
+                let what = match a {
+                    Action::Dictation => "hold to talk, release to paste · tap for hands-free",
+                    Action::Meeting => "start a recording · press again to stop and write notes",
+                };
+                Row::new(vec![Cell::from(a.label()), current, Cell::from(what)])
+            })
+            .collect();
+        let mut state = TableState::default().with_selected(Some(self.keys_sel));
+        let table = Table::new(rows, [Constraint::Length(11), Constraint::Length(24), Constraint::Min(20)])
+            .header(Row::new(vec!["action", "shortcut", "what it does"]).style(Style::new().add_modifier(Modifier::BOLD)))
+            .row_highlight_style(Style::new().bg(Color::DarkGray))
+            .block(Block::bordered().title(" shortcuts (work in any app) "));
+        f.render_stateful_widget(table, table_area, &mut state);
+        let lines = vec![
+            Line::from("Enter, then press the new shortcut: a right-hand modifier on its own (right option, right command,"),
+            Line::from("right control, right shift, fn) or a key with modifiers (ctrl+option+m, cmd+shift+f5, f5)."),
+            Line::from("A modifier on its own only works for dictation. A letter needs ctrl, option or cmd, so typing"),
+            Line::from("never triggers it. Changes apply at once and are saved in your config file."),
+            Line::default(),
+            Line::from("whisp only listens: the app in front still gets the key, so pick one it does not use."),
+            Line::from("Shortcuts need Input Monitoring for this terminal app (System Settings → Privacy & Security)."),
+            Line::from("If pressing a shortcut is not picked up, press e and type it instead."),
+        ];
+        f.render_widget(
+            Paragraph::new(lines).wrap(Wrap { trim: false }).dark_gray().block(Block::bordered().title(" how to set one ")),
+            help_area,
+        );
+    }
 }
 
-fn kv(k: &str, v: impl Into<String>) -> Line<'static> {
+fn kv(
+k: &str, v: impl Into<String>) -> Line<'static> {
     Line::from(vec![Span::styled(format!("{k:<22}"), Style::new().fg(Color::Cyan)), Span::raw(v.into())])
 }
 
@@ -729,6 +876,7 @@ fn short_error(e: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stt::Transcriber;
 
     #[test]
     fn selection_stays_in_range() {
@@ -755,14 +903,18 @@ mod tests {
         let llm: Arc<dyn Provider> = Arc::from(crate::llm::from_config(&cfg.llm, rt).unwrap());
         let stt = Arc::new(Transcriber::new("x".into(), "y".into(), 0));
         let (tx, _rx) = channel();
-        let mut app = App::new(Arc::new(cfg.clone()), None, stt, llm, tx);
+        let cfg_arc = Arc::new(cfg.clone());
+        let (shortcuts, _) = Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+        let manual = Arc::new(Manual::new(cfg_arc.clone(), stt.clone(), llm.clone()));
+        let parts = Parts { llm, shortcuts: Arc::new(shortcuts), manual };
+        let mut app = App::new(cfg_arc, None, parts, tx);
         app.models = vec![ModelInfo { id: "global.anthropic.claude-haiku-5-5".into(), name: "Haiku".into(), provider: "Anthropic".into(), kind: "profile" }];
         app.models_state.select(Some(0));
         app.tests.insert(app.models[0].id.clone(), Ok(("Cleaned.".into(), 420)));
         app.reload_notes();
         status::set_last_dictation("um hi", "Hi.", 300, 700);
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
-        for tab in 0..4 {
+        for tab in 0..TABS.len() {
             app.tab = tab;
             app.load_preview();
             term.draw(|f| app.draw(f)).unwrap();
@@ -775,12 +927,65 @@ mod tests {
             }
         }
         let screen = format!("{:?}", term.backend().buffer());
-        assert!(screen.contains("Bedrock cost"));
+        assert!(screen.contains("ctrl+option+m"), "the shortcuts tab shows the meeting shortcut");
         app.tab = 2;
         term.draw(|f| app.draw(f)).unwrap();
         let screen = format!("{:?}", term.backend().buffer());
         assert!(screen.contains("Standup"));
         std::fs::remove_dir_all(&cfg.meeting.notes_dir).unwrap();
+    }
+
+    #[test]
+    fn shortcuts_tab_sets_and_saves_a_shortcut() {
+        let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
+        let dir = std::env::temp_dir().join(format!("whisp-ui-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let mut cfg = Config::default();
+        cfg.llm.provider = "none".into();
+        let llm: Arc<dyn Provider> = Arc::from(crate::llm::from_config(&cfg.llm, rt).unwrap());
+        let stt = Arc::new(Transcriber::new("x".into(), "y".into(), 0));
+        let cfg = Arc::new(cfg);
+        let (shortcuts, _) = Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+        let shortcuts = Arc::new(shortcuts);
+        let manual = Arc::new(Manual::new(cfg.clone(), stt, llm.clone()));
+        let (tx, rx) = channel();
+        let mut app = App::new(cfg, Some(cfg_path.clone()), Parts { llm, shortcuts: shortcuts.clone(), manual }, tx);
+        let press = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+
+        // Meeting row, type a new shortcut.
+        app.shortcuts_key(press(KeyCode::Down));
+        app.shortcuts_key(press(KeyCode::Char('e')));
+        for c in "ctrl+cmd+r".chars() {
+            app.on_input_key(press(KeyCode::Char(c)));
+        }
+        app.on_input_key(press(KeyCode::Enter));
+        let want = Shortcut::parse("ctrl+cmd+r").unwrap();
+        assert_eq!(shortcuts.get(Action::Meeting), Some(want));
+        assert_eq!(Config::load(Some(&cfg_path)).unwrap().meeting.hotkey, "ctrl+cmd+r");
+
+        // A modifier on its own is refused for meetings.
+        app.set_shortcut(Action::Meeting, Shortcut::parse("fn").ok());
+        assert_eq!(shortcuts.get(Action::Meeting), Some(want));
+
+        // Recording one by pressing it: the key listener delivers what was pressed.
+        app.shortcuts_key(press(KeyCode::Enter));
+        assert!(shortcuts.capturing());
+        let f5 = Shortcut::parse("f5").unwrap();
+        assert!(shortcuts.deliver_capture(Some(f5)));
+        while let Ok(m) = rx.try_recv() {
+            app.on_msg(m);
+        }
+        assert_eq!(shortcuts.get(Action::Meeting), Some(f5));
+        assert!(app.capturing.is_none());
+
+        // Off, and back to the default.
+        app.shortcuts_key(press(KeyCode::Char('x')));
+        assert_eq!(shortcuts.get(Action::Meeting), None);
+        assert_eq!(Config::load(Some(&cfg_path)).unwrap().meeting.hotkey, "");
+        app.shortcuts_key(press(KeyCode::Char('d')));
+        assert_eq!(shortcuts.get(Action::Meeting), Shortcut::parse("ctrl+option+m").ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

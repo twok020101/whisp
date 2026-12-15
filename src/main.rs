@@ -10,6 +10,7 @@ mod meeting;
 mod mention;
 mod models;
 mod platform;
+mod shortcut;
 mod stats;
 mod status;
 mod stt;
@@ -45,7 +46,7 @@ struct Cli {
 enum Command {
     /// The terminal UI: status, model picker, notes and stats (the default in a terminal).
     Ui,
-    /// Dictation hotkey plus automatic recording of Teams calls, without the UI.
+    /// Dictation and meeting shortcuts plus automatic recording of Teams calls, without the UI.
     Run {
         /// Don't record calls; dictation only.
         #[arg(long)]
@@ -232,9 +233,17 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Run { no_meetings } => run(cfg, !no_meetings),
         Command::Ui => {
-            let (stt, llm, quit) = start_background(&cfg, true)?;
-            let result = ui::run(cfg.clone(), cli.config.clone(), stt.clone(), llm, quit.clone());
+            let bg = start_background(&cfg, true)?;
+            let quit = bg.quit.clone();
+            let ui = ui::Parts { llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone() };
+            let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
+            if bg.manual.recording() {
+                println!("saving the meeting you were recording…");
+            }
+            if let Some(Err(e)) = bg.manual.finish() {
+                eprintln!("whisp: meeting not saved: {e:#}");
+            }
             println!("finishing…");
             finish_watcher();
             result
@@ -265,9 +274,14 @@ fn ctrl_c() -> Result<Arc<AtomicBool>> {
     Ok(quit)
 }
 
-type Started = (Arc<Transcriber>, Arc<dyn llm::Provider>, Arc<AtomicBool>);
+struct Started {
+    llm: Arc<dyn llm::Provider>,
+    quit: Arc<AtomicBool>,
+    shortcuts: Arc<shortcut::Shortcuts>,
+    manual: Arc<meeting::Manual>,
+}
 
-/// Starts the dictation hotkey and, if wanted, the Teams call watcher on their own threads.
+/// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
 fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     if !cfg.models.whisper_path().exists() {
         anyhow::bail!("speech model missing. Run `whisp models pull` first.");
@@ -278,12 +292,41 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         log::warn!("Accessibility is off for this terminal: dictation will be copied, not pasted.");
     }
     let (key_tx, key_rx) = std::sync::mpsc::channel();
-    let hotkey = cfg.dictation.hotkey.clone();
-    std::thread::Builder::new().name("whisp-hotkey".into()).spawn(move || {
-        if let Err(e) = platform::listen_hotkey(&hotkey, key_tx) {
-            log::error!("dictation hotkey unavailable: {e:#}");
-        }
-    })?;
+    let (shortcuts, problems) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+    for p in problems {
+        log::warn!("{p}");
+    }
+    let shortcuts = Arc::new(shortcuts);
+    let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+    let (hit_tx, hit_rx) = std::sync::mpsc::channel();
+    {
+        let shortcuts = shortcuts.clone();
+        std::thread::Builder::new().name("whisp-keys".into()).spawn(move || {
+            if let Err(e) = platform::listen_shortcuts(shortcuts, hit_tx) {
+                log::error!("shortcuts unavailable: {e:#}");
+            }
+        })?;
+    }
+    {
+        let manual = manual.clone();
+        std::thread::Builder::new().name("whisp-shortcuts".into()).spawn(move || {
+            for hit in hit_rx {
+                match hit {
+                    platform::Hit::Dictation(k) => {
+                        let _ = key_tx.send(k);
+                    }
+                    platform::Hit::Meeting => match manual.toggle(|r| match r {
+                        Ok(_) => {} // the recorder logs where the note went
+                        Err(e) => log::error!("meeting not saved: {e:#}"),
+                    }) {
+                        Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop"),
+                        Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
+                        Err(e) => log::warn!("meeting shortcut: {e:#}"),
+                    },
+                }
+            }
+        })?;
+    }
     {
         let (cfg, stt, llm) = (cfg.clone(), stt.clone(), llm.clone());
         std::thread::Builder::new().name("whisp-dictation".into()).spawn(move || {
@@ -308,12 +351,14 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
             }
         });
     }
+    let describe = |a: shortcut::Action| shortcuts.get(a).map(|s| s.describe()).unwrap_or_else(|| "off".into());
     log::info!(
-        "ready: hold {} to dictate (tap for hands-free){}",
-        cfg.dictation.hotkey.replace('_', " "),
-        if meetings && cfg.meeting.auto_record { "; Teams calls are recorded automatically" } else { "" }
+        "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}",
+        describe(shortcut::Action::Dictation),
+        describe(shortcut::Action::Meeting),
+        if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok((stt, llm, quit))
+    Ok(Started { llm, quit, shortcuts, manual })
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
@@ -326,7 +371,7 @@ fn finish_watcher() {
 }
 
 fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
-    let (_stt, _llm, quit) = start_background(&cfg, meetings)?;
+    let Started { quit, manual, .. } = start_background(&cfg, meetings)?;
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
@@ -338,6 +383,9 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     println!("Ctrl+C to quit.");
     while !quit.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
+    }
+    if let Some(Err(e)) = manual.finish() {
+        log::error!("meeting not saved: {e:#}");
     }
     finish_watcher();
     Ok(())
@@ -376,6 +424,6 @@ fn doctor(cfg: &Config) -> Result<()> {
         Err(e) => println!("✗ call detection: {e:#}"),
     }
     println!("  llm: {} via profile \"{}\" (run `whisp test-llm` to check access)", cfg.llm.provider, cfg.llm.aws_profile);
-    println!("  Input Monitoring (hotkey) and System Audio Recording (Teams audio) are checked when used.");
+    println!("  Input Monitoring (shortcuts) and System Audio Recording (Teams audio) are checked when used.");
     Ok(())
 }

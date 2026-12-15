@@ -2,15 +2,16 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
-use super::{CallState, KeyEvent};
+use super::{CallState, Hit};
 use crate::audio::SharedBuffer;
 
 const ONLY_MAC: &str = "this part of whisp works on macOS only";
 
-pub fn listen_hotkey(_key: &str, _tx: Sender<KeyEvent>) -> Result<()> {
+pub fn listen_shortcuts(_shortcuts: Arc<crate::shortcut::Shortcuts>, _tx: Sender<Hit>) -> Result<()> {
     bail!(ONLY_MAC)
 }
 

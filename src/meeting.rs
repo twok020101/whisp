@@ -377,6 +377,55 @@ fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str) -> Vec<Line>
     }
 }
 
+/// A meeting started by hand, with the meeting shortcut or the UI's m key. One at a time, shared
+/// by both, so the shortcut can stop what the key started and the other way round.
+pub struct Manual {
+    cfg: Arc<Config>,
+    stt: Arc<Transcriber>,
+    llm: Arc<dyn Provider>,
+    session: Mutex<Option<Session>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Toggled {
+    Started(String),
+    /// Stopped: the notes are being written, and `on_saved` gets the result.
+    Stopping,
+}
+
+impl Manual {
+    pub fn new(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>) -> Self {
+        Self { cfg, stt, llm, session: Mutex::new(None) }
+    }
+
+    pub fn recording(&self) -> bool {
+        self.session.lock().map(|s| s.is_some()).unwrap_or(false)
+    }
+
+    /// Starts a recording, or stops the one in progress (writing its notes on another thread).
+    pub fn toggle(&self, on_saved: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<Toggled> {
+        let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = slot.take() {
+            std::thread::spawn(move || on_saved(s.stop()));
+            return Ok(Toggled::Stopping);
+        }
+        if status::snapshot().meeting.is_some() {
+            anyhow::bail!("a call is already being recorded");
+        }
+        let objects = platform::call_state(&self.cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
+        let title = format!("Meeting {}", chrono::Local::now().format("%H:%M"));
+        let s = Session::start(self.cfg.clone(), self.stt.clone(), self.llm.clone(), title.clone(), objects)?;
+        *slot = Some(s);
+        Ok(Toggled::Started(title))
+    }
+
+    /// Stops a recording in progress and waits for its notes (when whisp quits).
+    pub fn finish(&self) -> Option<Result<PathBuf>> {
+        let s = self.session.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        Some(s.stop())
+    }
+}
+
 /// Watches the calling apps and records each call from start to end.
 pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, quit: Arc<AtomicBool>) {
     let mut session: Option<(Session, Vec<u32>)> = None;

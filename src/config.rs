@@ -28,7 +28,9 @@ pub struct Price {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Dictation {
-    /// Key held to dictate: right_option, right_command, right_control, right_shift, fn.
+    /// Shortcut to dictate: a right-hand modifier held on its own (right_option, right_command,
+    /// right_control, right_shift, fn) or a key combination such as "ctrl+option+d". Hold it to
+    /// talk, or tap it for hands-free. "" turns it off. Also set in the UI's Shortcuts tab.
     pub hotkey: String,
     /// Language spoken while dictating ("en"), or "auto".
     pub language: String,
@@ -43,6 +45,9 @@ pub struct Dictation {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Meeting {
+    /// Shortcut that starts and stops a meeting recording from any app, such as "ctrl+option+m".
+    /// "" turns it off. Also set in the UI's Shortcuts tab.
+    pub hotkey: String,
     /// Start recording on its own when Teams starts using the microphone.
     pub auto_record: bool,
     /// Bundle ID prefixes of the calling apps to watch.
@@ -135,6 +140,7 @@ impl Default for Dictation {
 impl Default for Meeting {
     fn default() -> Self {
         Self {
+            hotkey: "ctrl+option+m".into(),
             auto_record: true,
             apps: vec!["com.microsoft.teams".into()],
             my_name: "Me".into(),
@@ -247,11 +253,16 @@ impl Config {
 
 /// Saves one `[llm]` setting in the config file, keeping everything else as written.
 pub fn save_llm_setting(path: Option<&Path>, key: &str, value: &str) -> Result<PathBuf> {
-    save_setting(path, "llm", key, toml_edit::value(value))
+    save_setting(path, "llm", key, value)
 }
 
-/// Saves one setting of `section` in the config file, keeping everything else as written.
-pub fn save_setting(path: Option<&Path>, section: &str, key: &str, value: toml_edit::Item) -> Result<PathBuf> {
+/// Saves one setting of a section (`[dictation]`, `[meeting]`, …), keeping everything else as written.
+pub fn save_setting(path: Option<&Path>, section: &str, key: &str, value: &str) -> Result<PathBuf> {
+    save_setting_item(path, section, key, toml_edit::value(value))
+}
+
+/// Saves any TOML value (a list, a flag) as one setting of a section.
+pub fn save_setting_item(path: Option<&Path>, section: &str, key: &str, value: toml_edit::Item) -> Result<PathBuf> {
     let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
@@ -297,6 +308,21 @@ mod tests {
         let c = Config::load(Some(&p)).unwrap();
         assert_eq!(c.llm.cleanup_model, "x.model");
         assert_eq!(c.meeting.my_name, "K");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saving_a_shortcut_keeps_the_rest_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("whisp-cfg-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "[meeting]\nmy_name = \"K\"\n").unwrap();
+        save_setting(Some(&p), "meeting", "hotkey", "ctrl+cmd+r").unwrap();
+        save_setting(Some(&p), "dictation", "hotkey", "fn").unwrap();
+        let c = Config::load(Some(&p)).unwrap();
+        assert_eq!(c.meeting.hotkey, "ctrl+cmd+r");
+        assert_eq!(c.meeting.my_name, "K");
+        assert_eq!(c.dictation.hotkey, "fn");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
