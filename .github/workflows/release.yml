@@ -1,0 +1,79 @@
+name: Release
+
+# Push a tag like v0.1.0 (it must match the version in Cargo.toml) to build
+# whisp for Apple Silicon and Intel Macs, attach both to a GitHub release,
+# and publish whisp-cli to npm.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-latest
+          - arch: x64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Tag matches Cargo.toml
+        run: |
+          want="${GITHUB_REF_NAME#v}"
+          have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "$want" = "$have" || { echo "::error::Tag $GITHUB_REF_NAME but Cargo.toml says $have"; exit 1; }
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: ./target/release/whisp --help
+      - name: Package
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}"
+          tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisp-${{ matrix.arch }}
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write   # create the GitHub release
+      id-token: write   # npm provenance and trusted publishing
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.tar.gz --generate-notes --verify-tag
+      - name: Publish to npm
+        env:
+          # Leave NPM_TOKEN unset once trusted publishing is set up on npmjs.com.
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          for arch in arm64 x64; do
+            (cd "dist/npm-$arch" && npm publish --access public --provenance)
+          done
+          cd npm/whisp-cli
+          cp ../../README.md .
+          npm pkg set version="$v" \
+            "optionalDependencies.whisp-cli-darwin-arm64=$v" \
+            "optionalDependencies.whisp-cli-darwin-x64=$v"
+          npm publish --access public --provenance

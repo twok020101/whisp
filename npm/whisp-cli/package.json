@@ -1,0 +1,17 @@
+{
+  "name": "whisp-cli",
+  "version": "0.0.0",
+  "description": "Local dictation and Teams meeting notes for macOS. Speech stays on the Mac; only text goes to your organization's model (Bedrock).",
+  "license": "MIT",
+  "repository": { "type": "git", "url": "git+https://github.com/twok020101/whisp.git" },
+  "homepage": "https://github.com/twok020101/whisp#readme",
+  "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "meeting-notes"],
+  "bin": { "whisp": "bin/whisp.js" },
+  "files": ["bin/whisp.js", "README.md"],
+  "os": ["darwin"],
+  "engines": { "node": ">=18" },
+  "optionalDependencies": {
+    "whisp-cli-darwin-arm64": "0.0.0",
+    "whisp-cli-darwin-x64": "0.0.0"
+  }
+}

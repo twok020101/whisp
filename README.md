@@ -13,20 +13,27 @@ repo or in the config: whisp uses the AWS profile already on your Mac.
 
 ## Install
 
-Needs an Apple Silicon Mac with macOS 14.4 or later (for Teams audio), and Rust.
+Needs macOS 14.4 or later (for Teams audio). Apple Silicon is recommended; Intel Macs work but
+transcribe slower.
+
+```sh
+npm install -g whisp-cli      # installs the `whisp` command for your Mac's chip
+whisp models pull             # about 575 MB, once
+whisp init-config             # optional: writes ~/.config/whisp/config.toml
+whisp test-llm                # checks Bedrock access
+whisp                         # start
+```
+
+Each release also attaches the binaries to its [GitHub release](https://github.com/twok020101/whisp/releases).
+Those are not signed, so after downloading run `xattr -d com.apple.quarantine whisp`.
+
+To build from source instead (needs Rust and cmake):
 
 ```sh
 git clone https://github.com/twok020101/whisp && cd whisp
 cargo build --release
-cp target/release/whisp /usr/local/bin/   # or anywhere on your PATH
-whisp models pull                          # about 575 MB, once
-whisp init-config                          # optional: writes ~/.config/whisp/config.toml
-whisp test-llm                             # checks Bedrock access
-whisp                                      # start
+cp target/release/whisp /usr/local/bin/
 ```
-
-A prebuilt binary is also attached to each CI run (`whisp-macos-arm64`). It is not signed, so
-after downloading run `xattr -d com.apple.quarantine whisp && chmod +x whisp`.
 
 If Hugging Face is blocked on your network, download the two files listed by `whisp models list`
 on another machine and run `whisp models pull --from <folder>`.
@@ -161,3 +168,19 @@ freed after 10 idle minutes. Transcribing uses the GPU for a second or two per s
 
 `cargo test` runs anywhere; the macOS parts (hotkey, paste, call detection, Teams audio, probe)
 are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
+
+## Releasing
+
+1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock` follows. Commit.
+2. Tag and push: `git tag v0.1.0 && git push origin v0.1.0`.
+
+The Release workflow tests and builds on Apple Silicon and Intel runners, creates the GitHub
+release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plus
+`whisp-cli-darwin-arm64` and `whisp-cli-darwin-x64`, which hold the binaries. npm installs only the
+one that matches the Mac.
+
+npm needs one of:
+- an `NPM_TOKEN` repository secret (an npm granular access token with publish rights), or
+- [trusted publishing](https://docs.npmjs.com/trusted-publishers) set up on npmjs.com for all three
+  packages, with workflow `release.yml` and environment `release`. Then no token is stored at all.
+
