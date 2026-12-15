@@ -151,7 +151,7 @@ fn record(
     let mut throttle = mention::Throttle::default();
     let known_voices = Voices::load();
     // Whisper spells your name right more often when it expects it.
-    let mut words = cfg.dictation.words.clone();
+    let mut words = crate::dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
     if cfg.meeting.my_name != "Me" {
         words.push(cfg.meeting.my_name.clone());
     }
@@ -214,8 +214,9 @@ fn record(
             app_file.append(&app_audio);
             mic_file.append(&mic_audio);
         }
-        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name);
-        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS);
+        let dict = &cfg.dictation.replacements;
+        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name, dict);
+        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
         let added = transcript.add_chunk(mic_lines, app_lines);
         for line in &added {
             let text = format_line(line);
@@ -364,11 +365,17 @@ fn take(buffer: &SharedBuffer) -> Vec<f32> {
     resample(&buffer.drain(), buffer.rate, WHISPER_RATE)
 }
 
-fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str) -> Vec<Line> {
+fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str, dict: &std::collections::BTreeMap<String, String>) -> Vec<Line> {
     match pieces {
         Ok(pieces) => pieces
             .into_iter()
-            .map(|p| Line { at_ms: offset_ms + p.start_ms, end_ms: offset_ms + p.end_ms, speaker: speaker.to_owned(), lang: p.lang, text: p.text })
+            .map(|p| Line {
+                at_ms: offset_ms + p.start_ms,
+                end_ms: offset_ms + p.end_ms,
+                speaker: speaker.to_owned(),
+                lang: p.lang,
+                text: crate::dictionary::apply(&p.text, dict),
+            })
             .collect(),
         Err(e) => {
             log::error!("transcribing {speaker}: {e:#}");

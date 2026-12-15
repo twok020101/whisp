@@ -34,7 +34,7 @@ use crate::{mention, status, transcript};
 const SAMPLE: &str = "um so I was thinking that we should uh move the launch to friday no wait thursday \
 and also you know tell the team about the new pricing before the call";
 
-const TABS: [(&str, &str); 6] = [("⌂", "Home"), ("◇", "Models"), ("☰", "Notes"), ("▥", "Stats"), ("⌨", "Keys"), ("☺", "You")];
+const TABS: [(&str, &str); 7] = [("⌂", "Home"), ("◇", "Models"), ("☰", "Notes"), ("▥", "Stats"), ("⌨", "Keys"), ("☺", "You"), ("¶", "Dictionary")];
 const RANGES: [(&str, Option<i64>); 4] = [("today", Some(1)), ("7 days", Some(7)), ("30 days", Some(30)), ("all time", None)];
 /// Seconds of speech recorded when testing how your name is heard.
 const NAME_TEST_SECONDS: u64 = 3;
@@ -61,6 +61,17 @@ enum Input {
     MyName,
     HeardAs,
     SpeakerName,
+    /// Adding words to the dictionary (None), or changing the word at this row.
+    DictWord(Option<usize>),
+    /// Adding a replacement (None), or changing the one for this heard phrase.
+    DictReplacement(Option<String>),
+}
+
+/// A row of the Dictionary tab: the words first, then the replacements.
+#[derive(Debug, Clone, PartialEq)]
+enum DictRow {
+    Word(usize, String),
+    Replacement(String, String),
 }
 
 /// Rows of the You tab.
@@ -123,6 +134,7 @@ struct App {
     was_recording: bool,
     // you
     you_sel: usize,
+    dict_sel: usize,
     name_test: NameTest,
     voices: Voices,
     /// The newest catch-up already dismissed.
@@ -189,6 +201,7 @@ impl App {
             capturing: None,
             was_recording: false,
             you_sel: 0,
+            dict_sel: 0,
             name_test: NameTest::Idle,
             voices: Voices::load(),
             alert_seen: None,
@@ -355,7 +368,7 @@ impl App {
         }
         match key.code {
             KeyCode::Char('q') => return Ok(false),
-            KeyCode::Char(c @ '1'..='6') => self.tab = c as usize - '1' as usize,
+            KeyCode::Char(c @ '1'..='7') => self.tab = c as usize - '1' as usize,
             KeyCode::Tab | KeyCode::Right if self.tab != 3 => self.tab = (self.tab + 1) % TABS.len(),
             KeyCode::BackTab | KeyCode::Left if self.tab != 3 => self.tab = (self.tab + TABS.len() - 1) % TABS.len(),
             KeyCode::Tab => self.tab = (self.tab + 1) % TABS.len(),
@@ -366,7 +379,8 @@ impl App {
                 2 => self.notes_key(key, terminal)?,
                 3 => self.stats_key(key),
                 4 => self.shortcuts_key(key),
-                _ => self.you_key(key),
+                5 => self.you_key(key),
+                _ => self.dictionary_key(key),
             },
         }
         Ok(true)
@@ -409,6 +423,8 @@ impl App {
                         self.save_heard_as(list);
                     }
                     Input::SpeakerName => self.apply_speaker_name(text.trim()),
+                    Input::DictWord(row) => self.save_dict_word(row, &text),
+                    Input::DictReplacement(old) => self.save_dict_replacement(old, &text),
                     _ => {}
                 }
             }
@@ -538,6 +554,133 @@ impl App {
                 }
             }
             _ => {}
+        }
+    }
+
+    // ---------- dictionary ----------
+
+    fn dict_rows(&self) -> Vec<DictRow> {
+        let d = &self.cfg.dictation;
+        let words = d.words.iter().enumerate().map(|(i, w)| DictRow::Word(i, w.clone()));
+        let replacements = d.replacements.iter().map(|(h, w)| DictRow::Replacement(h.clone(), w.clone()));
+        words.chain(replacements).collect()
+    }
+
+    fn dictionary_key(&mut self, key: KeyEvent) {
+        let rows = self.dict_rows();
+        let selected = rows.get(self.dict_sel).cloned();
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => self.dict_sel = (self.dict_sel + 1).min(rows.len().saturating_sub(1)),
+            KeyCode::Up | KeyCode::Char('k') => self.dict_sel = self.dict_sel.saturating_sub(1),
+            KeyCode::Char('a') => self.input = Input::DictWord(None),
+            KeyCode::Char('r') => self.input = Input::DictReplacement(None),
+            KeyCode::Enter | KeyCode::Char('e') => match selected {
+                Some(DictRow::Word(i, w)) => {
+                    self.buffer = w;
+                    self.input = Input::DictWord(Some(i));
+                }
+                Some(DictRow::Replacement(h, w)) => {
+                    self.buffer = format!("{h} = {w}");
+                    self.input = Input::DictReplacement(Some(h));
+                }
+                None => self.input = Input::DictWord(None),
+            },
+            KeyCode::Char('x') | KeyCode::Delete | KeyCode::Backspace => match selected {
+                Some(DictRow::Word(i, w)) => {
+                    let mut words = self.cfg.dictation.words.clone();
+                    words.remove(i);
+                    self.store_words(words, format!("removed {w}"));
+                }
+                Some(DictRow::Replacement(h, _)) => {
+                    let mut map = self.cfg.dictation.replacements.clone();
+                    map.remove(&h);
+                    self.store_replacements(map, format!("removed {h}"));
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+
+    /// Adds the typed words (comma-separated), or changes the word at `row` (empty removes it).
+    fn save_dict_word(&mut self, row: Option<usize>, text: &str) {
+        let mut words = self.cfg.dictation.words.clone();
+        let typed: Vec<String> = text.split(',').map(|w| w.trim().to_owned()).filter(|w| !w.is_empty()).collect();
+        if let Some(i) = row.filter(|i| *i < words.len()) {
+            words.remove(i);
+        }
+        let mut added = Vec::new();
+        for w in typed {
+            if !words.iter().any(|o| o.eq_ignore_ascii_case(&w)) {
+                added.push(w.clone());
+                words.push(w);
+            }
+        }
+        let what = match (row, added.is_empty()) {
+            (Some(_), true) => "word removed".to_owned(),
+            (_, true) => {
+                self.notify("already in your dictionary");
+                return;
+            }
+            (_, false) => format!("added {}", added.join(", ")),
+        };
+        self.store_words(words, what);
+    }
+
+    /// Adds or changes a replacement typed as "heard = written".
+    fn save_dict_replacement(&mut self, old: Option<String>, text: &str) {
+        let mut map = self.cfg.dictation.replacements.clone();
+        if text.trim().is_empty() {
+            if let Some(h) = old {
+                map.remove(&h);
+                self.store_replacements(map, format!("removed {h}"));
+            }
+            return;
+        }
+        let Some((heard, written)) = crate::dictionary::parse_replacement(text) else {
+            self.notify("type it as  heard = written,  e.g.  cube control = kubectl");
+            return;
+        };
+        if let Some(h) = old {
+            map.remove(&h);
+        }
+        let note = format!("\"{heard}\" will be written \"{written}\"");
+        map.insert(heard, written);
+        self.store_replacements(map, note);
+    }
+
+    fn store_words(&mut self, words: Vec<String>, what: String) {
+        let mut arr = toml_edit::Array::new();
+        for w in &words {
+            arr.push(w.as_str());
+        }
+        let saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "dictation", "words", toml_edit::value(arr));
+        self.set_dictation(|d| d.words = words);
+        self.after_dict_change(saved, what);
+    }
+
+    fn store_replacements(&mut self, map: std::collections::BTreeMap<String, String>, what: String) {
+        let mut table = toml_edit::InlineTable::new();
+        for (h, w) in &map {
+            table.insert(h, w.as_str().into());
+        }
+        let saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "dictation", "replacements", toml_edit::value(table));
+        self.set_dictation(|d| d.replacements = map);
+        self.after_dict_change(saved, what);
+    }
+
+    /// Changes this screen's dictionary and puts it in force for the rest of whisp.
+    fn set_dictation(&mut self, f: impl FnOnce(&mut crate::config::Dictation)) {
+        let mut d = self.cfg.dictation.clone();
+        f(&mut d);
+        self.cfg = crate::config::update_live(&self.cfg, |c| c.dictation = d);
+    }
+
+    fn after_dict_change(&mut self, saved: Result<PathBuf>, what: String) {
+        self.dict_sel = self.dict_sel.min(self.dict_rows().len().saturating_sub(1));
+        match saved {
+            Ok(_) => self.notify(format!("{what} (saved, used from the next dictation)")),
+            Err(e) => self.notify(format!("{what} for now, but not saved: {e:#}")),
         }
     }
 
@@ -865,7 +1008,8 @@ impl App {
             2 => self.draw_notes(f, body),
             3 => self.draw_stats(f, body),
             4 => self.draw_shortcuts(f, body),
-            _ => self.draw_you(f, body),
+            5 => self.draw_you(f, body),
+            _ => self.draw_dictionary(f, body),
         }
         self.draw_footer(f, bottom);
         if self.naming.is_some() {
@@ -930,6 +1074,8 @@ impl App {
             Input::MyName => typing("your name", &self.buffer),
             Input::HeardAs => typing("also heard as (comma-separated)", &self.buffer),
             Input::SpeakerName => typing("name", &self.buffer),
+            Input::DictWord(_) => typing("words or names (comma-separated)", &self.buffer),
+            Input::DictReplacement(_) => typing("heard = written", &self.buffer),
             Input::None => {
                 let keys: &[(&str, &str)] = if self.capturing.is_some() {
                     &[("press", "the new shortcut now"), ("Esc", "keep the old one"), ("e", "type it")]
@@ -937,12 +1083,13 @@ impl App {
                     &[("↑↓", "speaker"), ("Enter", "give a name"), ("Esc", "done")]
                 } else {
                     match self.tab {
-                        0 => &[("m", "start/stop meeting"), ("1-6", "tabs"), ("q", "quit")],
+                        0 => &[("m", "start/stop meeting"), ("1-7", "tabs"), ("q", "quit")],
                         1 => &[("↑↓", "move"), ("/", "filter"), ("c", "cleanup"), ("n", "notes"), ("t", "speed test"), ("i", "type ID"), ("r", "reload")],
                         2 => &[("↑↓", "note"), ("s", "name speakers"), ("space", "scroll"), ("r", "rewrite"), ("o", "open"), ("e", "edit"), ("/", "filter")],
-                        3 => &[("←→", "period"), ("1-6", "tabs")],
+                        3 => &[("←→", "period"), ("1-7", "tabs")],
                         4 => &[("↑↓", "choose"), ("Enter", "record new"), ("e", "type"), ("x", "off"), ("d", "default")],
-                        _ => &[("↑↓", "choose"), ("Enter", "edit / toggle"), ("t", "test my name"), ("x", "forget voice")],
+                        5 => &[("↑↓", "choose"), ("Enter", "edit / toggle"), ("t", "test my name"), ("x", "forget voice")],
+                        _ => &[("↑↓", "choose"), ("a", "add words"), ("r", "add replacement"), ("Enter", "edit"), ("x", "remove")],
                     }
                 };
                 Line::from(keys.iter().flat_map(|(k, l)| hint(k, l)).collect::<Vec<_>>())
@@ -1379,6 +1526,70 @@ impl App {
             Line::from(vec![label("If a press is not picked up, use "), keycap("e"), label(" and type it.")]),
         ];
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }).block(card("? How to set one", MUTED)), help_area);
+    }
+
+    fn draw_dictionary(&self, f: &mut Frame, area: Rect) {
+        let [lists, help_area] = Layout::vertical([Constraint::Min(6), Constraint::Length(9)]).areas(area);
+        let [words_area, repl_area] = Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(lists);
+        let d = &self.cfg.dictation;
+        let n_words = d.words.len();
+        let mark = |i: usize| if i == self.dict_sel { Span::styled("▸ ", Style::new().fg(ACCENT)) } else { Span::raw("  ") };
+        let row_style = |i: usize| if i == self.dict_sel { Style::new().bg(SELECT) } else { Style::new() };
+
+        let mut words: Vec<Line> = d
+            .words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| Line::from(vec![mark(i), Span::styled(w.clone(), Style::new().add_modifier(Modifier::BOLD))]).style(row_style(i)))
+            .collect();
+        if words.is_empty() {
+            words.push(Line::from(vec![label("Nothing yet. Press "), keycap("a"), label(" to add names and terms")]));
+            words.push(Line::from(label("Whisper should expect (Kubernetes, Kshitij).")));
+        }
+        let skip = self.dict_sel.saturating_sub(words_area.height.saturating_sub(3) as usize).min(n_words);
+        f.render_widget(
+            Paragraph::new(words.into_iter().skip(if self.dict_sel < n_words { skip } else { 0 }).collect::<Vec<_>>())
+                .block(card(&format!("✎ Words & names · {n_words}"), ACCENT)),
+            words_area,
+        );
+
+        let mut repl: Vec<Line> = d
+            .replacements
+            .iter()
+            .enumerate()
+            .map(|(j, (h, w))| {
+                let i = n_words + j;
+                Line::from(vec![
+                    mark(i),
+                    Span::styled(h.clone(), Style::new().fg(MUTED)),
+                    Span::styled("  →  ", Style::new().fg(ACCENT2)),
+                    Span::styled(w.clone(), Style::new().fg(OK).add_modifier(Modifier::BOLD)),
+                ])
+                .style(row_style(i))
+            })
+            .collect();
+        if repl.is_empty() {
+            repl.push(Line::from(vec![label("Nothing yet. Press "), keycap("r"), label(" and type  heard = written")]));
+            repl.push(Line::from(label("for words Whisper keeps getting wrong (cube control = kubectl).")));
+        }
+        let rskip = (self.dict_sel.saturating_sub(n_words)).saturating_sub(repl_area.height.saturating_sub(3) as usize);
+        f.render_widget(
+            Paragraph::new(repl.into_iter().skip(if self.dict_sel >= n_words { rskip } else { 0 }).collect::<Vec<_>>())
+                .block(card(&format!("⇄ Replacements · {}", d.replacements.len()), ACCENT2)),
+            repl_area,
+        );
+
+        let mut help = vec![
+            Line::from(label("Words & names help Whisper hear them, and tell the cleanup model how to spell them.")),
+            Line::from(label("Replacements fix what it still gets wrong: whole words, any capitalisation.")),
+            Line::from(label("Both apply to dictation, meeting transcripts and  whisp transcribe , from the next use.")),
+        ];
+        if let Some(last) = status::snapshot().last.filter(|l| !l.raw.is_empty()) {
+            help.push(Line::default());
+            let heard: String = last.raw.chars().take(90).collect();
+            help.push(Line::from(vec![label("Last heard  "), Span::raw(heard)]));
+        }
+        f.render_widget(Paragraph::new(help).wrap(Wrap { trim: false }).block(card("? Your dictionary", MUTED)), help_area);
     }
 
     fn draw_you(&self, f: &mut Frame, area: Rect) {
@@ -1837,6 +2048,62 @@ mod tests {
         assert!(transcript_line("[link] not: a line", "Me").is_none());
         assert_eq!(compact(1234), "1.2k");
         assert_eq!(short_model("global.anthropic.claude-haiku-5-5"), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn dictionary_tab_adds_edits_and_removes() {
+        let dir = std::env::temp_dir().join(format!("whisp-ui-dict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, "# mine\n[meeting]\nmy_name = \"K\"\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.llm.provider = "none".into();
+        let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
+        app.tab = 6;
+        let press = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
+        let type_in = |app: &mut App, text: &str| {
+            for c in text.chars() {
+                app.on_input_key(press(KeyCode::Char(c)));
+            }
+            app.on_input_key(press(KeyCode::Enter));
+        };
+
+        app.dictionary_key(press(KeyCode::Char('a')));
+        type_in(&mut app, "Kubernetes, Bedrock, kubernetes");
+        assert_eq!(app.cfg.dictation.words, vec!["Kubernetes", "Bedrock"], "duplicates are skipped");
+        app.dictionary_key(press(KeyCode::Char('r')));
+        type_in(&mut app, "cube control = kubectl");
+        app.dictionary_key(press(KeyCode::Char('r')));
+        type_in(&mut app, "not a replacement");
+        assert_eq!(app.cfg.dictation.replacements.len(), 1, "a line without = is refused");
+
+        let saved = Config::load(Some(&cfg_path)).unwrap();
+        assert_eq!(saved.dictation.words, vec!["Kubernetes", "Bedrock"]);
+        assert_eq!(saved.dictation.replacements["cube control"], "kubectl");
+        assert_eq!(saved.meeting.my_name, "K", "the rest of the file is kept");
+        assert!(std::fs::read_to_string(&cfg_path).unwrap().starts_with("# mine"));
+
+        // Edit the replacement (third row), then remove the first word.
+        app.dict_sel = 2;
+        app.dictionary_key(press(KeyCode::Enter));
+        assert_eq!(app.buffer, "cube control = kubectl");
+        app.buffer.clear();
+        type_in(&mut app, "cube cuddle -> kubectl");
+        assert!(!app.cfg.dictation.replacements.contains_key("cube control"));
+        assert_eq!(app.cfg.dictation.replacements["cube cuddle"], "kubectl");
+        app.dict_sel = 0;
+        app.dictionary_key(press(KeyCode::Char('x')));
+        assert_eq!(app.cfg.dictation.words, vec!["Bedrock"]);
+        assert_eq!(Config::load(Some(&cfg_path)).unwrap().dictation.words, vec!["Bedrock"]);
+
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let text = screen(&term);
+        if let Ok(dir) = std::env::var("WHISP_DUMP_UI") {
+            std::fs::write(format!("{dir}/dictionary.txt"), &text).unwrap();
+        }
+        assert!(text.contains("Bedrock") && text.contains("cube cuddle") && text.contains("kubectl"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
