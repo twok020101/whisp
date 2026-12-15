@@ -179,8 +179,6 @@ release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plu
 `whisp-cli-darwin-arm64` and `whisp-cli-darwin-x64`, which hold the binaries. npm installs only the
 one that matches the Mac.
 
-npm needs one of:
-- an `NPM_TOKEN` repository secret (an npm granular access token with publish rights), or
-- [trusted publishing](https://docs.npmjs.com/trusted-publishers) set up on npmjs.com for all three
-  packages, with workflow `release.yml` and environment `release`. Then no token is stored at all.
-
+npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers): each of the
+three packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
+no npm token is stored anywhere.
