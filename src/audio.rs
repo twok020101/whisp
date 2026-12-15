@@ -1,0 +1,283 @@
+//! Microphone capture, resampling to 16 kHz mono, and audio file decoding.
+
+use std::path::Path;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+use anyhow::{anyhow, bail, Context, Result};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+
+pub const WHISPER_RATE: u32 = 16_000;
+
+/// Mono samples at a known rate, shared between a capture callback and its reader.
+#[derive(Clone)]
+pub struct SharedBuffer {
+    inner: Arc<Mutex<Vec<f32>>>,
+    pub rate: u32,
+}
+
+impl SharedBuffer {
+    pub fn new(rate: u32) -> Self {
+        Self { inner: Arc::new(Mutex::new(Vec::new())), rate }
+    }
+    pub fn push(&self, samples: &[f32]) {
+        if let Ok(mut buf) = self.inner.lock() {
+            buf.extend_from_slice(samples);
+        }
+    }
+    /// Takes everything captured so far.
+    pub fn drain(&self) -> Vec<f32> {
+        self.inner.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+    }
+}
+
+/// Records the default microphone until dropped or stopped. The cpal stream is not `Send`, so
+/// it lives on its own thread.
+pub struct MicRecorder {
+    pub buffer: SharedBuffer,
+    stop: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MicRecorder {
+    pub fn start() -> Result<Self> {
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<SharedBuffer>>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let thread = std::thread::Builder::new()
+            .name("whisp-mic".into())
+            .spawn(move || {
+                let stream = match open_mic() {
+                    Ok((stream, buffer)) => {
+                        let _ = ready_tx.send(Ok(buffer));
+                        stream
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let _ = stop_rx.recv();
+                drop(stream);
+            })?;
+        let buffer = ready_rx.recv().map_err(|_| anyhow!("microphone thread ended"))??;
+        Ok(Self { buffer, stop: Some(stop_tx), thread: Some(thread) })
+    }
+
+    /// Stops recording and returns what was captured, at 16 kHz.
+    pub fn finish(mut self) -> Vec<f32> {
+        self.shutdown();
+        resample(&self.buffer.drain(), self.buffer.rate, WHISPER_RATE)
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for MicRecorder {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn open_mic() -> Result<(cpal::Stream, SharedBuffer)> {
+    let host = cpal::default_host();
+    let device = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
+    let supported = device.default_input_config().context("reading microphone format")?;
+    let channels = supported.channels() as usize;
+    let rate = supported.sample_rate().0;
+    let format = supported.sample_format();
+    let config: cpal::StreamConfig = supported.into();
+    let buffer = SharedBuffer::new(rate);
+    let err_fn = |e| log::warn!("microphone stream error: {e}");
+
+    // Only the first channel is kept: on a stereo mic both carry the same voice, and some
+    // interfaces carry it on the first input only.
+    let stream = match format {
+        cpal::SampleFormat::F32 => {
+            let b = buffer.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[f32], _| b.push(&first_channel(data, channels, |s| s)),
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::I16 => {
+            let b = buffer.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[i16], _| {
+                    b.push(&first_channel(data, channels, |s| s as f32 / i16::MAX as f32))
+                },
+                err_fn,
+                None,
+            )?
+        }
+        cpal::SampleFormat::I32 => {
+            let b = buffer.clone();
+            device.build_input_stream(
+                &config,
+                move |data: &[i32], _| {
+                    b.push(&first_channel(data, channels, |s| s as f32 / i32::MAX as f32))
+                },
+                err_fn,
+                None,
+            )?
+        }
+        other => bail!("unsupported microphone sample format {other:?}"),
+    };
+    stream.play().context("starting the microphone (check the Microphone permission)")?;
+    Ok((stream, buffer))
+}
+
+fn first_channel<T: Copy>(data: &[T], channels: usize, conv: impl Fn(T) -> f32) -> Vec<f32> {
+    data.chunks(channels.max(1)).map(|frame| conv(frame[0])).collect()
+}
+
+/// Linear-interpolation resampler. Good enough for speech going into Whisper.
+pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || input.is_empty() {
+        return input.to_vec();
+    }
+    let ratio = from as f64 / to as f64;
+    let out_len = (input.len() as f64 / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let pos = i as f64 * ratio;
+        let idx = pos.floor() as usize;
+        let frac = (pos - idx as f64) as f32;
+        let a = input[idx];
+        let b = *input.get(idx + 1).unwrap_or(&a);
+        out.push(a + (b - a) * frac);
+    }
+    out
+}
+
+/// Root mean square level, used to skip silent chunks.
+pub fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+/// Writes 16 kHz mono audio as a 16-bit WAV file (tests).
+#[cfg(test)]
+pub fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: WHISPER_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut w = hound::WavWriter::create(path, spec)?;
+    for s in samples {
+        w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)?;
+    }
+    w.finalize()?;
+    Ok(())
+}
+
+/// Decodes WAV, MP3, M4A/AAC or FLAC into 16 kHz mono.
+pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
+    use symphonia::core::audio::SampleBuffer;
+    use symphonia::core::codecs::DecoderOptions;
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::MetadataOptions;
+    use symphonia::core::probe::Hint;
+
+    let file = std::fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .context("unrecognised audio format")?;
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| anyhow!("no audio track in {}", path.display()))?;
+    let track_id = track.id;
+    let rate = track.codec_params.sample_rate.ok_or_else(|| anyhow!("unknown sample rate"))?;
+    let mut decoder =
+        symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+
+    let mut mono = Vec::new();
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(symphonia::core::errors::Error::IoError(_)) => break,
+            Err(e) => return Err(e.into()),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(symphonia::core::errors::Error::DecodeError(_)) => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let spec = *decoded.spec();
+        let channels = spec.channels.count().max(1);
+        let mut buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        buf.copy_interleaved_ref(decoded);
+        for frame in buf.samples().chunks(channels) {
+            mono.push(frame.iter().sum::<f32>() / channels as f32);
+        }
+    }
+    Ok(resample(&mono, rate, WHISPER_RATE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resample_halves_length() {
+        let input: Vec<f32> = (0..32_000).map(|i| (i as f32 / 100.0).sin()).collect();
+        let out = resample(&input, 32_000, 16_000);
+        assert_eq!(out.len(), 16_000);
+        assert!((out[100] - input[200]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn resample_same_rate_is_identity() {
+        let input = vec![0.1, 0.2, 0.3];
+        assert_eq!(resample(&input, 16_000, 16_000), input);
+    }
+
+    #[test]
+    fn first_channel_takes_left() {
+        let data = [1.0f32, 9.0, 2.0, 9.0];
+        assert_eq!(first_channel(&data, 2, |s| s), vec![1.0, 2.0]);
+    }
+
+    #[test]
+    fn wav_round_trip() {
+        let dir = std::env::temp_dir().join(format!("whisp-wav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tone.wav");
+        let tone: Vec<f32> = (0..16_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        write_wav(&path, &tone).unwrap();
+        let back = decode_file(&path).unwrap();
+        assert_eq!(back.len(), tone.len());
+        assert!((back[1234] - tone[1234]).abs() < 1e-3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rms_of_silence_is_zero() {
+        assert_eq!(rms(&[0.0; 100]), 0.0);
+        assert!(rms(&[0.5; 100]) > 0.49);
+    }
+}

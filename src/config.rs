@@ -1,0 +1,215 @@
+//! Settings, read from `~/.config/whisp/config.toml`. Every field has a default, so the file is
+//! optional. Credentials never live here: AWS access comes from the machine's own profiles.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub dictation: Dictation,
+    pub meeting: Meeting,
+    pub models: Models,
+    pub llm: Llm,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dictation {
+    /// Key held to dictate: right_option, right_command, right_control, right_shift, fn.
+    pub hotkey: String,
+    /// Language spoken while dictating ("en"), or "auto".
+    pub language: String,
+    /// Send the transcript through the organization's model before pasting.
+    pub cleanup: bool,
+    /// Names and terms Whisper should expect, and the cleanup should spell as given.
+    pub words: Vec<String>,
+    /// Play a short sound when recording starts and stops.
+    pub sounds: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meeting {
+    /// Start recording on its own when Teams starts using the microphone.
+    pub auto_record: bool,
+    /// Bundle ID prefixes of the calling apps to watch.
+    pub apps: Vec<String>,
+    /// Your name in transcripts (the microphone track).
+    pub my_name: String,
+    /// Language of meetings: "auto" detects it per turn (English and Hindi calls).
+    pub language: String,
+    /// Seconds of audio transcribed at a time while the call runs.
+    pub chunk_seconds: u32,
+    /// Seconds the calling app must stay off the microphone before the recording ends.
+    pub end_after_seconds: u32,
+    /// Folder the notes are written to.
+    pub notes_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Models {
+    /// Folder holding the downloaded models.
+    pub dir: PathBuf,
+    /// Whisper model file name (ggml format).
+    pub whisper: String,
+    /// Voice activity model file name (ggml Silero), used to skip silence in meetings.
+    pub vad: String,
+    /// Free the model after this many idle minutes (0 keeps it loaded).
+    pub unload_after_minutes: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Llm {
+    /// "bedrock" or "none".
+    pub provider: String,
+    /// AWS profile from ~/.aws/config.
+    pub aws_profile: String,
+    /// AWS Region for bedrock-runtime. Empty uses the profile's own Region.
+    pub aws_region: String,
+    /// Model for dictation cleanup.
+    pub cleanup_model: String,
+    /// Model for meeting notes.
+    pub notes_model: String,
+    /// Seconds to wait for cleanup before pasting the raw text instead.
+    pub cleanup_timeout_seconds: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            dictation: Dictation::default(),
+            meeting: Meeting::default(),
+            models: Models::default(),
+            llm: Llm::default(),
+        }
+    }
+}
+
+impl Default for Dictation {
+    fn default() -> Self {
+        Self {
+            hotkey: "right_option".into(),
+            language: "en".into(),
+            cleanup: true,
+            words: Vec::new(),
+            sounds: true,
+        }
+    }
+}
+
+impl Default for Meeting {
+    fn default() -> Self {
+        Self {
+            auto_record: true,
+            apps: vec!["com.microsoft.teams".into()],
+            my_name: "Me".into(),
+            language: "auto".into(),
+            chunk_seconds: 30,
+            end_after_seconds: 20,
+            notes_dir: home().join("Notes").join("whisp"),
+        }
+    }
+}
+
+impl Default for Models {
+    fn default() -> Self {
+        Self {
+            dir: data_dir().join("models"),
+            whisper: "ggml-large-v3-turbo-q5_0.bin".into(),
+            vad: "ggml-silero-v5.1.2.bin".into(),
+            unload_after_minutes: 10,
+        }
+    }
+}
+
+impl Default for Llm {
+    fn default() -> Self {
+        Self {
+            provider: "bedrock".into(),
+            aws_profile: "claude-code".into(),
+            aws_region: String::new(),
+            cleanup_model: "global.anthropic.claude-haiku-5-5".into(),
+            notes_model: "global.anthropic.claude-sonnet-5-5".into(),
+            cleanup_timeout_seconds: 4,
+        }
+    }
+}
+
+impl Models {
+    pub fn whisper_path(&self) -> PathBuf {
+        self.dir.join(&self.whisper)
+    }
+    pub fn vad_path(&self) -> PathBuf {
+        self.dir.join(&self.vad)
+    }
+}
+
+fn home() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// `~/Library/Application Support/whisp` on macOS.
+pub fn data_dir() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(home).join("whisp")
+}
+
+pub fn config_path() -> PathBuf {
+    home().join(".config").join("whisp").join("config.toml")
+}
+
+impl Config {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// Writes the defaults to the config path unless a file is already there.
+    pub fn write_default() -> Result<PathBuf> {
+        let path = config_path();
+        if path.exists() {
+            return Ok(path);
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&path, toml::to_string_pretty(&Self::default())?)?;
+        Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.dictation.hotkey, "right_option");
+        assert_eq!(c.llm.aws_profile, "claude-code");
+    }
+
+    #[test]
+    fn partial_file_keeps_other_defaults() {
+        let c: Config = toml::from_str("[meeting]\nmy_name = \"Kshitij\"\n").unwrap();
+        assert_eq!(c.meeting.my_name, "Kshitij");
+        assert_eq!(c.meeting.chunk_seconds, 30);
+        assert!(c.dictation.cleanup);
+    }
+
+    #[test]
+    fn defaults_round_trip() {
+        let text = toml::to_string_pretty(&Config::default()).unwrap();
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.models.whisper, "ggml-large-v3-turbo-q5_0.bin");
+    }
+}

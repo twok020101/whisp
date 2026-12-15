@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.whisp</string>
+	<key>CFBundleName</key>
+	<string>whisp</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>whisp transcribes your speech on this Mac when you dictate or record a meeting.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>whisp records the audio of your Teams calls to transcribe them on this Mac.</string>
+</dict>
+</plist>

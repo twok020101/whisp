@@ -1,0 +1,193 @@
+//! Push-to-talk dictation: hold the key and speak, release to paste. A quick tap starts
+//! hands-free dictation instead, which the next press ends.
+
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+
+use crate::audio::MicRecorder;
+use crate::config::Config;
+use crate::llm::Provider;
+use crate::platform::{self, KeyEvent};
+use crate::stt::{self, Options, Transcriber};
+
+/// A press shorter than this is a tap (hands-free on/off), not a hold.
+const TAP: Duration = Duration::from_millis(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    Start,
+    Finish,
+    Cancel,
+}
+
+/// Turns key events into recording actions. Pure, so it can be tested without a keyboard.
+#[derive(Debug, Default)]
+pub struct Gesture {
+    recording: bool,
+    hands_free: bool,
+    pressed_at: Option<Instant>,
+    /// The press that ended hands-free dictation: its release must be ignored.
+    swallow_release: bool,
+}
+
+impl Gesture {
+    pub fn on(&mut self, event: KeyEvent, now: Instant) -> Option<Action> {
+        match event {
+            KeyEvent::Down => {
+                if self.recording && self.hands_free {
+                    self.recording = false;
+                    self.hands_free = false;
+                    self.swallow_release = true;
+                    return Some(Action::Finish);
+                }
+                self.pressed_at = Some(now);
+                if !self.recording {
+                    self.recording = true;
+                    return Some(Action::Start);
+                }
+                None
+            }
+            KeyEvent::Up => {
+                if std::mem::take(&mut self.swallow_release) {
+                    return None;
+                }
+                let held = self.pressed_at.take().map(|t| now.duration_since(t)).unwrap_or_default();
+                if !self.recording {
+                    return None;
+                }
+                if held < TAP {
+                    self.hands_free = true;
+                    return None;
+                }
+                self.recording = false;
+                Some(Action::Finish)
+            }
+            KeyEvent::Chord => {
+                // The key was used as a modifier (Option+e and the like): not a dictation.
+                if self.recording && !self.hands_free {
+                    self.recording = false;
+                    self.pressed_at = None;
+                    return Some(Action::Cancel);
+                }
+                None
+            }
+        }
+    }
+}
+
+pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys: Receiver<KeyEvent>) -> Result<()> {
+    let mut gesture = Gesture::default();
+    let mut recorder: Option<MicRecorder> = None;
+    let sounds = cfg.dictation.sounds;
+    for event in keys {
+        match gesture.on(event, Instant::now()) {
+            Some(Action::Start) => match MicRecorder::start() {
+                Ok(r) => {
+                    recorder = Some(r);
+                    if sounds {
+                        platform::play_sound("Tink");
+                    }
+                    // Load the model while the user speaks.
+                    let warm = stt.clone();
+                    std::thread::spawn(move || {
+                        if let Err(e) = warm.warm() {
+                            log::error!("{e:#}");
+                        }
+                    });
+                }
+                Err(e) => log::error!("microphone: {e:#}"),
+            },
+            Some(Action::Cancel) => {
+                recorder = None;
+            }
+            Some(Action::Finish) => {
+                let Some(r) = recorder.take() else { continue };
+                if sounds {
+                    platform::play_sound("Pop");
+                }
+                let audio = r.finish();
+                let cfg = cfg.clone();
+                let stt = stt.clone();
+                let llm = llm.clone();
+                // Transcribe off the key thread so the next press is never missed.
+                std::thread::spawn(move || {
+                    if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio) {
+                        log::error!("dictation: {e:#}");
+                    }
+                });
+            }
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
+    let started = Instant::now();
+    let opts = Options { language: &cfg.dictation.language, words: &cfg.dictation.words, vad: false };
+    let raw = stt::join_text(&stt.transcribe(audio, &opts)?);
+    if raw.trim().is_empty() {
+        log::info!("no speech heard");
+        return Ok(());
+    }
+    let speech_ms = started.elapsed().as_millis();
+    let text = if cfg.dictation.cleanup {
+        match llm.clean(&raw, &cfg.dictation.words) {
+            Ok(t) => t,
+            Err(e) => {
+                log::warn!("cleanup skipped: {e:#}");
+                raw.clone()
+            }
+        }
+    } else {
+        raw.clone()
+    };
+    log::info!(
+        "{} words in {:.1}s audio, speech {speech_ms} ms, total {} ms",
+        text.split_whitespace().count(),
+        audio.len() as f32 / crate::audio::WHISPER_RATE as f32,
+        started.elapsed().as_millis()
+    );
+    platform::paste_text(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(base: Instant, ms: u64) -> Instant {
+        base + Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn hold_records_until_release() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        assert_eq!(g.on(KeyEvent::Down, t), Some(Action::Start));
+        assert_eq!(g.on(KeyEvent::Up, at(t, 2_000)), Some(Action::Finish));
+    }
+
+    #[test]
+    fn tap_goes_hands_free_and_next_press_finishes() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        assert_eq!(g.on(KeyEvent::Down, t), Some(Action::Start));
+        assert_eq!(g.on(KeyEvent::Up, at(t, 120)), None);
+        assert_eq!(g.on(KeyEvent::Chord, at(t, 3_000)), None, "typing keeps hands-free going");
+        assert_eq!(g.on(KeyEvent::Down, at(t, 9_000)), Some(Action::Finish));
+        assert_eq!(g.on(KeyEvent::Up, at(t, 9_100)), None);
+        assert_eq!(g.on(KeyEvent::Down, at(t, 12_000)), Some(Action::Start));
+    }
+
+    #[test]
+    fn using_the_key_as_a_modifier_cancels() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.on(KeyEvent::Down, t);
+        assert_eq!(g.on(KeyEvent::Chord, at(t, 50)), Some(Action::Cancel));
+        assert_eq!(g.on(KeyEvent::Up, at(t, 400)), None);
+    }
+}

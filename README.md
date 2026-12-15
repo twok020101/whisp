@@ -1,0 +1,134 @@
+# whisp
+
+Local dictation and meeting notes for macOS, in one terminal program.
+
+- **Dictation:** hold Right Option, speak, let go. The text is pasted where your cursor is.
+- **Teams calls:** when a call starts, whisp records it, transcribes it as you go, and writes
+  notes in Markdown when the call ends.
+- **Your speech stays on the Mac.** Whisper runs locally on the GPU. Only text goes to a model,
+  and only to your organization's own model access (Amazon Bedrock today; Vertex can be added).
+
+It is built for workplaces that allow only their own AI accounts. There are no credentials in this
+repo or in the config: whisp uses the AWS profile already on your Mac.
+
+## Install
+
+Needs an Apple Silicon Mac with macOS 14.4 or later (for Teams audio), and Rust.
+
+```sh
+git clone <this repo> && cd openwhispr/whisp
+cargo build --release
+cp target/release/whisp /usr/local/bin/   # or anywhere on your PATH
+whisp models pull                          # about 575 MB, once
+whisp init-config                          # optional: writes ~/.config/whisp/config.toml
+whisp test-llm                             # checks Bedrock access
+whisp                                      # start
+```
+
+A prebuilt binary is also attached to each CI run (`whisp-macos-arm64`). It is not signed, so
+after downloading run `xattr -d com.apple.quarantine whisp && chmod +x whisp`.
+
+If Hugging Face is blocked on your network, download the two files listed by `whisp models list`
+on another machine and run `whisp models pull --from <folder>`.
+
+### Permissions
+
+macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …):
+
+| Permission | Where | Used for |
+|---|---|---|
+| Microphone | asked on first use | dictation and your side of meetings |
+| Input Monitoring | Privacy & Security → Input Monitoring | the hold-to-talk key |
+| Accessibility | Privacy & Security → Accessibility | pasting, and reading the Teams window |
+| System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in Teams calls |
+
+Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
+is missing.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `whisp` / `whisp run` | Dictation hotkey, plus automatic recording of Teams calls |
+| `whisp run --no-meetings` | Dictation only |
+| `whisp meeting [title]` | Record a meeting now, until Ctrl+C |
+| `whisp transcribe file.m4a [--notes]` | Transcribe a recording (WAV, MP3, M4A, FLAC) |
+| `whisp calls` | Is Teams in a call right now, and which processes |
+| `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
+| `whisp models pull` / `list` | Download or list the speech models |
+| `whisp test-llm` | One short request to each configured model |
+| `whisp doctor` | Check models, permissions and settings |
+
+**Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
+press again to finish. Using the key with another key (Option+e) cancels the recording.
+
+## How meetings work
+
+- **Call detection** reads CoreAudio's list of processes using audio, as OpenWhispr does: when a
+  Teams process takes microphone input, a call is on. When Teams leaves the microphone for 20
+  seconds, the call is over. Nothing connects to Teams or your Microsoft account.
+- **Two tracks:** your microphone, and a CoreAudio *process tap* that records only Teams' own
+  audio. Lines from the microphone are you; lines from Teams are `Others`. Mic lines that just
+  repeat what Teams played through your speakers are dropped.
+- **Languages:** each chunk is detected separately, so English and Hindi calls both work. Notes are
+  written in English.
+- **Files:** `~/Notes/whisp/2026-12-15 1030 Teams call 10:30.md`, with the notes on top and the full
+  transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
+  the model is unavailable, the transcript is still saved.
+
+### Names of the other people (next step)
+
+Today everyone on the Teams side is `Others`. To put names on them we need to see what the Teams
+window exposes to Accessibility (live captions carry speaker names; the participant tiles show who
+is speaking). During a call, with captions on, run:
+
+```sh
+whisp probe-teams --seconds 120
+```
+
+It writes `~/Library/Application Support/whisp/probe/probe-teams-<time>.jsonl` and prints a short
+summary of anything that looks like captions or speaking indicators. The file stays on your Mac;
+it can contain meeting text, so check it before sharing any part of it.
+
+## Configuration
+
+`~/.config/whisp/config.toml` (every field is optional):
+
+```toml
+[dictation]
+hotkey = "right_option"      # right_command, right_control, right_shift, fn
+language = "en"
+cleanup = true               # send to the cleanup model before pasting
+words = ["Kubernetes", "Bedrock"]   # names and terms to spell right
+
+[meeting]
+auto_record = true
+apps = ["com.microsoft.teams"]
+my_name = "Me"
+language = "auto"            # per-chunk detection (English / Hindi)
+chunk_seconds = 30
+end_after_seconds = 20
+notes_dir = "/Users/you/Notes/whisp"
+
+[models]
+whisper = "ggml-large-v3-turbo-q5_0.bin"
+unload_after_minutes = 10    # frees ~1 GB when idle
+
+[llm]
+provider = "bedrock"         # or "none": raw dictation, transcript-only meetings
+aws_profile = "claude-code"
+aws_region = ""              # empty uses the profile's Region
+cleanup_model = "global.anthropic.claude-haiku-5-5"
+notes_model = "global.anthropic.claude-sonnet-5-5"
+cleanup_timeout_seconds = 4  # paste the raw text if cleanup is slower
+```
+
+## Resource use
+
+About 30 MB when idle. The speech model (about 1 GB) loads on the first dictation or call and is
+freed after 10 idle minutes. Transcribing uses the GPU for a second or two per sentence.
+
+## Development
+
+`cargo test` runs anywhere; the macOS parts (hotkey, paste, call detection, Teams audio, probe)
+are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
