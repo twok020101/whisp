@@ -16,7 +16,7 @@ repo or in the config: whisp uses the AWS profile already on your Mac.
 Needs an Apple Silicon Mac with macOS 14.4 or later (for Teams audio), and Rust.
 
 ```sh
-git clone <this repo> && cd openwhispr/whisp
+git clone https://github.com/twok020101/whisp && cd whisp
 cargo build --release
 cp target/release/whisp /usr/local/bin/   # or anywhere on your PATH
 whisp models pull                          # about 575 MB, once
