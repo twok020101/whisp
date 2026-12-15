@@ -105,6 +105,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             Some(Action::Cancel) => {
                 recorder = None;
                 status::set_dictating(false);
+                status::set_phase(status::Phase::Idle);
             }
             Some(Action::Finish) => {
                 let Some(r) = recorder.take() else { continue };
@@ -135,14 +136,24 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) ->
     let dict = &cfg.dictation.replacements;
     let words = dictionary::vocabulary(&cfg.dictation.words, dict);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
-    let pieces = stt.transcribe(audio, &opts)?;
+    status::set_phase(status::Phase::Transcribing);
+    let pieces = stt.transcribe(audio, &opts);
+    let pieces = match pieces {
+        Ok(p) => p,
+        Err(e) => {
+            status::set_phase(status::Phase::Idle);
+            return Err(e);
+        }
+    };
     let raw = dictionary::apply(&stt::join_text(&pieces), dict);
     if raw.trim().is_empty() {
+        status::set_phase(status::Phase::Idle);
         log::info!("no speech heard");
         return Ok(());
     }
     let speech_ms = started.elapsed().as_millis();
     let (text, cleaned) = if cfg.dictation.cleanup {
+        status::set_phase(status::Phase::Cleaning);
         match llm.clean(&raw, &words) {
             // The model may "fix" a replacement back: apply the dictionary once more.
             Ok(t) => (dictionary::apply(&t, dict), true),
@@ -166,6 +177,7 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) ->
         cleaned,
     });
     status::set_last_dictation(&raw, &text, speech_ms as u32, started.elapsed().as_millis() as u32);
+    status::set_phase(status::Phase::Idle);
     log::info!("dictated {words} words ({audio_s:.1}s): speech {speech_ms} ms, total {} ms", started.elapsed().as_millis());
     platform::paste_text(&text)
 }

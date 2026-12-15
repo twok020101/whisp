@@ -15,9 +15,27 @@ pub struct Config {
     pub meeting: Meeting,
     pub models: Models,
     pub llm: Llm,
+    pub update: Update,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates.
     /// Known Claude models fall back to Anthropic's list prices.
     pub prices: BTreeMap<String, Price>,
+}
+
+/// Keeping whisp up to date (also `whisp update`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Update {
+    /// "install" (default): install a new version by itself, used from the next start.
+    /// "notify": only say one is available. "off": never check.
+    pub auto: String,
+    /// Hours between checks.
+    pub check_hours: u32,
+}
+
+impl Default for Update {
+    fn default() -> Self {
+        Self { auto: "install".into(), check_hours: 24 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -12,14 +12,62 @@ pub struct LastDictation {
     pub at: String,
 }
 
+/// Where the dictation in progress is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    /// The microphone is open.
+    Listening,
+    /// Whisper is turning the recording into text.
+    Transcribing,
+    /// The organization's model is tidying the text.
+    Cleaning,
+}
+
+/// The dictation in progress, for the live views (terminal UI and overlay).
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    pub phase: Phase,
+    /// When the current phase began.
+    pub since: Option<std::time::Instant>,
+    /// Hands-free (tapped) rather than held.
+    pub hands_free: bool,
+    /// Microphone level of the last ~100 ms, 0..1 (already scaled for display).
+    pub level: f32,
+    /// Recent levels, oldest first, for a waveform.
+    pub levels: VecDeque<f32>,
+    /// Words heard so far, while the user is still speaking.
+    pub partial: String,
+    /// Seconds of silence left before hands-free dictation finishes on its own.
+    pub auto_stop_in: Option<f32>,
+}
+
+/// whisp's own updates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// A newer version is out (its version).
+    Available(String),
+    Installing(String),
+    /// Installed; takes effect when whisp restarts.
+    Installed(String),
+    Failed(String),
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Status {
     pub dictating: bool,
+    pub live: Live,
     pub meeting: Option<(String, String)>,
+    /// When the meeting recording began.
+    pub meeting_started: Option<std::time::Instant>,
     pub last: Option<LastDictation>,
+    /// This session's dictations, newest first. Kept in memory only, never written to disk.
+    pub history: VecDeque<LastDictation>,
     pub log: VecDeque<String>,
     /// Your name was said in a call: (who and when, catch-up), newest first.
     pub alerts: Vec<Alert>,
+    pub update: Option<Update>,
 }
 
 #[derive(Debug, Clone)]
@@ -41,19 +89,88 @@ pub fn snapshot() -> Status {
     with(|s| s.clone())
 }
 
+const HISTORY: usize = 100;
+const LEVELS: usize = 120;
+
 pub fn set_dictating(on: bool) {
-    with(|s| s.dictating = on);
+    with(|s| {
+        s.dictating = on;
+        if on {
+            s.live = Live { phase: Phase::Listening, since: Some(std::time::Instant::now()), ..Live::default() };
+        } else if s.live.phase == Phase::Listening {
+            set_phase_in(s, Phase::Transcribing);
+        }
+    });
+}
+
+fn set_phase_in(s: &mut Status, phase: Phase) {
+    if s.live.phase != phase {
+        s.live.phase = phase;
+        s.live.since = Some(std::time::Instant::now());
+    }
+    if phase != Phase::Listening {
+        s.live.auto_stop_in = None;
+        s.live.level = 0.0;
+    }
+    if phase == Phase::Idle {
+        s.live.partial.clear();
+        s.live.levels.clear();
+        s.live.hands_free = false;
+    }
+}
+
+/// Moves the dictation in progress on (Transcribing, Cleaning, back to Idle).
+pub fn set_phase(phase: Phase) {
+    with(|s| set_phase_in(s, phase));
+}
+
+pub fn set_hands_free(on: bool) {
+    with(|s| s.live.hands_free = on);
+}
+
+/// The microphone level now, 0..1.
+pub fn set_level(level: f32) {
+    with(|s| {
+        let level = level.clamp(0.0, 1.0);
+        s.live.level = level;
+        if s.live.levels.len() >= LEVELS {
+            s.live.levels.pop_front();
+        }
+        s.live.levels.push_back(level);
+    });
+}
+
+/// The words heard so far while the user speaks.
+pub fn set_partial(text: &str) {
+    with(|s| s.live.partial = text.to_owned());
+}
+
+/// Seconds of silence left before hands-free dictation ends by itself (None: not counting).
+pub fn set_auto_stop_in(secs: Option<f32>) {
+    with(|s| s.live.auto_stop_in = secs);
+}
+
+pub fn set_update(u: Option<Update>) {
+    with(|s| s.update = u);
 }
 
 /// Title and start time of the recording in progress, or None.
 pub fn set_meeting(title: Option<String>) {
     let now = chrono::Local::now().format("%H:%M").to_string();
-    with(|s| s.meeting = title.map(|t| (t, now)));
+    with(|s| {
+        s.meeting_started = title.as_ref().map(|_| std::time::Instant::now());
+        s.meeting = title.map(|t| (t, now));
+    });
 }
 
 pub fn set_last_dictation(raw: &str, text: &str, speech_ms: u32, total_ms: u32) {
     let at = chrono::Local::now().format("%H:%M:%S").to_string();
-    with(|s| s.last = Some(LastDictation { raw: raw.into(), text: text.into(), speech_ms, total_ms, at }));
+    let d = LastDictation { raw: raw.into(), text: text.into(), speech_ms, total_ms, at };
+    with(|s| {
+        s.history.push_front(d.clone());
+        s.history.truncate(HISTORY);
+        s.last = Some(d);
+    });
 }
 
 pub fn push_alert(title: String, body: String) {
