@@ -71,7 +71,14 @@ is missing.
 | `whisp doctor` | Check models, permissions and settings |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
-press again to finish. Using the key with another key (Option+e) cancels the recording.
+it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
+you press the key again. Using the key with another key (Option+e) cancels the recording.
+
+**While you dictate** a small panel floats at the bottom of the screen, over whatever app you are
+typing into (it never takes focus or clicks): a level meter, the words as you speak them, the
+countdown once you pause, then what was pasted. The same live view is in the terminal UI.
+`overlay = false` turns the panel off; `live_preview = false` keeps the meter but stops the
+running transcription (it re-reads the last 25 seconds about once a second on the GPU).
 
 ## How meetings work
 
@@ -145,6 +152,9 @@ language = "en"
 cleanup = true               # send to the cleanup model before pasting
 words = ["Kubernetes", "Bedrock"]   # your dictionary: names and terms to spell right
 replacements = { "cube control" = "kubectl" }   # heard = written, whole words, any case
+auto_stop_seconds = 2.0      # hands-free dictation ends after this much silence; 0 = press again
+live_preview = true          # show the words while you speak
+overlay = true               # the floating panel while dictating
 
 [meeting]
 hotkey = "ctrl+option+m"     # starts/stops a recording from any app; "" turns it off

@@ -39,6 +39,10 @@ pub fn probe_teams(_out_dir: &Path, _seconds: u64) -> Result<PathBuf> {
 
 pub fn play_sound(_name: &str) {}
 
+pub fn run_overlay() -> Result<()> {
+    anyhow::bail!("the overlay needs macOS")
+}
+
 pub fn accessibility_trusted(_prompt: bool) -> bool {
     false
 }

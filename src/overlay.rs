@@ -1,0 +1,181 @@
+//! The dictation overlay: a small floating panel at the bottom of the screen that shows the
+//! microphone level and the words as you speak, over whatever app you are dictating into.
+//!
+//! It runs as a child process (`whisp overlay`) with its own AppKit main thread, so the terminal
+//! UI keeps the main thread, and a crash there can never take dictation down. whisp writes one
+//! JSON line per update to its stdin; the child exits when whisp does (stdin closes).
+
+use std::io::Write;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+/// Bars in the overlay's level meter.
+pub const LEVELS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Hidden,
+    Listening,
+    Transcribing,
+    Cleaning,
+    /// Pasted (shown for a moment).
+    Done,
+    /// Copied to the clipboard only (no Accessibility permission).
+    Copied,
+    /// Nothing was heard, or something failed: `text` says what.
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct State {
+    pub phase: Phase,
+    pub text: String,
+    /// Recent levels 0..1, oldest first.
+    pub levels: Vec<f32>,
+    pub hands_free: bool,
+    /// Seconds left before a hands-free pause ends the dictation.
+    pub auto_stop_in: Option<f32>,
+    /// Seconds since the recording started.
+    pub seconds: f32,
+}
+
+struct Proc {
+    child: Child,
+    stdin: ChildStdin,
+}
+
+static PROC: Mutex<Option<Proc>> = Mutex::new(None);
+/// After a failed start, don't try again for a while (and don't spam the log).
+static GAVE_UP: Mutex<Option<Instant>> = Mutex::new(None);
+
+fn spawn() -> Option<Proc> {
+    if let Ok(g) = GAVE_UP.lock() {
+        if g.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return None;
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let started = Command::new(exe)
+        .arg("overlay")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    match started {
+        Ok(mut child) => {
+            let stdin = child.stdin.take()?;
+            Some(Proc { child, stdin })
+        }
+        Err(e) => {
+            log::warn!("overlay: {e}");
+            if let Ok(mut g) = GAVE_UP.lock() {
+                *g = Some(Instant::now());
+            }
+            None
+        }
+    }
+}
+
+fn send(state: &State) {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let Ok(line) = serde_json::to_string(state) else { return };
+    if let Ok(mut l) = LAST.lock() {
+        *l = Some(state.clone());
+    }
+    let mut guard = PROC.lock().unwrap_or_else(|e| e.into_inner());
+    // A hidden overlay that isn't running needn't be started.
+    if guard.is_none() && state.phase == Phase::Hidden {
+        return;
+    }
+    for _ in 0..2 {
+        if guard.is_none() {
+            *guard = spawn();
+        }
+        let Some(p) = guard.as_mut() else { return };
+        if writeln!(p.stdin, "{line}").and_then(|_| p.stdin.flush()).is_ok() {
+            return;
+        }
+        // It quit (or crashed): start a new one once.
+        let _ = p.child.kill();
+        let _ = p.child.wait();
+        *guard = None;
+    }
+}
+
+/// Shows (or updates) the overlay.
+pub fn show(state: &State) {
+    send(state);
+}
+
+/// Shows a last state for a moment, then hides the overlay.
+pub fn flash(state: State, for_how_long: Duration) {
+    send(&state);
+    std::thread::spawn(move || {
+        std::thread::sleep(for_how_long);
+        // Only hide it if nothing newer (a new dictation) has been shown since.
+        if LAST.lock().map(|l| *l == Some(state.clone())).unwrap_or(false) {
+            hide();
+        }
+    });
+}
+
+pub fn hide() {
+    send(&State::default());
+}
+
+/// What was shown last, so `flash` knows whether to hide it.
+static LAST: Mutex<Option<State>> = Mutex::new(None);
+
+/// Shortens text to its last `max` characters, at a word boundary, so the newest words show.
+pub fn tail(text: &str, max: usize) -> String {
+    let text = text.trim();
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_owned();
+    }
+    let start = text.char_indices().nth(count - max).map(|(i, _)| i).unwrap_or(0);
+    let rest = &text[start..];
+    let rest = rest.split_once(char::is_whitespace).map(|(_, r)| r).unwrap_or(rest);
+    format!("…{}", rest.trim_start_matches('…').trim_start())
+}
+
+/// The child process: `whisp overlay`.
+pub fn run() -> anyhow::Result<()> {
+    crate::platform::run_overlay()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_round_trips_as_one_line() {
+        let s = State {
+            phase: Phase::Listening,
+            text: "hello \"there\"\nnew line".into(),
+            levels: vec![0.1, 0.5],
+            hands_free: true,
+            auto_stop_in: Some(1.2),
+            seconds: 3.0,
+        };
+        let line = serde_json::to_string(&s).unwrap();
+        assert!(!line.contains('\n'));
+        assert_eq!(serde_json::from_str::<State>(&line).unwrap(), s);
+        assert_eq!(serde_json::from_str::<State>("{}").unwrap().phase, Phase::Hidden);
+    }
+
+    #[test]
+    fn tail_keeps_the_newest_words() {
+        assert_eq!(tail("short", 20), "short");
+        assert_eq!(tail("one two three four five", 10), "…four five");
+        assert_eq!(tail("नमस्ते दुनिया आज कैसे हो", 8), "…कैसे हो");
+    }
+}

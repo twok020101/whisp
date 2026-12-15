@@ -6,10 +6,12 @@ mod config;
 mod diarize;
 mod dictionary;
 mod dictation;
+mod live;
 mod llm;
 mod meeting;
 mod mention;
 mod models;
+mod overlay;
 mod platform;
 mod shortcut;
 mod stats;
@@ -92,6 +94,9 @@ enum Command {
     },
     /// Check models, permissions and settings.
     Doctor,
+    /// The dictation overlay window (started by whisp itself).
+    #[command(hide = true)]
+    Overlay,
     /// Write the default config file and print its path.
     InitConfig,
 }
@@ -220,6 +225,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Overlay => overlay::run(),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
         Command::Meeting { title } => {
             let title = if title.is_empty() { format!("Meeting {}", chrono::Local::now().format("%H:%M")) } else { title.join(" ") };
