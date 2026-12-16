@@ -46,31 +46,79 @@ pub fn checker(models_dir: &Path, unload_after_minutes: u32) -> Arc<Transcriber>
     t
 }
 
-/// Tells sound worth looking at from a quiet room, on 100 ms frames.
-#[derive(Debug, Default)]
-struct Gate {
+/// Finds where each sentence starts, on 100 ms frames, and collects its first seconds.
+struct Heads {
+    rate: u32,
+    /// Recent frame levels; the quietest is the room.
     recent: VecDeque<f32>,
-    /// Frames left to keep open after the last loud one, so the end of a word gets through.
-    hold: u32,
+    /// Quiet frames in a row.
+    quiet: u32,
+    speaking: bool,
+    /// The last moments before now, so a sentence's first sound is whole.
+    before: VecDeque<f32>,
+    head: Option<Vec<f32>>,
 }
 
-impl Gate {
-    /// Whether this frame should go to the model.
-    fn frame(&mut self, rms: f32) -> bool {
-        if self.recent.len() >= 30 {
+/// Quiet frames (100 ms each) that end a sentence. Short, so "Hey Wisp" after a brief pause
+/// in other talk is a sentence of its own.
+const QUIET_FRAMES: u32 = 3;
+
+impl Heads {
+    fn new(rate: u32) -> Self {
+        Self { rate: rate.max(1), recent: VecDeque::new(), quiet: 0, speaking: false, before: VecDeque::new(), head: None }
+    }
+
+    fn secs(&self, n: usize) -> f32 {
+        n as f32 / self.rate as f32
+    }
+
+    /// Takes the next frame. A sentence start worth checking, when one is complete: its first
+    /// `HEAD` seconds, or all of it if it ended sooner.
+    fn push(&mut self, frame: &[f32]) -> Option<Vec<f32>> {
+        let level = audio::rms(frame);
+        if self.recent.len() >= 100 {
             self.recent.pop_front();
         }
-        self.recent.push_back(rms);
-        let floor = self.recent.iter().copied().fold(f32::MAX, f32::min);
-        if rms > (floor * 3.0).max(0.004) {
-            self.hold = 10;
-            true
-        } else if self.hold > 0 {
-            self.hold -= 1;
-            true
+        self.recent.push_back(level);
+        let room = self.recent.iter().copied().fold(f32::MAX, f32::min);
+        let loud = level > (room * 3.0).max(0.004);
+        let mut ready = None;
+        if loud {
+            self.quiet = 0;
+            if !self.speaking {
+                self.speaking = true;
+                let mut h: Vec<f32> = self.before.iter().copied().collect();
+                h.extend_from_slice(frame);
+                self.head = Some(h);
+            } else if let Some(h) = self.head.as_mut() {
+                h.extend_from_slice(frame);
+            }
         } else {
-            false
+            self.quiet += 1;
+            if let Some(h) = self.head.as_mut() {
+                h.extend_from_slice(frame);
+            }
+            if self.speaking && self.quiet >= QUIET_FRAMES {
+                self.speaking = false;
+                ready = self.head.take().filter(|h| self.secs(h.len()) >= SHORTEST + self.secs(frame.len()) * QUIET_FRAMES as f32);
+            }
         }
+        if self.head.as_ref().is_some_and(|h| self.secs(h.len()) >= HEAD) {
+            ready = self.head.take();
+        }
+        self.before.extend(frame.iter().copied());
+        let keep = (self.rate as f32 * LEAD_IN) as usize;
+        while self.before.len() > keep {
+            self.before.pop_front();
+        }
+        ready
+    }
+
+    /// Forgets everything (whisp is listening itself, or has just been called).
+    fn reset(&mut self) {
+        self.quiet = 0;
+        self.speaking = false;
+        self.head = None;
     }
 }
 
@@ -176,12 +224,11 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
             let rate = raw.rate.max(1);
             let keep = (rate as f32 * KEPT_BEFORE) as usize;
             let mut ring: VecDeque<f32> = VecDeque::with_capacity(keep + rate as usize);
-            let mut gate = Gate::default();
-            let mut open = false;
-            // The start of the sentence being said, until it is checked.
-            let mut head: Option<Vec<f32>> = None;
+            let mut heads = Heads::new(rate);
             let capturing = Arc::new(AtomicBool::new(false));
             let mut capture: Option<SharedBuffer> = None;
+            let frame = (rate / 10) as usize;
+            let mut pending: Vec<f32> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 let fresh = raw.drain();
@@ -196,45 +243,39 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     // whisp has what it needs: start afresh.
                     capture = None;
                     ring.clear();
-                    gate = Gate::default();
-                    open = false;
-                    head = None;
+                    pending.clear();
+                    heads.reset();
                 }
-                let before = ring.len();
                 ring.extend(fresh.iter().copied());
-                let loud = gate.frame(audio::rms(&fresh));
-                let mut ready: Option<Vec<f32>> = None;
                 if busy.load(Ordering::Relaxed) {
-                    open = false;
-                    head = None;
-                } else if loud {
-                    if !open {
-                        let from = before.saturating_sub((rate as f32 * LEAD_IN) as usize);
-                        head = Some(ring.iter().skip(from).copied().collect());
-                        open = true;
-                    } else if let Some(h) = head.as_mut() {
-                        h.extend_from_slice(&fresh);
-                    }
-                    if head.as_ref().is_some_and(|h| h.len() as f32 >= rate as f32 * HEAD) {
-                        ready = head.take();
-                    }
-                } else if open {
-                    // Quiet again: the sentence (or what was said of it) ended.
-                    open = false;
-                    ready = head.take().filter(|h| h.len() as f32 >= rate as f32 * SHORTEST);
+                    heads.reset();
+                    pending.clear();
+                } else {
+                    pending.extend_from_slice(&fresh);
                 }
-                if let Some(h) = ready {
-                    if let Some(text) = check(&stt, &phrases, &h, rate) {
-                        log::info!("wake word heard ({})", text.trim());
-                        let buffer = SharedBuffer::new(rate);
-                        // Whatever was said since the check started is in `raw` still.
-                        ring.extend(raw.drain());
-                        buffer.push(&ring.iter().copied().collect::<Vec<f32>>());
-                        capturing.store(true, Ordering::Relaxed);
-                        capture = Some(buffer.clone());
-                        if heard.send(Capture { buffer, on: capturing.clone() }).is_err() {
-                            break;
-                        }
+                let mut ready = Vec::new();
+                while pending.len() >= frame {
+                    let f: Vec<f32> = pending.drain(..frame).collect();
+                    ready.extend(heads.push(&f));
+                }
+                let mut called = None;
+                for h in ready {
+                    if called.is_none() {
+                        called = check(&stt, &phrases, &h, rate);
+                    }
+                }
+                if let Some(text) = called {
+                    log::info!("wake word heard ({})", text.trim());
+                    let buffer = SharedBuffer::new(rate);
+                    // Whatever was said while the check ran is in `raw` still.
+                    ring.extend(raw.drain());
+                    buffer.push(&ring.iter().copied().collect::<Vec<f32>>());
+                    capturing.store(true, Ordering::Relaxed);
+                    capture = Some(buffer.clone());
+                    heads.reset();
+                    pending.clear();
+                    if heard.send(Capture { buffer, on: capturing.clone() }).is_err() {
+                        break;
                     }
                 }
                 while ring.len() > keep {
@@ -279,16 +320,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_gate_opens_for_sound_and_closes_after_it() {
-        let mut g = Gate::default();
+    fn each_sentence_start_is_handed_over_once() {
+        let mut h = Heads::new(1_000);
+        let quiet = vec![0.001f32; 100];
+        let loud: Vec<f32> = (0..100).map(|i| if i % 2 == 0 { 0.05 } else { -0.05 }).collect();
         for _ in 0..20 {
-            assert!(!g.frame(0.001), "a quiet room");
+            assert!(h.push(&quiet).is_none(), "a quiet room");
         }
-        assert!(g.frame(0.05), "someone speaks");
-        for _ in 0..10 {
-            assert!(g.frame(0.001), "the end of the word still gets through");
+        // "Hey wisp" (0.8 s), a 0.3 s pause, then a long sentence.
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.extend(h.push(&loud));
         }
-        assert!(!g.frame(0.001));
+        for _ in 0..3 {
+            got.extend(h.push(&quiet));
+        }
+        assert_eq!(got.len(), 1, "the short sentence ended with the pause");
+        assert!((got[0].len() as f32 / 1_000.0 - (0.3 + 0.8 + 0.3)).abs() < 0.01, "lead-in, sentence, pause");
+        let mut long = Vec::new();
+        for _ in 0..40 {
+            long.extend(h.push(&loud));
+        }
+        assert_eq!(long.len(), 1, "a long sentence is checked once, at its start");
+        assert!((long[0].len() as f32 / 1_000.0 - HEAD).abs() < 0.11);
+        for _ in 0..2 {
+            assert!(h.push(&quiet).is_none(), "a short breath does not start a new sentence");
+        }
+        assert!(h.push(&loud).is_none());
     }
 
     #[test]
@@ -333,33 +391,21 @@ mod tests {
             let rate = r.spec().sample_rate;
             let audio: Vec<f32> = r.samples::<i16>().map(|x| x.unwrap() as f32 / 32768.0).collect();
             let frame = (rate / 10) as usize;
-            let mut gate = Gate::default();
-            let (mut open, mut head, mut lines) = (false, None::<Vec<f32>>, Vec::new());
+            let mut heads = Heads::new(rate);
+            // A second of quiet room first, as a real microphone has.
+            let mut seed = 7u32;
+            let mut audio_in: Vec<f32> = (0..rate).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.002 - 0.001 }).collect();
+            audio_in.extend(audio);
+            let mut lines = Vec::new();
             let started = std::time::Instant::now();
             let mut checks = 0;
-            for (i, chunk) in audio.chunks(frame).enumerate() {
-                let at = i * frame;
-                let mut ready = None;
-                if gate.frame(audio::rms(chunk)) {
-                    if !open {
-                        head = Some(audio[at.saturating_sub((rate as f32 * LEAD_IN) as usize)..at + chunk.len()].to_vec());
-                        open = true;
-                    } else if let Some(h) = head.as_mut() {
-                        h.extend_from_slice(chunk);
-                    }
-                    if head.as_ref().is_some_and(|h| h.len() as f32 >= rate as f32 * HEAD) {
-                        ready = head.take();
-                    }
-                } else if open {
-                    open = false;
-                    ready = head.take().filter(|h| h.len() as f32 >= rate as f32 * SHORTEST);
-                }
-                if let Some(h) = ready {
+            for (i, chunk) in audio_in.chunks(frame).enumerate() {
+                if let Some(h) = heads.push(chunk) {
                     checks += 1;
                     let audio16 = audio::resample(&h, rate, WHISPER_RATE);
                     let hint = vec!["Hey Wisp".to_owned()];
                     let text = stt::join_text(&stt.transcribe(&audio16, &Options { language: "en", words: &hint, vad: false }).unwrap());
-                    lines.push(format!("{:>5.1}s {} {text}", at as f32 / rate as f32, if is_called(&text, &words) { "WAKE" } else { "    " }));
+                    lines.push(format!("{:>5.1}s {} {text}", i as f32 / 10.0 - 1.0, if is_called(&text, &words) { "WAKE" } else { "    " }));
                 }
             }
             println!("CHECK {} ({checks} checks, {} ms):\n{}", f.display(), started.elapsed().as_millis(), lines.join("\n"));
