@@ -210,7 +210,7 @@ fn main() {
     whisper_rs::install_logging_hooks();
     if let Err(e) = real_main(cli) {
         eprintln!("whisp: {e:#}");
-        std::process::exit(1);
+        leave(1);
     }
 }
 
@@ -323,13 +323,14 @@ fn real_main(cli: Cli) -> Result<()> {
             let (stt, llm) = engines(&cfg)?;
             let objects = platform::call_state(&cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
             let quit = ctrl_c()?;
-            let session = meeting::Session::start(cfg.clone(), stt, llm, title, objects)?;
+            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, objects)?;
             println!("  Ctrl+C to stop");
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            session.stop()?;
-            Ok(())
+            let result = session.stop();
+            stt.unload();
+            result.map(|_| ())
         }
         Command::Run { no_meetings } => run(cfg, !no_meetings),
         Command::Ui => {
@@ -346,6 +347,8 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             println!("finishing…");
             finish_watcher();
+            bg.agent.stop();
+            bg.stt.unload();
             result
         }
     }
@@ -367,7 +370,7 @@ fn ctrl_c() -> Result<Arc<AtomicBool>> {
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
-            std::process::exit(130); // second Ctrl+C: leave now
+            leave(130); // second Ctrl+C: leave now
         }
         eprintln!("\nstopping… (Ctrl+C again to quit at once)");
     })
@@ -477,6 +480,24 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
 }
 
+/// Ends the process at once, without running C++ exit-time destructors: the speech model may
+/// still be loaded on another thread, and the Metal backend aborts when it is freed that late.
+fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: _exit only ends the process; output was flushed above.
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
 
 /// Waits for the call watcher, which finishes the notes of a call in progress.
@@ -487,11 +508,11 @@ fn finish_watcher() {
 }
 
 fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
-    let Started { quit, manual, .. } = start_background(&cfg, meetings)?;
+    let Started { quit, manual, stt, agent, .. } = start_background(&cfg, meetings)?;
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
-            std::process::exit(130);
+            leave(130);
         }
         eprintln!("\nstopping… (Ctrl+C again to quit at once)");
     })
@@ -504,6 +525,8 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         log::error!("meeting not saved: {e:#}");
     }
     finish_watcher();
+    agent.stop();
+    stt.unload();
     Ok(())
 }
 
