@@ -202,15 +202,16 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 ## Voice agent
 
 Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
-and talk, or tap it for hands-free. With `wake_word = true` you can say **"wisp"** or **"whisp"**
-instead ("wisp, start Wakanda"). Escape stops it.
+and talk, or tap it for hands-free, or just say **"wisp"** or **"whisp"** (its small model is
+fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape stops it.
 
 **How it talks.** It speaks only when it has something to tell you: an answer, an address, a
 failure, or a question. "Play Zara Zara" just plays it. Talk over it and it stops and listens until
 you finish: with the key, the wake word, or (with headphones, or once whisp has learnt your voice
 from a few dictations) just by talking. It keeps listening while it works: a new request waits its
-turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. It picks the
-most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
+turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. The first time it
+is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
+together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 
 **In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It

@@ -25,6 +25,10 @@ pub fn mic_allowed() -> Option<bool> {
 
 pub fn open_privacy_pane(_anchor: &str) {}
 
+pub fn automation_allowed(_bundle_id: &str, _ask: bool) -> Option<bool> {
+    None
+}
+
 pub fn paste_text(_text: &str) -> Result<()> {
     bail!(ONLY_MAC)
 }

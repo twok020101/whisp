@@ -308,6 +308,49 @@ fn intent(text: &str) -> Intent {
     Intent::Another
 }
 
+/// Apps the agent drives with AppleScript most often. macOS asks once per app before whisp may
+/// control it; asking for the ones that are open as soon as the agent is on puts those prompts
+/// together up front instead of in the middle of a request.
+const SCRIPTED_APPS: &[&str] = &[
+    "com.apple.systemevents",
+    "com.apple.finder",
+    "com.google.Chrome",
+    "com.apple.Safari",
+    "company.thebrowser.Browser",
+    "com.brave.Browser",
+    "com.microsoft.edgemac",
+    "com.apple.Notes",
+    "com.apple.mail",
+    "com.microsoft.Outlook",
+    "com.apple.Music",
+    "com.spotify.client",
+    "com.apple.reminders",
+    "com.apple.iCal",
+];
+
+/// Asks macOS once for each of `SCRIPTED_APPS` that is open (System Events is started for it:
+/// it has no window). An app macOS has decided about is not asked again.
+fn ask_automation_once() {
+    if !cfg!(target_os = "macos") {
+        return;
+    }
+    let file = dir().join("automation-asked.txt");
+    let done = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut asked: Vec<String> = done.lines().map(str::to_owned).collect();
+    let _ = std::process::Command::new("/usr/bin/open").args(["-g", "-j", "-b", "com.apple.systemevents"]).status();
+    std::thread::sleep(Duration::from_millis(800));
+    for id in SCRIPTED_APPS {
+        if asked.iter().any(|a| a == id) {
+            continue;
+        }
+        if let Some(allowed) = platform::automation_allowed(id, true) {
+            log::info!("agent: control of {id} {}", if allowed { "allowed" } else { "refused" });
+            asked.push((*id).to_owned());
+            let _ = std::fs::write(&file, asked.join("\n"));
+        }
+    }
+}
+
 /// Whether whisp's own sentence could set off the wake word.
 fn sounds_like_wake_word(sentence: &str) -> bool {
     let s = sentence.to_lowercase();
@@ -503,6 +546,8 @@ enum Event {
     CutIn(MicRecorder, usize),
     /// Switch the agent off.
     Stop,
+    /// The wake word is ready (its model was just downloaded).
+    WakeOn(wake::Listener),
 }
 
 /// The running voice agent, for the shortcut thread to talk to.
@@ -824,7 +869,27 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         })?;
     }
     let busy = Arc::new(AtomicBool::new(false));
-    let wake = if cfg.agent.wake_word { start_wake(&cfg, busy.clone(), tx.clone()) } else { None };
+    let wake = if !cfg.agent.wake_word {
+        None
+    } else if wake::installed(&cfg.models.dir) {
+        start_wake(&cfg, busy.clone(), tx.clone())
+    } else {
+        // The first time: fetch the small model in the background, then start listening.
+        let (cfg, busy, tx) = (cfg.clone(), busy.clone(), tx.clone());
+        std::thread::Builder::new().name("whisp-wake-fetch".into()).spawn(move || {
+            log::info!("agent: downloading the wake word's model");
+            match rt.block_on(crate::models::fetch_quietly(&cfg.models, &wake::model_file())) {
+                Ok(()) => {
+                    if let Some(listener) = start_wake(&cfg, busy, tx.clone()) {
+                        let _ = tx.send(Event::WakeOn(listener));
+                    }
+                }
+                Err(e) => log::warn!("wake word off: could not download its model: {e:#}"),
+            }
+        })?;
+        None
+    };
+    std::thread::Builder::new().name("whisp-automation".into()).spawn(ask_automation_once)?;
     let cut_in_stop = Arc::new(AtomicBool::new(false));
     if cfg.agent.speak {
         let (speaker, mic, stop, tx) = (speaker.clone(), cfg.agent.wake_mic.clone(), cut_in_stop.clone(), tx.clone());
@@ -957,6 +1022,7 @@ impl Session {
                     self.shut_down();
                     return;
                 }
+                Event::WakeOn(listener) => self._wake = Some(listener),
             }
             // The wake word stays on while whisp works and talks, and in calls: only a recording
             // turns it off.
@@ -1589,6 +1655,11 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
                     "it may NOT read or press apps yet: allow your terminal under System Settings → Privacy & Security → Accessibility"
                 }
             );
+            let scripted: Vec<String> = SCRIPTED_APPS
+                .iter()
+                .filter_map(|id| platform::automation_allowed(id, false).map(|ok| format!("{}{}", id.rsplit('.').next().unwrap_or(id), if ok { "" } else { " (refused)" })))
+                .collect();
+            println!("scripts    {}", if scripted.is_empty() { "no open app decided yet (macOS asks once per app)".to_owned() } else { scripted.join(", ") });
             println!("remembers  {}", dir().join("agent-memory.json").display());
             Ok(())
         }
