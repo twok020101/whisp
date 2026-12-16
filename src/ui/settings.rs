@@ -272,7 +272,7 @@ impl App {
                         } else {
                             on_off(false, "every voice the microphone hears is typed")
                         },
-                        "For a busy office. Someone talking behind you reaches the microphone quieter than you, so whisp drops voices that much quieter, and in meetings keeps them out of your lines. Once it has learned your voice from a few dictations, it also drops other voices close by. Enter changes it: strict (8 dB), normal (12), gentle (18) or off. Pick strict if colleagues still get typed, gentle if your own soft words go missing.",
+                        "For a busy office: whisp drops voices quieter than yours, like people behind you, and once it knows your voice, other voices close by. Enter: strict (8 dB), normal (12), gentle (18), off. Strict if colleagues still get typed, gentle if your soft words go missing.",
                         Act::OnlyMe,
                     ),
                     Row::new(
@@ -447,7 +447,7 @@ impl App {
                     Row::new(
                         "Live captions",
                         on_off(m.captions, "a floating panel with what is being said"),
-                        "While a call is recorded, a small panel over every app shows the last line said and the words being said now, with who said them. whisp asks macOS to leave it out of screen shares; check once before you present. Applies from the next call.",
+                        "While a call is recorded, a small panel over every app shows the last line and the words said now, with who said them. whisp asks macOS to keep it out of screen shares; check once before you present. From the next call.",
                         Act::Captions,
                     ),
                     Row::new(

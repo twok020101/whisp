@@ -133,6 +133,13 @@ fn every_screen_draws() {
                     app.section = sec;
                     all.push_str(&draw(&mut app, &mut term, &format!("{w}-settings-{}", sec.name().to_lowercase())));
                 }
+                // The Live captions row with its help.
+                app.section = Section::Meetings;
+                app.rows_sel[Section::Meetings.index()] = 1;
+                let captions = draw(&mut app, &mut term, &format!("{w}-settings-captions"));
+                assert!(captions.contains("Live captions"));
+                all.push_str(&captions);
+                app.rows_sel[Section::Meetings.index()] = 0;
             } else {
                 all.push_str(&draw(&mut app, &mut term, &format!("{w}-{}", s.name().to_lowercase())));
             }
