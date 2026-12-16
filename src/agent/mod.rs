@@ -263,6 +263,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
     println!("\nFor the next {SECS} s, say \"hey whisp, what time is it\" a few times, with a pause between.\n");
     let (heard_tx, heard_rx) = mpsc::channel();
     let busy = Arc::new(AtomicBool::new(false));
+    wake::SHOW_CHECKS.store(true, Ordering::Relaxed);
     let checker = wake::checker(&cfg.models.dir, 0);
     let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;

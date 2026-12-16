@@ -191,6 +191,9 @@ pub fn is_called(text: &str, phrases: &[String]) -> bool {
     })
 }
 
+/// `whisp agent wake-test` prints each check.
+pub static SHOW_CHECKS: AtomicBool = AtomicBool::new(false);
+
 /// Asks the checker whether this sentence start (at `rate`) begins with the name.
 fn check(stt: &Transcriber, phrases: &[String], head: &[f32], rate: u32) -> Option<String> {
     let audio = audio::resample(head, rate, WHISPER_RATE);
@@ -199,6 +202,9 @@ fn check(stt: &Transcriber, phrases: &[String], head: &[f32], rate: u32) -> Opti
     let opts = Options { language: "en", words: &hint, vad: false };
     let text = stt::join_text(&stt.transcribe(&audio, &opts).ok()?);
     log::debug!("wake check: {text:?}");
+    if SHOW_CHECKS.load(Ordering::Relaxed) {
+        println!("    heard at a sentence start: \"{}\"", text.trim());
+    }
     is_called(&text, phrases).then_some(text)
 }
 
