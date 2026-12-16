@@ -278,6 +278,25 @@ impl Drop for ClaudeCodeText {
 mod tests {
     use super::*;
 
+    /// Times a cleanup through the real Claude Code, cold and started ahead.
+    /// `cargo test live_cleanup -- --ignored --nocapture` on a Mac where it is signed in.
+    #[test]
+    #[ignore]
+    fn live_cleanup() {
+        let exe = crate::agent::claude_code::find_exe().expect("claude installed");
+        let cc = ClaudeCodeText::new(exe, &LlmConfig::default());
+        let text = "um so hello this is uh Kshitij speaking and I wanted to like check the build";
+        let words = vec!["Kshitij".to_owned()];
+        let t = Instant::now();
+        let cold = cc.clean(text, &words).unwrap();
+        println!("cold:  {:.2} s  {cold}", t.elapsed().as_secs_f32());
+        cc.warm();
+        std::thread::sleep(Duration::from_secs(4)); // you speaking
+        let t = Instant::now();
+        let warm = cc.clean(text, &words).unwrap();
+        println!("ahead: {:.2} s  {warm}", t.elapsed().as_secs_f32());
+    }
+
     #[test]
     fn bedrock_ids_become_claude_code_names() {
         assert_eq!(claude_model("global.anthropic.claude-haiku-5-5", "haiku"), "claude-haiku-5-5");
