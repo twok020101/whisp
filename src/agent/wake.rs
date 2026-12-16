@@ -237,8 +237,16 @@ pub struct Listener {
     stop: Arc<AtomicBool>,
 }
 
+/// Whether a wake word listener is running (for whisp's window).
+static LISTENING: AtomicBool = AtomicBool::new(false);
+
+pub fn listening() -> bool {
+    LISTENING.load(Ordering::Relaxed)
+}
+
 impl Drop for Listener {
     fn drop(&mut self) {
+        LISTENING.store(false, Ordering::Relaxed);
         self.stop.store(true, Ordering::Relaxed);
     }
 }
@@ -328,6 +336,7 @@ pub fn start(models_dir: &Path, phrases: &[String], mic: &str, busy: Arc<AtomicB
         })?;
     }
     ready_rx.recv().map_err(|_| anyhow!("the wake word's thread ended"))??;
+    LISTENING.store(true, Ordering::Relaxed);
     Ok(Listener { stop })
 }
 

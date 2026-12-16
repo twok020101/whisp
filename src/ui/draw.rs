@@ -212,7 +212,7 @@ impl App {
     /// The bottom of the sidebar: microphone, call, and how to dictate.
     fn side_status(&self, st: &Status, width: u16) -> Vec<Line<'static>> {
         let (mic_c, mic) = match st.live.phase {
-            Phase::Idle => (DIM, "Microphone off".to_owned()),
+            Phase::Idle => (DIM, "Not dictating".to_owned()),
             Phase::Listening => (BAD, "Listening".to_owned()),
             Phase::Transcribing => (WARN, "Transcribing".to_owned()),
             Phase::Cleaning => (ACCENT, "Tidying up".to_owned()),
@@ -232,6 +232,9 @@ impl App {
         };
         let agent = if self.agent_starting {
             row(WARN, "Agent starting".to_owned())
+        } else if self.agent_on() && crate::agent::wake::listening() {
+            let word = self.cfg.agent.wake_words.first().cloned().unwrap_or_else(|| "wisp".into());
+            row(OK, format!("Agent on · say \"{word}\""))
         } else if self.agent_on() {
             row(OK, "Agent on".to_owned())
         } else {
