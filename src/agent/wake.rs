@@ -160,7 +160,12 @@ impl Spotter {
 
     /// Takes more audio (16 kHz). The word that was heard, if one was.
     pub fn feed(&mut self, samples: &[f32]) -> Option<String> {
-        self.stream.accept_waveform(WHISPER_RATE as i32, samples);
+        self.feed_at(WHISPER_RATE, samples)
+    }
+
+    /// Takes more audio at its own rate: sherpa resamples it with a proper low-pass filter.
+    pub fn feed_at(&mut self, rate: u32, samples: &[f32]) -> Option<String> {
+        self.stream.accept_waveform(rate as i32, samples);
         let mut heard = None;
         while self.kws.is_ready(&self.stream) {
             self.kws.decode(&self.stream);
@@ -470,6 +475,50 @@ mod tests {
     /// Reports what the spotter hears in recordings of the wake word (set WHISP_WAKE_SAMPLES to a
     /// folder of audio files). A tuning aid: run with `--nocapture --ignored` and read the lines.
     #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn wake_live_path_report() {
+        // WHISP_WAKE_LIVE: a folder of WAV files at the microphone's rate (48 kHz), played
+        // through the listener's loop as 100 ms frames, at a quiet laptop-mic level.
+        let (Some(models), Some(dir)) = (test_models(), std::env::var_os("WHISP_WAKE_LIVE")) else { return };
+        let words: Vec<String> = crate::config::Agent::default().wake_words;
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let Ok(mut r) = hound::WavReader::open(&f) else { continue };
+            let rate = r.spec().sample_rate;
+            let speech: Vec<f32> = r.samples::<i16>().map(|x| x.unwrap() as f32 / 32768.0).collect();
+            let peak = speech.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
+            for gain in [0.1f32, 0.5] {
+                let mut seed = 7u32;
+                let mut audio: Vec<f32> = (0..rate).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002 }).collect();
+                audio.extend(speech.iter().map(|x| x / peak * gain));
+                audio.extend(vec![0.0f32; rate as usize]);
+                for native in [false, true] {
+                    let mut s = Spotter::new(&models, &words).unwrap();
+                    let mut gate = Gate::default();
+                    let mut open = false;
+                    let mut hits = Vec::new();
+                    let frame = (rate / 10) as usize;
+                    for (i, chunk) in audio.chunks(frame).enumerate() {
+                        if !gate.frame(crate::audio::rms(chunk)) {
+                            if open { s.clear(); }
+                            open = false;
+                            continue;
+                        }
+                        let at = i * frame;
+                        let from = if open { at } else { at.saturating_sub((rate as f32 * LEAD_IN) as usize) };
+                        let piece = &audio[from..at + chunk.len()];
+                        open = true;
+                        let hit = if native { s.feed_at(rate, piece) } else { s.feed(&crate::audio::resample(piece, rate, WHISPER_RATE)) };
+                        if let Some(w) = hit { hits.push(format!("{w}@{:.1}s", i as f32 / 10.0 - 1.0)); }
+                    }
+                    println!("LIVE {} gain {gain} {}: {}", f.file_name().unwrap().to_string_lossy(), if native { "native" } else { "linear" }, hits.join(" "));
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore]
     fn wake_samples_report() {
