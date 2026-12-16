@@ -511,19 +511,19 @@ mod tests {
             for tune in [(1.5f32, 0.25f32), (2.0, 0.15), (2.5, 0.1), (3.0, 0.05)] {
                 TUNE.with(|t| t.set(Some(tune)));
                 let mut line = Vec::new();
-                for gain in [0.1f32, 0.5] {
+                for gain in [0.0f32, 0.1, 0.5] {
                     let mut seed = 7u32;
                     let mut audio: Vec<f32> = (0..rate).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002 }).collect();
-                    audio.extend(speech.iter().map(|x| x / peak * gain));
+                    audio.extend(speech.iter().map(|x| if gain == 0.0 { *x } else { x / peak * gain }));
                     audio.extend(vec![0.0f32; rate as usize]);
-                    for native in [false, true] {
+                    for (native, gated) in [(false, true), (true, true), (true, false)] {
                         let mut s = Spotter::new(&models, &words).unwrap();
                         let mut gate = Gate::default();
                         let mut open = false;
                         let mut hits = Vec::new();
                         let frame = (rate / 10) as usize;
                         for (i, chunk) in audio.chunks(frame).enumerate() {
-                            if !gate.frame(crate::audio::rms(chunk)) {
+                            if gated && !gate.frame(crate::audio::rms(chunk)) {
                                 if open { s.clear(); }
                                 open = false;
                                 continue;
@@ -535,7 +535,7 @@ mod tests {
                             let hit = if native { s.feed_at(rate, piece) } else { s.feed(&crate::audio::resample(piece, rate, WHISPER_RATE)) };
                             if let Some(w) = hit { hits.push(w); }
                         }
-                        line.push(format!("{}{}={}", if native { "N" } else { "L" }, gain, hits.join("+")));
+                        line.push(format!("{}{}{}={}", if native { "N" } else { "L" }, if gated { "" } else { "nogate" }, gain, hits.join("+")));
                     }
                 }
                 println!("LIVE {:<14} {:?}: {}", f.file_name().unwrap().to_string_lossy(), tune, line.join("  "));
