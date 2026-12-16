@@ -203,7 +203,15 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 
 Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
 and talk, or tap it for hands-free. With `wake_word = true` you can say **"wisp"** or **"whisp"**
-instead ("wisp, start Wakanda"). Press the key while it talks to cut in; Escape stops it.
+instead ("wisp, start Wakanda"). Escape stops it.
+
+**How it talks.** It speaks only when it has something to tell you: an answer, an address, a
+failure, or a question. "Play Zara Zara" just plays it. Talk over it and it stops and listens until
+you finish: with the key, the wake word, or (with headphones, or once whisp has learnt your voice
+from a few dictations) just by talking. It keeps listening while it works: a new request waits its
+turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. It picks the
+most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
+Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 
 **What it can do.** Nothing is scripted per command. It knows your apps (`whisp probe-apps` reads
 `/Applications`, Chrome apps and Shortcuts), your projects (git folders under `project_roots`, and

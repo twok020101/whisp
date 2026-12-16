@@ -83,7 +83,18 @@ pub fn should_learn(me: Option<&Voice>, score: Option<f32>) -> bool {
     }
 }
 
+/// Your voiceprint, once it has learnt enough to be trusted.
+pub fn trusted_print() -> Option<Vec<f32>> {
+    Voices::load().me.filter(|v| v.samples >= TRUSTED_AFTER).map(|v| v.embedding)
+}
+
 impl MyVoice {
+    /// How like `print` this stretch of 16 kHz speech is. None when it is too short to tell or
+    /// the voice model is missing. Learns nothing.
+    pub fn likeness(&self, print: &[f32], samples: &[f32]) -> Option<f32> {
+        self.with(|emb| emb.embed(samples, CHECK_MIN_S).map(|e| cosine(print, &e))).flatten()
+    }
+
     /// Runs `f` with the voice model, loading it if needed. None when it isn't downloaded or
     /// fails to load.
     fn with<R>(&self, f: impl FnOnce(&Embedder) -> R) -> Option<R> {

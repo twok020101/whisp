@@ -212,7 +212,7 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
 
 /// Your voice from the recording: voices well below yours and noise left out, and, once whisp
 /// knows your voice, loud stretches that aren't you. The whole recording with `only_my_voice` off.
-fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
+pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
     if !cfg.dictation.only_my_voice {
         return audio.to_vec();
     }

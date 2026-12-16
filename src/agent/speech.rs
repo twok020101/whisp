@@ -133,6 +133,8 @@ struct Inner {
     voice: String,
     rate: u32,
     quit: AtomicBool,
+    /// The sentence being said now.
+    current: Mutex<String>,
 }
 
 impl Speaker {
@@ -146,6 +148,7 @@ impl Speaker {
             voice: voice.to_owned(),
             rate: rate.clamp(90, 400),
             quit: AtomicBool::new(false),
+            current: Mutex::new(String::new()),
         });
         let worker = inner.clone();
         let _ = std::thread::Builder::new().name("whisp-voice".into()).spawn(move || worker.run());
@@ -183,6 +186,11 @@ impl Speaker {
         self.inner.speaking.load(Ordering::SeqCst)
     }
 
+    /// The sentence being said right now (empty when silent).
+    pub fn saying(&self) -> String {
+        self.inner.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
     /// Waits until everything queued has been said (or `stop` was called).
     pub fn wait(&self) {
         while self.speaking() {
@@ -201,6 +209,15 @@ impl Drop for Speaker {
 
 impl Inner {
     fn run(&self) {
+        // No voice set: the most natural one installed, else the system's own.
+        let voice = if self.voice.is_empty() && cfg!(target_os = "macos") {
+            let list = Command::new("/usr/bin/say").args(["-v", "?"]).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+            let best = best_voice(&list);
+            log::info!("agent voice: {}", best.as_deref().unwrap_or("the system voice"));
+            best.unwrap_or_default()
+        } else {
+            self.voice.clone()
+        };
         loop {
             let next = {
                 let Ok(mut q) = self.queue.lock() else { return };
@@ -219,7 +236,10 @@ impl Inner {
                 }
             };
             let epoch = self.epoch.load(Ordering::SeqCst);
-            match voice_command(&self.voice, self.rate, &next) {
+            if let Ok(mut c) = self.current.lock() {
+                c.clone_from(&next);
+            }
+            match voice_command(&voice, self.rate, &next) {
                 Some(mut cmd) => match cmd.spawn() {
                     Ok(child) => {
                         if let Ok(mut c) = self.child.lock() {
@@ -254,8 +274,45 @@ impl Inner {
                 },
                 None => log::info!("(would say) {next}"),
             }
+            if let Ok(mut c) = self.current.lock() {
+                c.clear();
+            }
         }
     }
+}
+
+/// The most natural English voice in `say -v ?`'s list: a Premium voice, then an Enhanced one,
+/// then the better plain ones. None leaves the system voice (which may be a Siri voice) in use
+/// when nothing installed is clearly better.
+pub fn best_voice(list: &str) -> Option<String> {
+    let mut best: Option<(u32, String)> = None;
+    for line in list.lines() {
+        let line = line.split('#').next().unwrap_or("");
+        // "Ava (Premium)          en_US": the locale is the last word, the name all before it.
+        let mut parts = line.trim_end().rsplitn(2, char::is_whitespace);
+        let (Some(locale), Some(name)) = (parts.next(), parts.next()) else { continue };
+        let name = name.trim();
+        if !locale.starts_with("en_") || name.is_empty() {
+            continue;
+        }
+        let quality = if name.contains("(Premium)") {
+            30
+        } else if name.contains("(Enhanced)") {
+            20
+        } else {
+            continue;
+        };
+        let place = match locale {
+            "en_IN" => 3,
+            "en_US" | "en_GB" => 2,
+            _ => 1,
+        };
+        let score = quality + place;
+        if best.as_ref().is_none_or(|(s, _)| score > *s) {
+            best = Some((score, name.to_owned()));
+        }
+    }
+    best.map(|(_, name)| name)
 }
 
 /// The command that says one sentence, where the system has a voice.
@@ -275,6 +332,18 @@ fn voice_command(voice: &str, rate: u32, sentence: &str) -> Option<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_most_natural_installed_voice_is_chosen() {
+        let list = "Albert              en_US    # Hello! My name is Albert.\n\
+Samantha (English (US)) en_US    # Hello! My name is Samantha.\n\
+Zoe (Premium)       en_US    # Hello! My name is Zoe.\n\
+Rishi (Enhanced)    en_IN    # Hello! My name is Rishi.\n\
+Lekha               hi_IN    # नमस्ते\n";
+        assert_eq!(best_voice(list).as_deref(), Some("Zoe (Premium)"));
+        assert_eq!(best_voice(&list.replace("Zoe (Premium)", "Zoe")).as_deref(), Some("Rishi (Enhanced)"));
+        assert_eq!(best_voice("Albert              en_US    # Hello!\nSamantha            en_US    # Hi\n"), None, "nothing better than the system voice");
+    }
 
     #[test]
     fn sentences_come_out_as_they_complete() {

@@ -108,7 +108,7 @@ impl Default for Agent {
             think: false,
             speak: true,
             voice: String::new(),
-            rate: 200,
+            rate: 230,
             wake_word: false,
             wake_words: vec!["wisp".into(), "whisp".into(), "hey wisp".into()],
             wake_mic: "built-in".into(),

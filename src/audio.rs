@@ -50,12 +50,18 @@ pub struct MicRecorder {
 
 impl MicRecorder {
     pub fn start() -> Result<Self> {
+        Self::start_named(None)
+    }
+
+    /// Records the microphone whose name contains `wanted` (see `open_input`).
+    pub fn start_named(wanted: Option<&str>) -> Result<Self> {
+        let wanted = wanted.map(str::to_owned);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<SharedBuffer>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("whisp-mic".into())
             .spawn(move || {
-                let stream = match open_mic() {
+                let stream = match open_input(wanted.as_deref()) {
                     Ok((stream, buffer)) => {
                         let _ = ready_tx.send(Ok(buffer));
                         stream
@@ -94,8 +100,11 @@ impl Drop for MicRecorder {
     }
 }
 
-fn open_mic() -> Result<(cpal::Stream, SharedBuffer)> {
-    open_input(None)
+/// Whether sound goes to headphones (so the microphone does not hear whisp talking).
+pub fn output_is_headphones() -> bool {
+    let Some(device) = cpal::default_host().default_output_device() else { return false };
+    let name = device.name().unwrap_or_default().to_lowercase();
+    ["airpods", "headphone", "earpods", "buds", "beats", "headset"].iter().any(|w| name.contains(w))
 }
 
 /// The input device whose name contains `wanted` ("built-in" finds the Mac's own microphone).
