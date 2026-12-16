@@ -17,6 +17,34 @@ pub fn vocabulary(words: &[String], replacements: &BTreeMap<String, String>) -> 
     out
 }
 
+/// The words Whisper is told to expect when you dictate or talk to the agent: your list, the
+/// written forms of your replacements, and your own name, which you say often and which Whisper
+/// rarely knows ("Kshitij" came out as "the Secretary"). Meetings leave the name out on purpose.
+pub fn dictation_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
+    let mut words = cfg.dictation.words.clone();
+    let name = cfg.meeting.my_name.trim();
+    if !name.is_empty() && name != "Me" {
+        words.push(name.to_owned());
+    }
+    vocabulary(&words, &cfg.dictation.replacements)
+}
+
+/// Your replacements, plus each way Whisper has misheard your name (`[meeting] name_heard_as`)
+/// written as your name, so dictation fixes it too.
+pub fn dictation_replacements(cfg: &crate::config::Config) -> BTreeMap<String, String> {
+    let mut dict = cfg.dictation.replacements.clone();
+    let name = cfg.meeting.my_name.trim();
+    if !name.is_empty() && name != "Me" {
+        for heard in &cfg.meeting.name_heard_as {
+            let heard = heard.trim();
+            if !heard.is_empty() && !heard.eq_ignore_ascii_case(name) {
+                dict.entry(heard.to_owned()).or_insert_with(|| name.to_owned());
+            }
+        }
+    }
+    dict
+}
+
 /// Replaces each heard phrase with its written form, case ignored, whole words only
 /// ("cube control" → "kubectl", but "cat" never changes "category"). Longer phrases go first,
 /// so "pie torch lightning" wins over "pie torch".
@@ -82,6 +110,26 @@ pub fn parse_replacement(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn misheard_names_are_fixed_in_dictation() {
+        let mut cfg = crate::config::Config::default();
+        cfg.meeting.my_name = "Kshitij".into();
+        cfg.meeting.name_heard_as = vec!["Shitij".into(), "kshitij".into()];
+        let dict = dictation_replacements(&cfg);
+        assert_eq!(apply("Hello, this is Shitij speaking", &dict), "Hello, this is Kshitij speaking");
+        assert_eq!(dict.len(), 1, "the name itself is not a replacement");
+    }
+
+    #[test]
+    fn dictation_hints_carry_your_name() {
+        let mut cfg = crate::config::Config::default();
+        cfg.dictation.words = vec!["Bedrock".into()];
+        cfg.meeting.my_name = "Kshitij".into();
+        assert_eq!(dictation_vocabulary(&cfg), vec!["Bedrock".to_owned(), "Kshitij".to_owned()]);
+        cfg.meeting.my_name = "Me".into();
+        assert_eq!(dictation_vocabulary(&cfg), vec!["Bedrock".to_owned()]);
+    }
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()

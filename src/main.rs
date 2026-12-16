@@ -1,7 +1,9 @@
 //! whisp: local dictation and meeting notes for macOS. Speech is transcribed on the Mac; only
 //! text goes to your organization's model.
 
+mod agent;
 mod audio;
+mod background;
 mod config;
 mod diarize;
 mod dictionary;
@@ -16,6 +18,7 @@ mod myvoice;
 mod mention;
 mod models;
 mod overlay;
+mod permissions;
 mod platform;
 mod roster;
 mod shortcut;
@@ -114,6 +117,46 @@ enum Command {
     },
     /// Write the default config file and print its path.
     InitConfig,
+    /// Ask the agent something by typing: it acts and prints its answer (Bedrock or Claude Code).
+    /// With no text it is a typed conversation, one request per line.
+    Ask {
+        /// What you want, e.g. "start Wakanda" or "play some music".
+        text: Vec<String>,
+        /// Also say the answer aloud.
+        #[arg(long)]
+        say: bool,
+    },
+    /// The voice agent: `on`, `off` or `status`.
+    Agent {
+        #[arg(default_value = "status")]
+        what: String,
+    },
+    /// Read the installed apps, command-line tools and Shortcuts again (the agent's app map).
+    ProbeApps,
+    /// Show an app the way the agent reads it: its window as text, element by element.
+    Look {
+        /// The app's name, e.g. "Notes" or "GlobalProtect".
+        app: String,
+        /// Its menus (File, Edit…) instead of its windows.
+        #[arg(long)]
+        menus: bool,
+        /// Its icon at the right of the menu bar instead of its windows (VPN clients, sync tools).
+        #[arg(long)]
+        status: bool,
+        /// Only elements with these words in their title, value or identifier.
+        #[arg(long, default_value = "")]
+        find: String,
+    },
+    /// Run whisp in the background, without a terminal (dictation, meetings, agent).
+    Start,
+    /// Stop whisp running in the background.
+    Stop,
+    /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
+    #[command(hide = true)]
+    AgentMcp {
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -165,9 +208,12 @@ fn main() {
             .init();
     }
     whisper_rs::install_logging_hooks();
-    if let Err(e) = real_main(cli) {
+    let result = real_main(cli);
+    // A Whisper model still loaded at exit makes the Metal backend abort ("Abort trap: 6").
+    stt::unload_all();
+    if let Err(e) = result {
         eprintln!("whisp: {e:#}");
-        std::process::exit(1);
+        leave(1);
     }
 }
 
@@ -180,11 +226,12 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{}", Config::write_default()?.display());
             Ok(())
         }
-        Command::Models { action: ModelsAction::Pull { from, force } } => {
-            runtime().block_on(models::pull(&cfg.models, from.as_deref(), force))
-        }
+        Command::Models { action: ModelsAction::Pull { from, force } } => runtime().block_on(async {
+            models::pull(&cfg.models, from.as_deref(), force).await?;
+            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await
+        }),
         Command::Models { action: ModelsAction::List } => {
-            for f in models::wanted(&cfg.models) {
+            for f in models::wanted(&cfg.models).into_iter().chain(agent::wanted_models(&cfg)) {
                 let path = cfg.models.dir.join(&f.name);
                 let state = match std::fs::metadata(&path) {
                     Ok(m) => format!("{} MB", m.len() / 1_000_000),
@@ -240,6 +287,37 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Ask { text, say } => agent::ask(cfg.clone(), &text.join(" "), say, runtime()),
+        Command::Agent { what } => agent::command(&cfg, cli.config.as_deref(), &what),
+        Command::ProbeApps => {
+            let home = dirs::home_dir().unwrap_or_default();
+            let map = agent::appmap::AppMap::scan(&home);
+            std::fs::create_dir_all(agent::dir())?;
+            let file = agent::dir().join("app-map.json");
+            map.save(&file);
+            println!("{}", map.render());
+            println!("\nsaved to {}", file.display());
+            Ok(())
+        }
+        Command::Look { app, menus, status, find } => {
+            use agent::uiplan::{render, Find, Scope};
+            let scope = if status {
+                Scope::Status
+            } else if menus {
+                Scope::Menubar
+            } else {
+                Scope::Window
+            };
+            let started = std::time::Instant::now();
+            let nodes = platform::screen().snapshot(&app, scope)?;
+            let took = started.elapsed();
+            println!("{}", render(&nodes, &Find { contains: find, ..Default::default() }, 400));
+            println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
+            Ok(())
+        }
+        Command::Start => background::start(cli.config.as_deref()),
+        Command::Stop => background::stop(),
+        Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
@@ -248,19 +326,20 @@ fn real_main(cli: Cli) -> Result<()> {
             let (stt, llm) = engines(&cfg)?;
             let objects = platform::call_state(&cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
             let quit = ctrl_c()?;
-            let session = meeting::Session::start(cfg.clone(), stt, llm, title, objects)?;
+            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, objects)?;
             println!("  Ctrl+C to stop");
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
             }
-            session.stop()?;
-            Ok(())
+            let result = session.stop();
+            stt.unload();
+            result.map(|_| ())
         }
         Command::Run { no_meetings } => run(cfg, !no_meetings),
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone() };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()) };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -271,6 +350,9 @@ fn real_main(cli: Cli) -> Result<()> {
             }
             println!("finishing…");
             finish_watcher();
+            bg.agent.stop();
+            bg.stt.unload();
+            crate::stt::unload_all();
             result
         }
     }
@@ -282,6 +364,7 @@ fn engines(cfg: &Config) -> Result<(Arc<Transcriber>, Arc<dyn llm::Provider>)> {
         cfg.models.vad_path(),
         cfg.models.unload_after_minutes,
     ));
+    stt::register(&stt);
     myvoice::init(&cfg.models);
     let llm: Arc<dyn llm::Provider> = Arc::from(llm::from_config(&cfg.llm, runtime())?);
     Ok((stt, llm))
@@ -292,7 +375,7 @@ fn ctrl_c() -> Result<Arc<AtomicBool>> {
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
-            std::process::exit(130); // second Ctrl+C: leave now
+            leave(130); // second Ctrl+C: leave now
         }
         eprintln!("\nstopping… (Ctrl+C again to quit at once)");
     })
@@ -306,6 +389,7 @@ struct Started {
     quit: Arc<AtomicBool>,
     shortcuts: Arc<shortcut::Shortcuts>,
     manual: Arc<meeting::Manual>,
+    agent: Arc<agent::Switch>,
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
@@ -316,16 +400,24 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
-    if !platform::accessibility_trusted(true) {
-        log::warn!("Accessibility is off for this terminal: dictation will be copied, not pasted.");
-    }
+    std::thread::Builder::new().name("whisp-permissions".into()).spawn(permissions::ask_on_first_run)?;
     let (key_tx, key_rx) = std::sync::mpsc::channel();
     let (shortcuts, problems) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
     for p in problems {
         log::warn!("{p}");
     }
     let shortcuts = Arc::new(shortcuts);
+    // The agent can be switched on and off later from whisp's window.
+    let agent = agent::Switch::new(stt.clone(), runtime(), shortcuts.clone());
+    if cfg.agent.enabled {
+        match agent.start(cfg.clone()) {
+            Ok(Some(problem)) => log::warn!("{problem}"),
+            Ok(None) => {}
+            Err(e) => log::error!("agent off: {e:#}"),
+        }
+    }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+    let switch = agent.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
         let shortcuts = shortcuts.clone();
@@ -351,6 +443,8 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Err(e) => log::warn!("meeting shortcut: {e:#}"),
                     },
+                    platform::Hit::Agent(k) => agent.key(k),
+                    platform::Hit::Escape => agent.escape(),
                 }
             }
         })?;
@@ -382,12 +476,31 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let describe = |a: shortcut::Action| shortcuts.get(a).map(|s| s.describe()).unwrap_or_else(|| "off".into());
     log::info!(
-        "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}",
+        "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}{}",
         describe(shortcut::Action::Dictation),
         describe(shortcut::Action::Meeting),
+        if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { stt, llm, quit, shortcuts, manual })
+    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
+}
+
+/// Ends the process at once, without running C++ exit-time destructors: the speech model may
+/// still be loaded on another thread, and the Metal backend aborts when it is freed that late.
+fn leave(code: i32) -> ! {
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    #[cfg(unix)]
+    {
+        extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: _exit only ends the process; output was flushed above.
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
@@ -400,11 +513,11 @@ fn finish_watcher() {
 }
 
 fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
-    let Started { quit, manual, .. } = start_background(&cfg, meetings)?;
+    let Started { quit, manual, stt, agent, .. } = start_background(&cfg, meetings)?;
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
-            std::process::exit(130);
+            leave(130);
         }
         eprintln!("\nstopping… (Ctrl+C again to quit at once)");
     })
@@ -417,6 +530,9 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         log::error!("meeting not saved: {e:#}");
     }
     finish_watcher();
+    agent.stop();
+    stt.unload();
+    crate::stt::unload_all();
     Ok(())
 }
 
@@ -454,12 +570,37 @@ fn doctor(cfg: &Config) -> Result<()> {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());
     }
-    println!("{} accessibility (paste, reading Teams)", ok(platform::accessibility_trusted(false)));
     match platform::call_state(&cfg.meeting.apps) {
         Ok(s) => println!("✓ call detection works (Teams in a call: {})", s.in_call),
         Err(e) => println!("✗ call detection: {e:#}"),
     }
-    println!("  llm: {} via profile \"{}\" (run `whisp test-llm` to check access)", cfg.llm.provider, cfg.llm.aws_profile);
-    println!("  Input Monitoring (shortcuts) and System Audio Recording (Teams audio) are checked when used.");
+    match llm::from_config(&cfg.llm, runtime()) {
+        Ok(l) => println!("  text model: {} (run `whisp test-llm` to check access)", l.describe()),
+        Err(e) => println!("✗ text model: {e:#}"),
+    }
+    if cfg.agent.enabled {
+        let brain = match cfg.agent.brain.as_str() {
+            "bedrock" => "Bedrock".to_owned(),
+            _ => match agent::claude_code::find_exe() {
+                Some(p) => format!("Claude Code ({})", p.display()),
+                None => "Bedrock (Claude Code not found)".to_owned(),
+            },
+        };
+        println!("✓ agent on, brain: {brain}");
+        if cfg.agent.wake_word {
+            println!("{} wake word model", ok(agent::wake::installed(&cfg.models.dir)));
+        }
+    } else {
+        println!("  agent off (`whisp agent on` to try it)");
+    }
+    for p in permissions::current() {
+        let mark = match p.allowed {
+            Some(true) => "✓",
+            Some(false) => "✗",
+            None => "?",
+        };
+        println!("{mark} {} ({}) for {}", p.name.to_lowercase(), p.why, permissions::host_app());
+    }
+    println!("  System Audio Recording (other people's voices in meetings) can't be read; macOS asks on first use.");
     Ok(())
 }

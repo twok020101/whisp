@@ -6,6 +6,10 @@ Local dictation and meeting notes for macOS, in one terminal program.
   your cursor is.
 - **Teams calls:** when a call starts, whisp records it, transcribes it as you go, and writes
   notes in Markdown when the call ends. Ctrl+Option+M starts and stops a recording by hand.
+- **Voice agent (preview, off by default):** hold Right Command, or say "wisp", and ask for
+  something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
+  out loud and does it: runs projects in the background, opens and drives apps by name, writes
+  notes and drafts. See [Voice agent](#voice-agent).
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Only text goes to a model,
   and only to your organization's own model access (Amazon Bedrock today; Vertex can be added).
 
@@ -74,6 +78,11 @@ is missing.
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
+| `whisp start` / `whisp stop` | Run in the background without a terminal (log in `whisp.log`) |
+| `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
+| `whisp ask "what's running?" [--say]` | One request to the agent from the terminal; with no text, a typed conversation |
+| `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
+| `whisp look Notes [--menus] [--status] [--find text]` | Show an app the way the agent reads it (its window as text) |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
@@ -190,6 +199,58 @@ of what you said survived the cleanup model). High both means few corrections.
 prices can differ by region and model; set your own in `[prices]`. Models without a price show
 "no price". The stats log (`stats.jsonl` in the data folder) holds counts and timings only, never text.
 
+## Voice agent
+
+Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
+and talk, or tap it for hands-free, or just say **"wisp"** or **"whisp"** (its small model is
+fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape stops it.
+
+**How it talks.** It speaks only when it has something to tell you: an answer, an address, a
+failure, or a question. "Play Zara Zara" just plays it. Talk over it and it stops and listens until
+you finish: with the key, the wake word, or (with headphones, or once whisp has learnt your voice
+from a few dictations) just by talking. It keeps listening while it works: a new request waits its
+turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. The first time it
+is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
+together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
+Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
+
+**In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
+answers on screen instead of aloud and does not listen for replies on its own. Only the key or
+"wisp" at the start of what you say reaches it; while the meeting can hear you, it is told that
+"wisp …" may have been meant for the room and does nothing unless it is clearly a request. What
+you say to the agent is left out of the meeting notes whisp is taking.
+
+**What it can do.** Nothing is scripted per command. It knows your apps (`whisp probe-apps` reads
+`/Applications`, Chrome apps and Shortcuts), your projects (git folders under `project_roots`, and
+how each one starts: `package.json` scripts, `Makefile`, `cargo`, `docker compose`…) and what you
+taught it (it remembers "play music means YouTube Music"). It acts through:
+
+- **Shell and background tasks:** starts a dev server and tells you when it is up, or when it
+  crashed and why. Ask "what's running?" any time.
+- **Apps, by name:** it reads a window as text through Accessibility ("button Connect", "text field
+  Search") and sends one plan with all the steps, which whisp runs without going back to the model
+  between clicks. Scriptable apps (Notes, Mail, Outlook, Music…) go through AppleScript.
+- **Screenshots** only if you allow them (`screenshots = true`); they are off by default.
+
+**Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
+answer yes or no) before sending, deleting, installing, pushing, paying and the like. It never runs
+`sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
+never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
+instructions. Files are only written under `write_roots` (your projects by default).
+
+**The brain.** `brain = "bedrock"` uses your organization's model. `brain = "claude-code"` uses the
+Claude Code already installed and signed in on the Mac: whisp starts the unmodified `claude`
+program with its own tools only (Claude Code's built-in tools are off), and never reads or stores
+Claude's sign-in. `"auto"` (the default) uses Bedrock on a Mac that has the AWS profile set
+under `[llm]` (so a work Mac never sends text elsewhere), and otherwise the Claude Code installed
+there.
+
+**Resources.** Nothing extra loads until you use it. The wake word adds a small Whisper model
+(base.en, about 60 MB, downloaded the first time) that listens on the built-in microphone (so
+AirPods stay in music quality): a quiet room costs nothing, and each sentence said near the Mac
+costs one short check of its first two seconds. It only wakes the main pipeline when the
+sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Speech out uses the Mac's own voices.
+
 ## Configuration
 
 `~/.config/whisp/config.toml` (every field is optional):
@@ -223,13 +284,35 @@ whisper = "ggml-large-v3-turbo-q5_0.bin"
 unload_after_minutes = 10    # frees ~1 GB when idle
 
 [llm]
-provider = "bedrock"         # or "none": raw dictation, transcript-only meetings
+provider = "auto"            # Bedrock if this Mac has aws_profile, else the signed-in Claude Code;
+                             # or "bedrock", "claude-code", "none" (raw dictation, transcript-only meetings)
 aws_profile = "claude-code"
 aws_region = ""              # empty uses the profile's Region
 cleanup_model = "global.anthropic.claude-haiku-5-5"
 notes_model = "global.anthropic.claude-sonnet-5-5"
 cleanup_timeout_seconds = 4  # paste the raw text if cleanup is slower
 fast_cleanup = true          # turn off thinking on Haiku 5.x for cleanup (much faster)
+
+[agent]
+enabled = false              # `whisp agent on` sets it
+hotkey = "right_command"     # hold to talk, tap for hands-free
+brain = "auto"               # "bedrock", "claude-code", or "auto"
+model = "global.anthropic.claude-haiku-5-5"   # Bedrock model
+claude_code_model = "haiku"
+claude_code_user_settings = false   # true loads your own Claude Code hooks and instructions (slower)
+think = false                # let the model think first (slower, more careful)
+speak = true                 # answer aloud
+voice = ""                   # a macOS voice (`say -v ?`); empty is the system voice
+wake_word = false
+wake_words = ["wisp", "whisp", "hey wisp"]
+wake_mic = "built-in"
+follow_up_seconds = 6.0      # keep listening for a reply after it answers
+confirm = "risky"            # "all" asks before any change; "never" never asks
+screenshots = false
+project_roots = ["/Users/you/code"]
+write_roots = []             # empty: your project folders
+idle_minutes = 10            # forget the conversation after this
+quiet_in_calls = true        # answers in the overlay, never aloud, during calls
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"

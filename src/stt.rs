@@ -35,11 +35,31 @@ pub struct Options<'a> {
     pub vad: bool,
 }
 
+/// Every model that may be loaded when whisp quits, so `unload_all` can free them first.
+static ALL: Mutex<Vec<std::sync::Weak<Transcriber>>> = Mutex::new(Vec::new());
+
+/// Puts a transcriber on the list `unload_all` frees.
+pub fn register(t: &std::sync::Arc<Transcriber>) {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.strong_count() > 0);
+    all.push(std::sync::Arc::downgrade(t));
+}
+
+/// Frees every registered model for good, before whisp exits (see `Transcriber::unload`).
+pub fn unload_all() {
+    let all: Vec<_> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
+    for t in all {
+        t.unload();
+    }
+}
+
 pub struct Transcriber {
     model: PathBuf,
     vad_model: PathBuf,
     idle_unload: Option<Duration>,
     state: Mutex<Option<Loaded>>,
+    /// Set by `unload` on the way out: the model is not loaded again after that.
+    closed: std::sync::atomic::AtomicBool,
 }
 
 struct Loaded {
@@ -51,7 +71,7 @@ impl Transcriber {
     pub fn new(model: PathBuf, vad_model: PathBuf, unload_after_minutes: u32) -> Self {
         let idle_unload = (unload_after_minutes > 0)
             .then(|| Duration::from_secs(u64::from(unload_after_minutes) * 60));
-        Self { model, vad_model, idle_unload, state: Mutex::new(None) }
+        Self { model, vad_model, idle_unload, state: Mutex::new(None), closed: Default::default() }
     }
 
     /// Loads the model now, so the first dictation does not wait for it.
@@ -72,8 +92,20 @@ impl Transcriber {
         }
     }
 
+    /// Frees the model for good, before whisp exits. The Metal backend asserts at exit when a
+    /// model is still loaded, which turned every quit into "Abort trap: 6". Waits for a
+    /// transcription in progress to finish.
+    pub fn unload(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = None;
+    }
+
     fn ensure_loaded<'g>(&self, guard: &'g mut Option<Loaded>) -> Result<&'g mut Loaded> {
         if guard.is_none() {
+            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("whisp is quitting");
+            }
             if !self.model.exists() {
                 bail!(
                     "speech model not found at {}. Run `whisp models pull` first.",

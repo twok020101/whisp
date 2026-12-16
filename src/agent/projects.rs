@@ -1,0 +1,305 @@
+//! Finding a coding project by the name you say and working out how it is started.
+//!
+//! "Start Wakanda" means: find the folder called something like wakanda under the folders your
+//! projects live in, read how it runs (package.json scripts, Makefile, docker compose, Cargo,
+//! Django, Go, Procfile), and start that as a background task. Nothing here is specific to one
+//! project; what worked is remembered by the agent's memory, not hard-coded.
+
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunCommand {
+    /// "dev", "start", "test", "build"…
+    pub label: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+const USUAL_ROOTS: &[&str] = &[
+    "Projects", "projects", "Code", "code", "dev", "Developer", "src", "work", "Work", "repos", "Repos", "workspace",
+    "git", "GitHub", "Documents/GitHub", "Documents/Projects", "Desktop",
+];
+
+/// The folders to look in: the configured ones, or the usual places under the home folder.
+pub fn roots(configured: &[PathBuf], home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = if configured.is_empty() {
+        USUAL_ROOTS.iter().map(|r| home.join(r)).collect()
+    } else {
+        configured.iter().map(|p| expand(p, home)).collect()
+    };
+    out.retain(|p| p.is_dir());
+    // On a case-insensitive disk ~/Projects and ~/projects are one folder.
+    let mut seen = Vec::new();
+    out.retain(|p| {
+        let real = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+        if seen.contains(&real) {
+            false
+        } else {
+            seen.push(real);
+            true
+        }
+    });
+    out
+}
+
+fn expand(p: &Path, home: &Path) -> PathBuf {
+    match p.strip_prefix("~") {
+        Ok(rest) => home.join(rest),
+        Err(_) => p.to_owned(),
+    }
+}
+
+const MARKERS: &[&str] = &[
+    ".git", "package.json", "Cargo.toml", "go.mod", "pyproject.toml", "requirements.txt", "Makefile", "pom.xml",
+    "build.gradle", "build.gradle.kts", "docker-compose.yml", "docker-compose.yaml", "compose.yaml", "compose.yml",
+    "manage.py", "Gemfile", "mix.exs", "Procfile",
+];
+
+fn is_project(dir: &Path) -> bool {
+    MARKERS.iter().any(|m| dir.join(m).exists())
+}
+
+/// Every project under the roots: a root's folders, and one level below folders that only
+/// group projects (`~/Projects/work/api`).
+pub fn list(roots: &[PathBuf]) -> Vec<Project> {
+    let mut out = Vec::new();
+    for root in roots {
+        for dir in subdirs(root) {
+            if is_project(&dir) {
+                out.push(project(&dir));
+            } else {
+                out.extend(subdirs(&dir).into_iter().filter(|d| is_project(d)).map(|d| project(&d)));
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.path.cmp(&b.path)));
+    out.dedup_by(|a, b| a.path == b.path);
+    out
+}
+
+fn project(dir: &Path) -> Project {
+    Project { name: dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), path: dir.to_owned() }
+}
+
+fn subdirs(dir: &Path) -> Vec<PathBuf> {
+    let Ok(read) = std::fs::read_dir(dir) else { return Vec::new() };
+    read.flatten()
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            !name.starts_with('.') && !matches!(name.as_str(), "node_modules" | "target" | "dist" | "build" | "venv" | "Library")
+        })
+        .collect()
+}
+
+/// The projects whose name sounds like `spoken`, best first. Speech recognition spells names
+/// its own way ("open whisper" for openwhispr), so close spellings count.
+pub fn find(spoken: &str, projects: &[Project]) -> Vec<Project> {
+    let want = squash(spoken);
+    if want.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u32, &Project)> =
+        projects.iter().map(|p| (score(&want, &squash(&p.name)), p)).filter(|(s, _)| *s > 0).collect();
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
+    // A clear winner stands alone; otherwise the model (or the user) picks among the close ones.
+    if scored.len() > 1 && scored[0].0 == 100 && scored[1].0 < 100 {
+        scored.truncate(1);
+    }
+    scored.into_iter().take(5).map(|(_, p)| p.clone()).collect()
+}
+
+/// How well a heard name fits a real one, 0 (not at all) to 100 (the same). Both squashed.
+pub(super) fn score(want: &str, have: &str) -> u32 {
+    if want.is_empty() || have.is_empty() {
+        0
+    } else if have == want {
+        100
+    } else if have.starts_with(want) || want.starts_with(have) {
+        80
+    } else if have.contains(want) || (have.len() >= 4 && want.contains(have)) {
+        65
+    } else {
+        let sim = similarity(want, have);
+        if sim >= 0.72 {
+            (sim * 60.0) as u32
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) fn squash(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// 1.0 for the same string, lower the more letters differ (Levenshtein, as a share of length).
+fn similarity(a: &str, b: &str) -> f32 {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut row = vec![i + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            row.push((prev[j] + cost).min(prev[j + 1] + 1).min(row[j] + 1));
+        }
+        prev = row;
+    }
+    1.0 - prev[b.len()] as f32 / a.len().max(b.len()) as f32
+}
+
+/// The ways this project runs, the one that starts a local server first.
+pub fn detect(dir: &Path) -> Vec<RunCommand> {
+    let mut out = Vec::new();
+    let has = |f: &str| dir.join(f).exists();
+    let add = |out: &mut Vec<RunCommand>, label: &str, command: String| {
+        if !out.iter().any(|c: &RunCommand| c.command == command) {
+            out.push(RunCommand { label: label.into(), command });
+        }
+    };
+    if let Ok(text) = std::fs::read_to_string(dir.join("package.json")) {
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&text) {
+            let pm = if has("pnpm-lock.yaml") {
+                "pnpm"
+            } else if has("yarn.lock") {
+                "yarn"
+            } else if has("bun.lockb") || has("bun.lock") {
+                "bun"
+            } else {
+                "npm"
+            };
+            if let Some(scripts) = json.get("scripts").and_then(|s| s.as_object()) {
+                for name in ["dev", "start", "serve", "develop", "start:dev", "test", "build"] {
+                    if scripts.contains_key(name) {
+                        let label = match name {
+                            "serve" | "develop" | "start:dev" => "dev",
+                            other => other,
+                        };
+                        add(&mut out, label, format!("{pm} run {name}"));
+                    }
+                }
+            }
+            if !has("node_modules") {
+                add(&mut out, "install", format!("{pm} install"));
+            }
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("Makefile")) {
+        for target in ["dev", "run", "start", "serve", "up", "test", "build"] {
+            if text.lines().any(|l| l.starts_with(&format!("{target}:"))) {
+                let label = match target {
+                    "run" | "serve" | "up" => "dev",
+                    other => other,
+                };
+                add(&mut out, label, format!("make {target}"));
+            }
+        }
+    }
+    if ["docker-compose.yml", "docker-compose.yaml", "compose.yaml", "compose.yml"].iter().any(|f| has(f)) {
+        add(&mut out, "dev", "docker compose up".into());
+    }
+    if let Ok(text) = std::fs::read_to_string(dir.join("Procfile")) {
+        if let Some(web) = text.lines().find_map(|l| l.strip_prefix("web:")) {
+            add(&mut out, "dev", web.trim().to_owned());
+        }
+    }
+    if has("manage.py") {
+        add(&mut out, "dev", "python3 manage.py runserver".into());
+    }
+    if has("Cargo.toml") {
+        add(&mut out, "dev", "cargo run".into());
+        add(&mut out, "test", "cargo test".into());
+    }
+    if has("go.mod") {
+        add(&mut out, "dev", "go run .".into());
+        add(&mut out, "test", "go test ./...".into());
+    }
+    if has("Gemfile") && has("bin/rails") {
+        add(&mut out, "dev", "bin/rails server".into());
+    }
+    if has("pom.xml") {
+        add(&mut out, "dev", "mvn spring-boot:run".into());
+    }
+    if has("gradlew") {
+        add(&mut out, "dev", "./gradlew bootRun".into());
+    }
+    // The server first: "start X" most often means that.
+    out.sort_by_key(|c| match c.label.as_str() {
+        "dev" => 0,
+        "start" => 1,
+        "install" => 2,
+        "test" => 3,
+        _ => 4,
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("whisp-projects-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mk = |rel: &str, body: &str| {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        };
+        mk("Projects/wakanda/package.json", r#"{"scripts":{"dev":"next dev","build":"next build","test":"vitest"}}"#);
+        mk("Projects/wakanda/pnpm-lock.yaml", "");
+        mk("Projects/openwhispr/package.json", r#"{"scripts":{"start":"electron ."}}"#);
+        mk("Projects/work/billing-api/go.mod", "module billing");
+        mk("Projects/work/billing-web/Makefile", "run:\n\techo hi\ntest:\n\techo t\n");
+        mk("Projects/notes/readme.txt", "not a project");
+        mk("Projects/infra/docker-compose.yml", "services: {}");
+        mk("Projects/django-site/manage.py", "");
+        root
+    }
+
+    #[test]
+    fn projects_are_found_one_level_into_groups() {
+        let root = tree("list");
+        let all = list(&roots(&[root.join("Projects")], &root));
+        let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["billing-api", "billing-web", "django-site", "infra", "openwhispr", "wakanda"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_spoken_name_finds_the_project() {
+        let root = tree("find");
+        let all = list(&roots(&[], &root));
+        assert_eq!(find("Wakanda", &all)[0].name, "wakanda");
+        assert_eq!(find("wakanda.", &all).len(), 1);
+        assert_eq!(find("open whisper", &all)[0].name, "openwhispr", "a close spelling counts");
+        let billing: Vec<String> = find("billing", &all).into_iter().map(|p| p.name).collect();
+        assert_eq!(billing, ["billing-api", "billing-web"], "two candidates: the model asks which");
+        assert_eq!(find("billing api", &all)[0].name, "billing-api");
+        assert!(find("zebra", &all).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn how_a_project_runs_is_read_from_its_files() {
+        let root = tree("detect");
+        let p = root.join("Projects");
+        let cmds = |d: &str| detect(&p.join(d)).into_iter().map(|c| format!("{}={}", c.label, c.command)).collect::<Vec<_>>();
+        assert_eq!(cmds("wakanda"), ["dev=pnpm run dev", "install=pnpm install", "test=pnpm run test", "build=pnpm run build"]);
+        assert_eq!(cmds("openwhispr"), ["start=npm run start", "install=npm install"]);
+        assert_eq!(cmds("work/billing-api"), ["dev=go run .", "test=go test ./..."]);
+        assert_eq!(cmds("work/billing-web"), ["dev=make run", "test=make test"]);
+        assert_eq!(cmds("infra"), ["dev=docker compose up"]);
+        assert_eq!(cmds("django-site"), ["dev=python3 manage.py runserver"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

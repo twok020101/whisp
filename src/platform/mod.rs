@@ -8,6 +8,10 @@ pub enum Hit {
     Dictation(KeyEvent),
     /// Start or stop a meeting recording.
     Meeting,
+    /// The agent's key (hold to talk, tap for hands-free).
+    Agent(KeyEvent),
+    /// Escape on its own: stops the agent when it is talking or working.
+    Escape,
 }
 
 /// A change of the dictation key.

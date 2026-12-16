@@ -1,3 +1,5 @@
+mod ax;
+mod privacy;
 mod calls;
 mod hotkey;
 mod overlay;
@@ -7,12 +9,18 @@ mod tap;
 mod teams;
 
 pub use calls::call_state;
-pub use hotkey::listen_shortcuts;
+pub use hotkey::{keyboard_allowed, listen_shortcuts};
+pub use privacy::{automation_allowed, mic_allowed, open_privacy_pane};
 pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;
 pub use tap::AppAudioTap;
 pub use teams::{teams_call_window, teams_tiles};
+
+/// The screen the agent reads and drives: Accessibility on the Mac.
+pub fn screen() -> std::sync::Arc<dyn crate::agent::uiplan::Screen> {
+    std::sync::Arc::new(ax::MacScreen::default())
+}
 
 /// Plays one of the system sounds without waiting for it.
 pub fn play_sound(name: &str) {

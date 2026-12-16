@@ -35,7 +35,7 @@ fn app_with(cfg: Config, cfg_path: Option<PathBuf>) -> (App, Arc<Shortcuts>, Rec
     let shortcuts = Arc::new(shortcuts);
     let manual = Arc::new(Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let (tx, rx) = channel();
-    let app = App::new(cfg, cfg_path, Parts { stt, llm, shortcuts: shortcuts.clone(), manual }, tx);
+    let app = App::new(cfg, cfg_path, Parts { stt, llm, shortcuts: shortcuts.clone(), manual, agent: None }, tx);
     (app, shortcuts, rx)
 }
 
@@ -436,4 +436,63 @@ fn notes_are_named_from_their_file() {
 fn errors_are_shortened() {
     assert_eq!(short_error("a\nb"), "a");
     assert_eq!(short_error(&"x".repeat(500)).len(), 160);
+}
+
+#[test]
+fn the_agent_screen_lists_and_searches_what_it_did() {
+    use crate::agent::activity::{group, Entry, Kind};
+    let _live = live_lock();
+    let (mut app, _, _) = app_with(Config::default(), None);
+    let e = |request: u64, at: &str, kind: Kind, text: &str, detail: &str, error: bool, source: &str| Entry {
+        at: format!("2026-12-16T{at}+05:30"),
+        request,
+        kind,
+        text: text.into(),
+        detail: detail.into(),
+        error,
+        source: source.into(),
+    };
+    app.activity = group(vec![
+        e(1, "22:10:02", Kind::Request, "start wakanda", "", false, "key"),
+        e(1, "22:10:04", Kind::Step, "project: wakanda", "{\"name\":\"wakanda\"}\n→ found ~/Projects/wakanda (npm run dev)", false, ""),
+        e(1, "22:10:05", Kind::Step, "run: npm run dev", "{\"command\":\"npm run dev\",\"background\":true}\n→ started; Local: http://localhost:5173", false, ""),
+        e(1, "22:10:09", Kind::Answer, "Wakanda is up on localhost 5173.", "first words after 1.2 s, done in 6.8 s", false, ""),
+        e(2, "22:31:40", Kind::Request, "send Asha an email about the pricing deck", "", false, "wake word"),
+        e(2, "22:31:43", Kind::Step, "open: outlook", "{\"target\":\"Microsoft Outlook\"}\n→ opened", false, ""),
+        e(2, "22:31:47", Kind::Asked, "Send the email to Asha now?", "no", false, ""),
+        e(2, "22:31:50", Kind::Answer, "The draft is ready in Outlook; I didn't send it.", "", false, ""),
+        e(3, "22:45:00", Kind::Request, "play zara zara", "", false, "whisp window"),
+        e(3, "22:45:02", Kind::Step, "ui: YouTube Music", "{\"app\":\"YouTube Music\"}\n→ no window", true, ""),
+        e(3, "22:45:03", Kind::Failed, "YouTube Music has no window open", "", true, ""),
+    ]);
+    // Keep the screen from reading the real file over these.
+    app.activity_checked = Instant::now() + Duration::from_secs(3_600);
+    app.screen = Screen::Agent;
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let text = draw(&mut app, &mut term, "130-agent");
+    assert!(text.contains("Voice agent") && text.contains("Off"), "says it is off:\n{text}");
+    assert!(text.contains("play zara zara"), "newest first, selected");
+    assert!(text.contains("YouTube Music has no window open"));
+    assert!(text.contains("send Asha an email"));
+
+    // A search reaches into a step's output.
+    app.agent_key(press(KeyCode::Char('/')));
+    for c in "5173".chars() {
+        app.on_input_key(press(KeyCode::Char(c)));
+    }
+    assert_eq!(app.visible_requests().len(), 1);
+    let text = draw(&mut app, &mut term, "130-agent-search");
+    assert!(text.contains("start wakanda") && text.contains("localhost:5173"), "{text}");
+    assert!(!text.contains("play zara zara"));
+    app.on_input_key(press(KeyCode::Esc));
+    assert_eq!(app.visible_requests().len(), 3);
+
+    // The question it asked and the answer.
+    app.agent_key(press(KeyCode::Down));
+    let text = draw(&mut app, &mut term, "130-agent-asked");
+    assert!(text.contains("Send the email to Asha now?") && text.contains("→ no"), "{text}");
+
+    // Without the agent running underneath, the switch says what to do.
+    let mut small = Terminal::new(TestBackend::new(96, 30)).unwrap();
+    draw(&mut app, &mut small, "96-agent");
 }

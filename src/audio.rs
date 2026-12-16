@@ -50,12 +50,18 @@ pub struct MicRecorder {
 
 impl MicRecorder {
     pub fn start() -> Result<Self> {
+        Self::start_named(None)
+    }
+
+    /// Records the microphone whose name contains `wanted` (see `open_input`).
+    pub fn start_named(wanted: Option<&str>) -> Result<Self> {
+        let wanted = wanted.map(str::to_owned);
         let (ready_tx, ready_rx) = mpsc::channel::<Result<SharedBuffer>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("whisp-mic".into())
             .spawn(move || {
-                let stream = match open_mic() {
+                let stream = match open_input(wanted.as_deref()) {
                     Ok((stream, buffer)) => {
                         let _ = ready_tx.send(Ok(buffer));
                         stream
@@ -94,9 +100,43 @@ impl Drop for MicRecorder {
     }
 }
 
-fn open_mic() -> Result<(cpal::Stream, SharedBuffer)> {
+/// Whether sound goes to headphones (so the microphone does not hear whisp talking).
+pub fn output_is_headphones() -> bool {
+    let Some(device) = cpal::default_host().default_output_device() else { return false };
+    let name = device.name().unwrap_or_default().to_lowercase();
+    ["airpods", "headphone", "earpods", "buds", "beats", "headset"].iter().any(|w| name.contains(w))
+}
+
+/// The input device whose name contains `wanted` ("built-in" finds the Mac's own microphone).
+fn named_input(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
+    let wanted = wanted.trim().to_lowercase();
+    if wanted.is_empty() || wanted == "default" {
+        return None;
+    }
+    host.input_devices().ok()?.find(|d| {
+        let name = d.name().unwrap_or_default().to_lowercase();
+        if wanted == "built-in" {
+            name.contains("built-in") || (name.contains("macbook") && name.contains("microphone"))
+        } else {
+            name.contains(&wanted)
+        }
+    })
+}
+
+/// The name of the microphone `open_input` would open.
+pub fn input_name(wanted: Option<&str>) -> Option<String> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
+    wanted.and_then(|w| named_input(&host, w)).or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
+}
+
+/// Opens a microphone: the one named, or the system's default input when it is `None` or not
+/// found. The stream records into the buffer until it is dropped.
+pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> {
+    let host = cpal::default_host();
+    let device = wanted
+        .and_then(|w| named_input(&host, w))
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| anyhow!("no microphone found"))?;
     let supported = device.default_input_config().context("reading microphone format")?;
     let channels = supported.channels() as usize;
     let rate = supported.sample_rate().0;
@@ -174,6 +214,28 @@ pub fn rms(samples: &[f32]) -> f32 {
         return 0.0;
     }
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+/// Writes mono audio at `rate` as a 16-bit WAV file.
+pub fn save_wav(path: &Path, rate: u32, samples: &[f32]) -> Result<()> {
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for x in samples {
+        out.extend_from_slice(&((x.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
+    }
+    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
 }
 
 /// Writes 16 kHz mono audio as a 16-bit WAV file (tests).
@@ -281,6 +343,17 @@ mod tests {
         assert_eq!(back.len(), tone.len());
         assert!((back[1234] - tone[1234]).abs() < 1e-3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_wav_reads_back() {
+        let path = std::env::temp_dir().join("whisp-save-wav-test.wav");
+        save_wav(&path, 48_000, &[0.0, 0.5, -0.5, 1.0]).unwrap();
+        let mut r = hound::WavReader::open(&path).unwrap();
+        assert_eq!(r.spec().sample_rate, 48_000);
+        let got: Vec<i16> = r.samples::<i16>().map(|x| x.unwrap()).collect();
+        assert_eq!(got, vec![0, 16_383, -16_383, 32_767]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

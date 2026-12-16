@@ -143,6 +143,9 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 status::set_hands_free(free);
             }
         }
+        if matches!(action, Some(Action::Start)) && cfg.dictation.cleanup {
+            llm.warm(); // Claude Code starts while you speak
+        }
         match action {
             Some(Action::Start) => match MicRecorder::start() {
                 Ok(r) => {
@@ -209,7 +212,7 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
 
 /// Your voice from the recording: voices well below yours and noise left out, and, once whisp
 /// knows your voice, loud stretches that aren't you. The whole recording with `only_my_voice` off.
-fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
+pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
     if !cfg.dictation.only_my_voice {
         return audio.to_vec();
     }
@@ -231,8 +234,8 @@ fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
 
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
-    let dict = &cfg.dictation.replacements;
-    let words = dictionary::vocabulary(&cfg.dictation.words, dict);
+    let dict = &dictionary::dictation_replacements(cfg);
+    let words = dictionary::dictation_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     status::set_phase(status::Phase::Transcribing);
     let heard = my_voice(cfg, audio);

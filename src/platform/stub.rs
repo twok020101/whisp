@@ -15,6 +15,20 @@ pub fn listen_shortcuts(_shortcuts: Arc<crate::shortcut::Shortcuts>, _tx: Sender
     bail!(ONLY_MAC)
 }
 
+pub fn keyboard_allowed(_ask: bool) -> bool {
+    false
+}
+
+pub fn mic_allowed() -> Option<bool> {
+    None
+}
+
+pub fn open_privacy_pane(_anchor: &str) {}
+
+pub fn automation_allowed(_bundle_id: &str, _ask: bool) -> Option<bool> {
+    None
+}
+
 pub fn paste_text(_text: &str) -> Result<()> {
     bail!(ONLY_MAC)
 }
@@ -64,4 +78,9 @@ pub fn teams_call_window() -> Option<bool> {
 
 pub fn teams_tiles() -> Option<Vec<String>> {
     None
+}
+
+/// No screen to act on outside macOS.
+pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
+    Arc::new(crate::agent::tools::NoScreen)
 }

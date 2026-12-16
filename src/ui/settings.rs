@@ -11,7 +11,7 @@ use crate::diarize::Diarizer;
 use crate::llm::{ModelInfo, Role};
 use crate::shortcut::{Action, Shortcut};
 use crate::status;
-use crate::theme::{self, ACCENT, ACCENT2, DIM, MUTED, OK, WARN};
+use crate::theme::{self, ACCENT, ACCENT2, DIM, OK, WARN};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -215,7 +215,9 @@ impl App {
         match self.section {
             Section::General => {
                 let shortcut_row = |a: Action, help: &str| {
-                    let value = if self.capturing == Some(a) {
+                    let value = if self.shortcuts.keyboard_blocked() {
+                        vec![Span::styled("can't see the keyboard", theme::bold(WARN)), theme::label("   allow your terminal under Input Monitoring")]
+                    } else if self.capturing == Some(a) {
                         vec![Span::styled("● press the new shortcut now…", theme::bold(WARN))]
                     } else {
                         match self.shortcuts.get(a) {
@@ -519,8 +521,8 @@ impl App {
                     ),
                     Row::new(
                         "Model access",
-                        vec![theme::label(&format!("{} via AWS profile ", self.cfg.llm.provider)), theme::chip(&self.cfg.llm.aws_profile, MUTED)],
-                        "whisp uses the AWS profile on this Mac (SSO or keys you already have). It never stores credentials.",
+                        vec![theme::label(&self.llm.describe())],
+                        "Bedrock through the AWS profile on this Mac (SSO or keys you already have), or, on a Mac without it, the Claude Code signed in here. whisp never reads or stores credentials.",
                         Act::Info,
                     )
                     .group("Privacy"),
@@ -593,6 +595,7 @@ impl App {
                     let text = match a {
                         Action::Dictation => default.dictation.hotkey,
                         Action::Meeting => default.meeting.hotkey,
+                        Action::Agent => default.agent.hotkey,
                     };
                     self.set_shortcut(a, Shortcut::parse(&text).ok());
                 }
@@ -777,6 +780,11 @@ impl App {
 
     /// Waits for the user to press a new shortcut (the key listener catches it).
     pub(super) fn capture_shortcut(&mut self, action: Action) {
+        // Recording a key goes through the same keyboard watch, so it could never finish.
+        if self.shortcuts.keyboard_blocked() {
+            self.notify_tone(crate::shortcut::keyboard_blocked_help(), Tone::Bad);
+            return;
+        }
         self.capturing = Some(action);
         let tx = self.tx.clone();
         self.shortcuts.start_capture(move |pressed| {

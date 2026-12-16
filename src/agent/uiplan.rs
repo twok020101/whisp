@@ -1,0 +1,673 @@
+//! Driving apps through Accessibility, as text and by name, never by pixel.
+//!
+//! The model does not look at screenshots and click coordinates. It reads a window as a short
+//! text tree ("button "Connect"", "text field "Search"") and sends back a plan: a list of steps
+//! such as press this, type that, wait for the thing that appears next. whisp runs the whole
+//! plan in one go, waiting for each element to show up, so one request to the model can carry
+//! a whole errand and nothing waits on a round trip between clicks.
+
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Result};
+use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use super::policy::{Policy, Verdict};
+
+/// One element of an app's window, menu bar or status-bar item.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Node {
+    /// Index into the snapshot it came from.
+    pub id: usize,
+    pub depth: usize,
+    /// Accessibility role without the "AX": "Button", "TextField", "MenuItem"…
+    pub role: String,
+    /// Its title, or its description when it has no title (icon buttons).
+    pub title: String,
+    pub value: String,
+    /// The app's own identifier for it, when it has one.
+    pub ident: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    /// The app's windows.
+    #[default]
+    Window,
+    /// Its menus (File, Edit…).
+    Menubar,
+    /// Its icon at the right of the menu bar (VPN clients, sync tools).
+    Status,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Act {
+    Press,
+    Focus,
+    Set(String),
+    /// A real mouse click at its centre, for elements that ignore Press.
+    Click,
+}
+
+/// What whisp needs from the screen. The Mac implements it with Accessibility; tests fake it.
+pub trait Screen: Send + Sync {
+    /// The app in front.
+    fn frontmost(&self) -> Result<String>;
+    /// Brings an app to the front, starting it when it is not running.
+    fn activate(&self, app: &str) -> Result<()>;
+    /// The elements of an app, top to bottom. `perform` refers to the latest snapshot.
+    fn snapshot(&self, app: &str, scope: Scope) -> Result<Vec<Node>>;
+    fn perform(&self, app: &str, id: usize, act: &Act) -> Result<()>;
+    /// A key combination ("cmd+n", "return") sent to the app in front.
+    fn keys(&self, combo: &str) -> Result<()>;
+    /// Text typed at the caret of the app in front.
+    fn type_text(&self, text: &str) -> Result<()>;
+}
+
+/// How a step names its element. Every given field must fit.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Find {
+    pub role: String,
+    /// The whole title (case does not matter).
+    pub title: String,
+    /// Words anywhere in its title, value or identifier.
+    pub contains: String,
+    pub id: String,
+    /// Which match when several fit (0 is the first).
+    pub index: usize,
+}
+
+impl Find {
+    pub fn is_empty(&self) -> bool {
+        self.role.is_empty() && self.title.is_empty() && self.contains.is_empty() && self.id.is_empty()
+    }
+
+    pub fn fits(&self, n: &Node) -> bool {
+        let low = |s: &str| s.trim().to_lowercase();
+        if !self.role.is_empty() && !role_fits(&self.role, &n.role) {
+            return false;
+        }
+        if !self.title.is_empty() && low(&n.title) != low(&self.title) {
+            return false;
+        }
+        if !self.id.is_empty() && low(&n.ident) != low(&self.id) {
+            return false;
+        }
+        if !self.contains.is_empty() {
+            let want = low(&self.contains);
+            if ![&n.title, &n.value, &n.ident].iter().any(|f| f.to_lowercase().contains(&want)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn first<'a>(&self, nodes: &'a [Node]) -> Option<&'a Node> {
+        nodes.iter().filter(|n| self.fits(n)).nth(self.index)
+    }
+
+    fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if !self.role.is_empty() {
+            parts.push(self.role.clone());
+        }
+        if !self.title.is_empty() {
+            parts.push(format!("\"{}\"", self.title));
+        }
+        if !self.contains.is_empty() {
+            parts.push(format!("containing \"{}\"", self.contains));
+        }
+        if !self.id.is_empty() {
+            parts.push(format!("#{}", self.id));
+        }
+        if self.index > 0 {
+            parts.push(format!("(match {})", self.index + 1));
+        }
+        if parts.is_empty() {
+            "anything".into()
+        } else {
+            parts.join(" ")
+        }
+    }
+}
+
+/// "button" fits "Button" and "PopUpButton"; "text" fits "TextField" and "TextArea".
+fn role_fits(want: &str, have: &str) -> bool {
+    let want = want.trim().trim_start_matches("AX").to_lowercase().replace([' ', '_', '-'], "");
+    let have = have.to_lowercase();
+    match want.as_str() {
+        "text" | "input" | "field" | "textbox" => have.contains("textfield") || have.contains("textarea") || have.contains("combobox") || have.contains("searchfield"),
+        "link" => have == "link",
+        "tab" => have == "tab" || have == "radiobutton",
+        _ => have.contains(&want),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Step {
+    /// activate, press, click, focus, set, type, keys, wait, wait_gone, menu, read.
+    #[serde(rename = "do")]
+    pub action: String,
+    #[serde(default)]
+    pub find: Find,
+    /// Text for set/type, the combination for keys, "File > New Note" for menu.
+    #[serde(default)]
+    pub value: String,
+    #[serde(default, rename = "in")]
+    pub scope: Scope,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+const DEFAULT_WAIT: Duration = Duration::from_millis(3_000);
+const POLL: Duration = Duration::from_millis(60);
+
+/// What came of a plan: a line per step, and whether it got to the end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub done: bool,
+    pub text: String,
+}
+
+/// Asked before a step the policy wants confirmed. Returns true to go ahead.
+pub type Confirm<'a> = &'a dyn Fn(&str) -> bool;
+
+/// Runs the steps in order against one app. Stops at the first that fails and says what was on
+/// screen instead, so the model can correct the plan in one go.
+pub fn run(screen: &dyn Screen, policy: &Policy, app: &str, steps: &[Step], confirm: Confirm, cancel: &AtomicBool) -> Report {
+    let mut lines = Vec::new();
+    for (i, step) in steps.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            lines.push(format!("{}. stopped by the user", i + 1));
+            return Report { done: false, text: lines.join("\n") };
+        }
+        match run_step(screen, policy, app, step, confirm, cancel) {
+            Ok(said) => lines.push(format!("{}. {} — {said}", i + 1, step.action)),
+            Err(e) => {
+                lines.push(format!("{}. {} — FAILED: {e:#}", i + 1, step.action));
+                if steps.len() > i + 1 {
+                    lines.push(format!("(steps {}–{} were not run)", i + 2, steps.len()));
+                }
+                return Report { done: false, text: lines.join("\n") };
+            }
+        }
+    }
+    Report { done: true, text: lines.join("\n") }
+}
+
+fn wait_for(screen: &dyn Screen, app: &str, step: &Step, cancel: &AtomicBool, gone: bool) -> Result<Option<Node>> {
+    let timeout = step.timeout_ms.map(Duration::from_millis).unwrap_or(DEFAULT_WAIT).min(Duration::from_secs(120));
+    let started = Instant::now();
+    let mut last: Vec<Node> = Vec::new();
+    let mut last_err;
+    loop {
+        match screen.snapshot(app, step.scope) {
+            Ok(nodes) => {
+                let hit = step.find.first(&nodes).cloned();
+                match (gone, hit) {
+                    (false, Some(n)) => return Ok(Some(n)),
+                    (true, None) => return Ok(None),
+                    _ => {}
+                }
+                last = nodes;
+                last_err = None;
+            }
+            // The app may still be starting: keep trying until the time is up.
+            Err(e) => last_err = Some(e),
+        }
+        if cancel.load(Ordering::Relaxed) {
+            bail!("stopped by the user");
+        }
+        if started.elapsed() >= timeout {
+            if let Some(e) = last_err {
+                return Err(e);
+            }
+            if gone {
+                bail!("{} was still there after {} ms", step.find.describe(), timeout.as_millis());
+            }
+            bail!(
+                "no {} in {app} after {} ms. What is there:\n{}",
+                step.find.describe(),
+                timeout.as_millis(),
+                render(&last, &Find::default(), 60)
+            );
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confirm: Confirm, cancel: &AtomicBool) -> Result<String> {
+    let action = step.action.trim().to_lowercase();
+    let guard = |role: &str, label: &str| -> Result<()> {
+        match policy.ui_step(app, &action, role, label) {
+            Verdict::Allow => Ok(()),
+            Verdict::Deny(why) => bail!("not allowed: {why}"),
+            Verdict::Ask(what) => {
+                if confirm(&what) {
+                    Ok(())
+                } else {
+                    bail!("the user said no to: {what}")
+                }
+            }
+        }
+    };
+    match action.as_str() {
+        "activate" | "open" => {
+            screen.activate(app)?;
+            Ok(format!("{app} is in front"))
+        }
+        "press" | "click" | "focus" | "set" => {
+            if step.find.is_empty() {
+                bail!("{action} needs a `find`");
+            }
+            let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
+            guard(&node.role, &label(&node))?;
+            let act = match action.as_str() {
+                "press" => Act::Press,
+                "click" => Act::Click,
+                "focus" => Act::Focus,
+                _ => Act::Set(step.value.clone()),
+            };
+            screen.perform(app, node.id, &act)?;
+            Ok(format!("{} {}", node.role, quoted(&label(&node))))
+        }
+        "type" => {
+            // With a `find`, the element is focused first; without, the text goes to the caret.
+            if !step.find.is_empty() {
+                let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
+                guard(&node.role, &label(&node))?;
+                screen.perform(app, node.id, &Act::Focus)?;
+                std::thread::sleep(Duration::from_millis(40));
+            } else {
+                guard("", "")?;
+            }
+            screen.type_text(&step.value)?;
+            Ok(format!("typed {} characters", step.value.chars().count()))
+        }
+        "keys" | "key" => {
+            guard("", &step.value)?;
+            screen.keys(&step.value)?;
+            Ok(step.value.clone())
+        }
+        "wait" => {
+            if step.find.is_empty() {
+                let ms = step.timeout_ms.unwrap_or(300).min(10_000);
+                std::thread::sleep(Duration::from_millis(ms));
+                return Ok(format!("{ms} ms"));
+            }
+            let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
+            Ok(format!("{} {} is there", node.role, quoted(&label(&node))))
+        }
+        "wait_gone" => {
+            wait_for(screen, app, step, cancel, true)?;
+            Ok(format!("{} is gone", step.find.describe()))
+        }
+        "menu" => {
+            let path: Vec<&str> = step.value.split('>').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if path.is_empty() {
+                bail!("menu needs a path like \"File > New Note\"");
+            }
+            let nodes = screen.snapshot(app, Scope::Menubar)?;
+            let node = menu_item(&nodes, &path).ok_or_else(|| {
+                anyhow!("no menu item {} in {app}. Menus: {}", step.value, nodes.iter().filter(|n| n.role == "MenuBarItem").map(|n| n.title.clone()).collect::<Vec<_>>().join(", "))
+            })?;
+            guard(&node.role, &node.title)?;
+            screen.perform(app, node.id, &Act::Press)?;
+            Ok(step.value.clone())
+        }
+        "read" => {
+            let nodes = screen.snapshot(app, step.scope)?;
+            Ok(format!("\n{}", render(&nodes, &step.find, 120)))
+        }
+        other => bail!("unknown step \"{other}\" (use activate, press, click, focus, set, type, keys, wait, wait_gone, menu, read)"),
+    }
+}
+
+/// Follows "File > New Note" down the menu tree: each name must sit below the one before.
+fn menu_item<'a>(nodes: &'a [Node], path: &[&str]) -> Option<&'a Node> {
+    let mut from = 0;
+    let mut depth = 0;
+    let mut found = None;
+    for (level, name) in path.iter().enumerate() {
+        let want = name.trim_end_matches(['…', '.']).to_lowercase();
+        let mut hit = None;
+        for n in &nodes[from..] {
+            // Leaving the menu we are inside ends the search.
+            if level > 0 && n.depth <= depth {
+                break;
+            }
+            let have = n.title.trim_end_matches(['…', '.']).to_lowercase();
+            if have == want && (n.role.contains("Menu")) {
+                hit = Some(n);
+                break;
+            }
+        }
+        let n = hit?;
+        from = n.id + 1;
+        depth = n.depth;
+        found = Some(n);
+    }
+    found
+}
+
+fn label(n: &Node) -> String {
+    if !n.title.is_empty() {
+        n.title.clone()
+    } else if !n.ident.is_empty() {
+        n.ident.clone()
+    } else {
+        n.value.chars().take(40).collect()
+    }
+}
+
+fn quoted(s: &str) -> String {
+    if s.is_empty() {
+        String::new()
+    } else {
+        format!("\"{s}\"")
+    }
+}
+
+const NOISE: &[&str] = &["Group", "Unknown", "SplitGroup", "ScrollArea", "LayoutArea", "LayoutItem", "Splitter", "ScrollBar", "ValueIndicator", "Grow", "Matte", "Ruler", "GenericElement"];
+
+/// A window as text for the model: one line per element that says something, at most `max`.
+pub fn render(nodes: &[Node], only: &Find, max: usize) -> String {
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for n in nodes {
+        if !only.is_empty() && !only.fits(n) {
+            continue;
+        }
+        let silent = n.title.is_empty() && n.value.is_empty();
+        if silent && (n.ident.is_empty() || NOISE.contains(&n.role.as_str())) {
+            continue;
+        }
+        if out.len() >= max {
+            skipped += 1;
+            continue;
+        }
+        let mut line = format!("{}{}", " ".repeat(n.depth.min(8)), n.role);
+        if !n.title.is_empty() {
+            line.push_str(&format!(" \"{}\"", clip(&n.title, 80)));
+        }
+        if !n.value.is_empty() && n.value != n.title {
+            line.push_str(&format!(" = {}", clip(&n.value, 100)));
+        }
+        if !n.ident.is_empty() {
+            line.push_str(&format!(" #{}", clip(&n.ident, 40)));
+        }
+        out.push(line);
+    }
+    if skipped > 0 {
+        out.push(format!("… and {skipped} more (narrow it with `find`)"));
+    }
+    if out.is_empty() {
+        "(nothing readable: the app may expose no accessibility text here)".into()
+    } else {
+        out.join("\n")
+    }
+}
+
+fn clip(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+/// A key combination as (modifier flags, virtual key code).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn parse_keys(combo: &str) -> Result<(u64, u16)> {
+    use crate::shortcut::mods;
+    let mut flags = 0u64;
+    let mut key = None;
+    for part in combo.split('+').map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty()) {
+        match part.as_str() {
+            "cmd" | "command" | "⌘" | "meta" | "super" => flags |= mods::COMMAND,
+            "shift" | "⇧" => flags |= mods::SHIFT,
+            "ctrl" | "control" | "⌃" => flags |= mods::CONTROL,
+            "opt" | "option" | "alt" | "⌥" => flags |= mods::OPTION,
+            name => {
+                let code = match name {
+                    "enter" => Some(36),
+                    "esc" => Some(53),
+                    "backspace" => Some(51),
+                    "forwarddelete" | "del" => Some(117),
+                    "left" => Some(123),
+                    "right" => Some(124),
+                    "down" => Some(125),
+                    "up" => Some(126),
+                    "home" => Some(115),
+                    "end" => Some(119),
+                    "pageup" => Some(116),
+                    "pagedown" => Some(121),
+                    other => crate::shortcut::key_code(other),
+                };
+                if key.replace(code.ok_or_else(|| anyhow!("unknown key \"{name}\" in \"{combo}\""))?).is_some() {
+                    bail!("\"{combo}\" names two keys; send them as two steps");
+                }
+            }
+        }
+    }
+    Ok((flags, key.ok_or_else(|| anyhow!("\"{combo}\" has no key"))?))
+}
+
+/// A screen made of scripted snapshots, for tests here and in the tools.
+#[cfg(test)]
+pub mod fake {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    pub struct FakeScreen {
+        /// What the app shows; `after` entries replace it once that many snapshots were taken.
+        pub frames: Mutex<Vec<Vec<Node>>>,
+        pub snapshots: Mutex<usize>,
+        /// Snapshots each frame is shown for before the next one appears.
+        pub frame_for: usize,
+        pub log: Mutex<Vec<String>>,
+    }
+
+    pub fn node(depth: usize, role: &str, title: &str) -> Node {
+        Node { id: 0, depth, role: role.into(), title: title.into(), ..Node::default() }
+    }
+
+    impl FakeScreen {
+        pub fn new(frames: Vec<Vec<Node>>, frame_for: usize) -> Self {
+            let frames = frames
+                .into_iter()
+                .map(|f| f.into_iter().enumerate().map(|(i, n)| Node { id: i, ..n }).collect())
+                .collect();
+            Self { frames: Mutex::new(frames), frame_for: frame_for.max(1), ..Self::default() }
+        }
+
+        pub fn log(&self) -> Vec<String> {
+            self.log.lock().unwrap().clone()
+        }
+
+        fn current(&self) -> Vec<Node> {
+            let taken = *self.snapshots.lock().unwrap();
+            let frames = self.frames.lock().unwrap();
+            let i = (taken.saturating_sub(1) / self.frame_for).min(frames.len().saturating_sub(1));
+            frames.get(i).cloned().unwrap_or_default()
+        }
+    }
+
+    impl Screen for FakeScreen {
+        fn frontmost(&self) -> Result<String> {
+            Ok("Finder".into())
+        }
+        fn activate(&self, app: &str) -> Result<()> {
+            self.log.lock().unwrap().push(format!("activate {app}"));
+            Ok(())
+        }
+        fn snapshot(&self, _app: &str, _scope: Scope) -> Result<Vec<Node>> {
+            *self.snapshots.lock().unwrap() += 1;
+            Ok(self.current())
+        }
+        fn perform(&self, app: &str, id: usize, act: &Act) -> Result<()> {
+            let n = self.current().get(id).cloned().unwrap_or_default();
+            self.log.lock().unwrap().push(format!("{act:?} {app}/{} \"{}\"", n.role, n.title));
+            Ok(())
+        }
+        fn keys(&self, combo: &str) -> Result<()> {
+            parse_keys(combo)?;
+            self.log.lock().unwrap().push(format!("keys {combo}"));
+            Ok(())
+        }
+        fn type_text(&self, text: &str) -> Result<()> {
+            self.log.lock().unwrap().push(format!("type {text}"));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{node, FakeScreen};
+    use super::*;
+    use crate::agent::policy::Mode;
+
+    fn policy() -> Policy {
+        Policy::new(Mode::Risky, Vec::new(), "/Users/me".into())
+    }
+
+    fn steps(json: &str) -> Vec<Step> {
+        serde_json::from_str(json).unwrap()
+    }
+
+    fn yes(_: &str) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_plan_waits_for_what_appears_next() {
+        // GlobalProtect: the status item opens a panel; "Connect" shows up a moment later.
+        let screen = FakeScreen::new(
+            vec![
+                vec![node(0, "MenuBarItem", "GlobalProtect")],
+                vec![node(0, "MenuBarItem", "GlobalProtect"), node(1, "Button", "Connect")],
+            ],
+            3,
+        );
+        let plan = steps(
+            r#"[{"do":"press","in":"status","find":{"title":"GlobalProtect"}},
+                {"do":"press","find":{"role":"button","title":"connect"},"timeout_ms":2000}]"#,
+        );
+        let never = AtomicBool::new(false);
+        let report = run(&screen, &policy(), "GlobalProtect", &plan, &yes, &never);
+        assert!(report.done, "{}", report.text);
+        assert_eq!(screen.log(), ["Press GlobalProtect/MenuBarItem \"GlobalProtect\"", "Press GlobalProtect/Button \"Connect\""]);
+        assert!(*screen.snapshots.lock().unwrap() >= 4, "it polled until the button appeared");
+    }
+
+    #[test]
+    fn a_missing_element_says_what_is_there_instead() {
+        let screen = FakeScreen::new(vec![vec![node(0, "Window", "Notes"), node(1, "Button", "New Note"), node(1, "Group", "")]], 1);
+        let plan = steps(r#"[{"do":"press","find":{"title":"Create"},"timeout_ms":150},{"do":"type","value":"hello"}]"#);
+        let never = AtomicBool::new(false);
+        let report = run(&screen, &policy(), "Notes", &plan, &yes, &never);
+        assert!(!report.done);
+        assert!(report.text.contains("FAILED: no \"Create\" in Notes after 150 ms"), "{}", report.text);
+        assert!(report.text.contains("Button \"New Note\""), "the model sees what it could press: {}", report.text);
+        assert!(report.text.contains("(steps 2–2 were not run)"));
+        assert!(screen.log().is_empty());
+    }
+
+    #[test]
+    fn typing_keys_and_menus() {
+        let screen = FakeScreen::new(
+            vec![vec![
+                node(0, "MenuBar", ""),
+                node(1, "MenuBarItem", "File"),
+                node(2, "Menu", "File"),
+                node(3, "MenuItem", "New Note"),
+                node(1, "MenuBarItem", "Edit"),
+                node(2, "Menu", "Edit"),
+                node(3, "MenuItem", "Paste"),
+                node(0, "TextArea", "Note body"),
+            ]],
+            1,
+        );
+        let plan = steps(
+            r#"[{"do":"activate"},{"do":"menu","value":"File > New Note"},
+                {"do":"type","find":{"role":"text"},"value":"Meet Asha on Friday"},{"do":"keys","value":"cmd+s"}]"#,
+        );
+        let never = AtomicBool::new(false);
+        let report = run(&screen, &policy(), "Notes", &plan, &yes, &never);
+        assert!(report.done, "{}", report.text);
+        assert_eq!(
+            screen.log(),
+            ["activate Notes", "Press Notes/MenuItem \"New Note\"", "Focus Notes/TextArea \"Note body\"", "type Meet Asha on Friday", "keys cmd+s"]
+        );
+        let wrong = steps(r#"[{"do":"menu","value":"Edit > New Note"}]"#);
+        assert!(!run(&screen, &policy(), "Notes", &wrong, &yes, &never).done, "New Note is under File, not Edit");
+    }
+
+    #[test]
+    fn a_send_button_is_asked_about_and_no_means_no() {
+        let screen = FakeScreen::new(vec![vec![node(0, "Button", "Send")]], 1);
+        let plan = steps(r#"[{"do":"press","find":{"title":"Send"}}]"#);
+        let never = AtomicBool::new(false);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let no = |q: &str| {
+            asked.lock().unwrap().push(q.to_owned());
+            false
+        };
+        let report = run(&screen, &policy(), "Mail", &plan, &no, &never);
+        assert!(!report.done);
+        assert_eq!(asked.lock().unwrap().len(), 1);
+        assert!(report.text.contains("the user said no"));
+        assert!(screen.log().is_empty(), "nothing was pressed");
+        assert!(run(&screen, &policy(), "Mail", &plan, &yes, &never).done);
+    }
+
+    #[test]
+    fn password_fields_are_never_typed_into() {
+        let screen = FakeScreen::new(vec![vec![node(0, "SecureTextField", "Password")]], 1);
+        let plan = steps(r#"[{"do":"type","find":{"title":"Password"},"value":"x"}]"#);
+        let never = AtomicBool::new(false);
+        let report = run(&screen, &policy(), "Safari", &plan, &yes, &never);
+        assert!(!report.done && report.text.contains("not allowed"), "{}", report.text);
+        assert!(screen.log().is_empty());
+    }
+
+    #[test]
+    fn the_tree_reads_as_short_text() {
+        let nodes = vec![
+            Node { id: 0, depth: 0, role: "Window".into(), title: "GlobalProtect".into(), ..Node::default() },
+            Node { id: 1, depth: 1, role: "Group".into(), ..Node::default() },
+            Node { id: 2, depth: 2, role: "StaticText".into(), value: "Not Connected".into(), ..Node::default() },
+            Node { id: 3, depth: 2, role: "Button".into(), title: "Connect".into(), ident: "connect-btn".into(), ..Node::default() },
+        ];
+        assert_eq!(render(&nodes, &Find::default(), 50), "Window \"GlobalProtect\"\n  StaticText = Not Connected\n  Button \"Connect\" #connect-btn");
+        let only = Find { role: "button".into(), ..Find::default() };
+        assert_eq!(render(&nodes, &only, 50), "  Button \"Connect\" #connect-btn");
+        assert!(render(&nodes, &Find::default(), 1).contains("and 2 more"));
+    }
+
+    #[test]
+    fn key_combinations_parse() {
+        use crate::shortcut::mods;
+        assert_eq!(parse_keys("cmd+n").unwrap(), (mods::COMMAND, 45));
+        assert_eq!(parse_keys("Cmd + Shift + P").unwrap(), (mods::COMMAND | mods::SHIFT, 35));
+        assert_eq!(parse_keys("return").unwrap(), (0, 36));
+        assert_eq!(parse_keys("down").unwrap(), (0, 125));
+        assert!(parse_keys("cmd").is_err());
+        assert!(parse_keys("cmd+a+b").is_err());
+        assert!(parse_keys("cmd+blorp").is_err());
+    }
+
+    #[test]
+    fn stopping_ends_the_plan() {
+        let screen = FakeScreen::new(vec![vec![node(0, "Button", "Go")]], 1);
+        let plan = steps(r#"[{"do":"press","find":{"title":"Go"}}]"#);
+        let stop = AtomicBool::new(true);
+        let report = run(&screen, &policy(), "X", &plan, &yes, &stop);
+        assert!(!report.done && report.text.contains("stopped by the user"));
+    }
+}
