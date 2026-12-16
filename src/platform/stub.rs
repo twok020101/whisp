@@ -52,3 +52,7 @@ pub fn accessibility_trusted(_prompt: bool) -> bool {
 }
 
 pub fn show_alert(_title: &str, _body: &str) {}
+
+pub fn teams_call_window() -> Option<bool> {
+    None
+}

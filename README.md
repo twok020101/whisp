@@ -89,7 +89,11 @@ running transcription (it re-reads the last 25 seconds about once a second on th
 
 - **Call detection** reads CoreAudio's list of processes using audio, as OpenWhispr does: when a
   Teams process takes microphone input, a call is on. When Teams leaves the microphone for 20
-  seconds, the call is over. Nothing connects to Teams or your Microsoft account.
+  seconds, the call is over. Teams sometimes keeps the microphone after a meeting, so whisp also
+  looks at the Teams window through Accessibility (the permission paste already uses): when no
+  window shows a meeting's controls for 20 seconds, the call is over too. Press `m` (or Ctrl+Option+M)
+  to stop any recording yourself; whisp then leaves that call alone until it ends. Nothing
+  connects to Teams or your Microsoft account.
 - **Two tracks:** your microphone, and a CoreAudio *process tap* that records only Teams' own
   audio. Lines from the microphone are you; lines from Teams are `Others`. Mic lines that just
   repeat what Teams played through your speakers are dropped.
