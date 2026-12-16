@@ -231,7 +231,7 @@ fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
 
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
-    let dict = &cfg.dictation.replacements;
+    let dict = &dictionary::dictation_replacements(cfg);
     let words = dictionary::dictation_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     status::set_phase(status::Phase::Transcribing);

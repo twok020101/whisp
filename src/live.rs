@@ -151,7 +151,7 @@ impl Session {
         }
         if cfg.dictation.live_preview {
             let (stop, partial) = (stop.clone(), partial.clone());
-            let dict = cfg.dictation.replacements.clone();
+            let dict = dictionary::dictation_replacements(cfg);
             let words = dictionary::dictation_vocabulary(cfg);
             let language = cfg.dictation.language.clone();
             std::thread::Builder::new()
