@@ -150,6 +150,10 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Restore the executable bit
+        # Artifacts don't keep file modes, so the binaries arrive as 644. npm then packs them
+        # that way, and the launcher's spawn fails with EACCES (whisp-cli 0.3.1).
+        run: chmod 755 dist/npm-*/bin/whisp
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -174,6 +178,7 @@ jobs:
             fi
           }
           for arch in arm64 x64; do
+            test -x "dist/npm-$arch/bin/whisp" || { echo "::error::dist/npm-$arch/bin/whisp is not executable"; exit 1; }
             (cd "dist/npm-$arch" && publish)
           done
           cd npm/whisp-cli
