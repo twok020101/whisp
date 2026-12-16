@@ -335,7 +335,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone() };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()) };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -381,6 +381,7 @@ struct Started {
     quit: Arc<AtomicBool>,
     shortcuts: Arc<shortcut::Shortcuts>,
     manual: Arc<meeting::Manual>,
+    agent: Arc<agent::Switch>,
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
@@ -397,28 +398,18 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     for p in problems {
         log::warn!("{p}");
     }
-    let shortcuts = if cfg.agent.enabled {
-        let (s, problem) = shortcuts.with_agent(&cfg.agent.hotkey);
-        if let Some(p) = problem {
-            log::warn!("{p}");
-        }
-        s
-    } else {
-        shortcuts
-    };
     let shortcuts = Arc::new(shortcuts);
-    let agent = if cfg.agent.enabled {
-        match agent::start(cfg.clone(), stt.clone(), runtime()) {
-            Ok(h) => Some(h),
-            Err(e) => {
-                log::error!("agent off: {e:#}");
-                None
-            }
+    // The agent can be switched on and off later from whisp's window.
+    let agent = agent::Switch::new(stt.clone(), runtime(), shortcuts.clone());
+    if cfg.agent.enabled {
+        match agent.start(cfg.clone()) {
+            Ok(Some(problem)) => log::warn!("{problem}"),
+            Ok(None) => {}
+            Err(e) => log::error!("agent off: {e:#}"),
         }
-    } else {
-        None
-    };
+    }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+    let switch = agent.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
         let shortcuts = shortcuts.clone();
@@ -444,16 +435,8 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Err(e) => log::warn!("meeting shortcut: {e:#}"),
                     },
-                    platform::Hit::Agent(k) => {
-                        if let Some(a) = &agent {
-                            a.key(k);
-                        }
-                    }
-                    platform::Hit::Escape => {
-                        if let Some(a) = &agent {
-                            a.escape();
-                        }
-                    }
+                    platform::Hit::Agent(k) => agent.key(k),
+                    platform::Hit::Escape => agent.escape(),
                 }
             }
         })?;
@@ -488,10 +471,10 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}{}",
         describe(shortcut::Action::Dictation),
         describe(shortcut::Action::Meeting),
-        if cfg.agent.enabled { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
+        if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { stt, llm, quit, shortcuts, manual })
+    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);

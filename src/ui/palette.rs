@@ -37,6 +37,12 @@ pub(crate) enum Cmd {
     Hint(&'static str),
     /// Opens System Settings at the first macOS permission still missing.
     Privacy,
+    /// Switches the voice agent on or off.
+    ToggleAgent,
+    /// Listens for a request to the agent.
+    TalkToAgent,
+    /// Opens the agent's activity with the search started.
+    SearchActivity,
 }
 
 pub(crate) struct Item {
@@ -63,8 +69,9 @@ impl App {
             item("Go to", Screen::Now.icon(), "Now", "live dictation, meetings, today", "1", Cmd::Go(Screen::Now)),
             item("Go to", Screen::History.icon(), "History", "this session's dictations", "2", Cmd::Go(Screen::History)),
             item("Go to", Screen::Notes.icon(), "Notes", "meeting notes and speakers", "3", Cmd::Go(Screen::Notes)),
-            item("Go to", Screen::Insights.icon(), "Insights", "words, time saved, models, cost", "4", Cmd::Go(Screen::Insights)),
-            item("Go to", Screen::Settings.icon(), "Settings", "everything you can change", "5", Cmd::Go(Screen::Settings)),
+            item("Go to", Screen::Agent.icon(), "Agent", "switch it on, talk to it, what it did", "4", Cmd::Go(Screen::Agent)),
+            item("Go to", Screen::Insights.icon(), "Insights", "words, time saved, models, cost", "5", Cmd::Go(Screen::Insights)),
+            item("Go to", Screen::Settings.icon(), "Settings", "everything you can change", "6", Cmd::Go(Screen::Settings)),
         ];
         for s in Section::ALL {
             v.push(item("Go to", "⚙", format!("Settings › {}", s.name()), s.blurb(), "", Cmd::Section(s)));
@@ -78,6 +85,16 @@ impl App {
                 "m",
                 Cmd::Meeting,
             ),
+            item(
+                "Do",
+                "✦",
+                if self.agent_on() { "Switch the agent off" } else { "Switch the agent on" },
+                if self.agent_on() { "it stops listening" } else { "talk to whisp and it does things on the Mac" },
+                "",
+                Cmd::ToggleAgent,
+            ),
+            item("Do", "✦", "Talk to the agent", "it listens now, hands-free", "", Cmd::TalkToAgent),
+            item("Do", "⌕", "Search what the agent did", "every request, step and answer", "", Cmd::SearchActivity),
             item("Do", "⧉", "Copy the last dictation", "to the clipboard", "c", Cmd::CopyLast),
             item("Do", "¶", "Add words to the dictionary", "names and terms Whisper should expect", "", Cmd::AddWords),
             item("Do", "⇄", "Add a replacement", "heard = written, for words Whisper gets wrong", "", Cmd::AddReplacement),
@@ -232,6 +249,18 @@ impl App {
                 self.test_name();
             }
             Cmd::Toggle(act) => self.activate(act),
+            Cmd::ToggleAgent => {
+                self.go(Screen::Agent);
+                self.toggle_agent();
+            }
+            Cmd::TalkToAgent => {
+                self.go(Screen::Agent);
+                self.talk_to_agent();
+            }
+            Cmd::SearchActivity => {
+                self.go(Screen::Agent);
+                self.input = Input::ActivityFilter;
+            }
             Cmd::NameSpeakers => {
                 self.go(Screen::Notes);
                 self.load_preview();

@@ -248,8 +248,19 @@ impl Brain for ClaudeCode {
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
-                    let why = run.errors.lock().map(|e| e.trim().to_owned()).unwrap_or_default();
+                    // Its output closed first; give the thread reading its errors a moment to
+                    // catch the last of them.
+                    let errors = run.errors.clone();
                     run.stop();
+                    let deadline = Instant::now() + Duration::from_millis(300);
+                    let mut why = String::new();
+                    while Instant::now() < deadline {
+                        why = errors.lock().map(|e| e.trim().to_owned()).unwrap_or_default();
+                        if !why.is_empty() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
                     return if interrupted.is_some() { Ok(turn.said) } else { Err(died(&why)) };
                 }
             }

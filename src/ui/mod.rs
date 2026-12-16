@@ -1,8 +1,9 @@
-//! The terminal UI. Five places in a sidebar: Now (live dictation and meetings), History (this
-//! session's dictations), Notes (meeting notes, where speakers get their names), Insights (usage)
-//! and Settings. A command palette (ctrl+k) reaches everything, `?` lists the keys, and the mouse
+//! The terminal UI. Six places in a sidebar: Now (live dictation and meetings), History (this
+//! session's dictations), Notes (meeting notes, where speakers get their names), Agent (switch
+//! the voice agent on, and everything it did), Insights (usage) and Settings. A command palette (ctrl+k) reaches everything, `?` lists the keys, and the mouse
 //! works too. Dictation and call recording keep running underneath.
 
+mod agent;
 mod draw;
 mod palette;
 mod settings;
@@ -49,18 +50,20 @@ pub enum Screen {
     Now,
     History,
     Notes,
+    Agent,
     Insights,
     Settings,
 }
 
 impl Screen {
-    pub const ALL: [Screen; 5] = [Screen::Now, Screen::History, Screen::Notes, Screen::Insights, Screen::Settings];
+    pub const ALL: [Screen; 6] = [Screen::Now, Screen::History, Screen::Notes, Screen::Agent, Screen::Insights, Screen::Settings];
 
     pub fn name(self) -> &'static str {
         match self {
             Screen::Now => "Now",
             Screen::History => "History",
             Screen::Notes => "Notes",
+            Screen::Agent => "Agent",
             Screen::Insights => "Insights",
             Screen::Settings => "Settings",
         }
@@ -71,6 +74,7 @@ impl Screen {
             Screen::Now => "◉",
             Screen::History => "↺",
             Screen::Notes => "❖",
+            Screen::Agent => "✦",
             Screen::Insights => "▦",
             Screen::Settings => "⚙",
         }
@@ -86,6 +90,10 @@ enum Msg {
     Captured(Action, Option<Shortcut>),
     /// What Whisper heard when you said your name.
     NameHeard(Result<String, String>),
+    /// The agent was switched on (a problem with its shortcut, if any), or could not start.
+    AgentStarted(Result<Option<String>, String>),
+    /// Which brain the agent uses, in a few words.
+    AgentBrain(String),
 }
 
 /// Text being typed, and what it is for.
@@ -95,6 +103,8 @@ enum Input {
     ModelFilter,
     CustomModel,
     NoteFilter,
+    /// Searching the agent's activity.
+    ActivityFilter,
     /// Typing a shortcut by name, for when recording one by pressing it does not work.
     Shortcut(Action),
     MyName,
@@ -155,6 +165,10 @@ enum Hit {
     PaletteItem(usize),
     Setup(usize),
     Speaker(usize),
+    /// A request in the agent's activity.
+    Activity(usize),
+    /// The agent's on/off line.
+    AgentToggle,
 }
 
 /// A step of first-run setup, shown on Now until all are done.
@@ -221,6 +235,16 @@ pub(crate) struct App {
     alert_seen: Option<Instant>,
     /// Quit was chosen from the palette.
     quit: bool,
+    // agent
+    agent: Option<Arc<crate::agent::Switch>>,
+    agent_starting: bool,
+    agent_brain: Option<String>,
+    activity: Vec<crate::agent::activity::Request>,
+    activity_seen: Option<std::time::SystemTime>,
+    activity_checked: Instant,
+    activity_filter: String,
+    activity_state: ListState,
+    activity_scroll: u16,
 }
 
 /// What the UI shares with the parts of whisp running underneath it.
@@ -229,6 +253,8 @@ pub struct Parts {
     pub llm: Arc<dyn Provider>,
     pub shortcuts: Arc<Shortcuts>,
     pub manual: Arc<Manual>,
+    /// The voice agent's switch (none in tests).
+    pub agent: Option<Arc<crate::agent::Switch>>,
 }
 
 pub fn run(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, quit: Arc<AtomicBool>) -> Result<()> {
@@ -238,6 +264,7 @@ pub fn run(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, quit: Arc<
     app.load_models();
     app.reload_notes();
     app.refresh_summary();
+    app.find_brain();
     if app.cfg.meeting.my_name == "Me" {
         app.notify_tone("Welcome to whisp. The checklist on Now walks you through setup.", Tone::Info);
     }
@@ -298,6 +325,15 @@ impl App {
             voices: Voices::load(),
             alert_seen: None,
             quit: false,
+            agent: parts.agent,
+            agent_starting: false,
+            agent_brain: None,
+            activity: Vec::new(),
+            activity_seen: None,
+            activity_checked: Instant::now() - Duration::from_secs(60),
+            activity_filter: String::new(),
+            activity_state: ListState::default(),
+            activity_scroll: 0,
         }
     }
 
@@ -310,6 +346,15 @@ impl App {
             || self.models_loading
             || matches!(self.name_test, NameTest::Listening(_))
             || self.screen == Screen::Now
+            || self.agent_starting
+    }
+
+    /// Works out which brain the agent uses (it looks for Claude Code), off the screen's thread.
+    fn find_brain(&mut self) {
+        let (cfg, tx) = (self.cfg.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::AgentBrain(crate::agent::brain_label(&cfg)));
+        });
     }
 
     fn event_loop(&mut self, terminal: &mut DefaultTerminal, rx: &Receiver<Msg>, quit: &AtomicBool) -> Result<()> {
@@ -423,6 +468,8 @@ impl App {
                     None => self.notify("Kept the old shortcut"),
                 }
             }
+            Msg::AgentStarted(r) => self.agent_started(r),
+            Msg::AgentBrain(b) => self.agent_brain = Some(short_brain(&b)),
             Msg::NameHeard(r) => match r {
                 Ok(heard) => {
                     let names = mention::names(&self.cfg.meeting.my_name, &self.cfg.meeting.name_heard_as);
@@ -520,12 +567,13 @@ impl App {
                 return Ok(false);
             }
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
-            KeyCode::Char(c @ '1'..='5') => self.go(Screen::ALL[c as usize - '1' as usize]),
+            KeyCode::Char(c @ '1'..='6') => self.go(Screen::ALL[c as usize - '1' as usize]),
             KeyCode::Char('m') if self.screen != Screen::Settings || self.section != Section::Models => self.toggle_meeting(),
             _ => match self.screen {
                 Screen::Now => self.now_key(key),
                 Screen::History => self.history_key(key),
                 Screen::Notes => self.notes_key(key, terminal)?,
+                Screen::Agent => self.agent_key(key),
                 Screen::Insights => self.insights_key(key),
                 Screen::Settings => self.settings_key(key),
             },
@@ -537,6 +585,9 @@ impl App {
         self.screen = screen;
         if screen == Screen::Insights {
             self.refresh_summary();
+        }
+        if screen == Screen::Agent {
+            self.refresh_activity(true);
         }
     }
 
@@ -573,6 +624,8 @@ impl App {
                     self.model_filter.clear();
                 } else if self.input == Input::NoteFilter {
                     self.note_filter.clear();
+                } else if self.input == Input::ActivityFilter {
+                    self.activity_filter.clear();
                 }
                 self.input = Input::None;
                 self.buffer.clear();
@@ -622,8 +675,16 @@ impl App {
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => self.active_text().clear(),
             KeyCode::Char(c) => self.active_text().push(c),
-            KeyCode::Down | KeyCode::Up if matches!(self.input, Input::ModelFilter | Input::NoteFilter) => {
+            KeyCode::Down | KeyCode::Up if matches!(self.input, Input::ModelFilter | Input::NoteFilter | Input::ActivityFilter) => {
                 // Arrows leave the filter and move in the list.
+                let d = if key.code == KeyCode::Down { 1 } else { -1 };
+                if self.input == Input::ActivityFilter {
+                    self.input = Input::None;
+                    let len = self.visible_requests().len();
+                    move_sel(&mut self.activity_state, len, d);
+                    self.activity_scroll = 0;
+                    return;
+                }
                 self.input = Input::None;
                 if self.screen == Screen::Notes {
                     let len = self.visible_notes().len();
@@ -642,6 +703,10 @@ impl App {
                 self.notes_state.select(Some(0));
                 self.scroll = 0;
             }
+            Input::ActivityFilter => {
+                self.activity_state.select(Some(0));
+                self.activity_scroll = 0;
+            }
             _ => {}
         }
     }
@@ -650,6 +715,7 @@ impl App {
         match self.input {
             Input::ModelFilter => &mut self.model_filter,
             Input::NoteFilter => &mut self.note_filter,
+            Input::ActivityFilter => &mut self.activity_filter,
             _ => &mut self.buffer,
         }
     }
@@ -880,7 +946,7 @@ impl App {
     // ---------- mouse ----------
 
     fn on_mouse(&mut self, m: MouseEvent) {
-        if self.input != Input::None && !matches!(self.input, Input::ModelFilter | Input::NoteFilter) {
+        if self.input != Input::None && !matches!(self.input, Input::ModelFilter | Input::NoteFilter | Input::ActivityFilter) {
             return;
         }
         let at = (m.column, m.row);
@@ -933,6 +999,11 @@ impl App {
                 self.scroll = 0;
             }
             Hit::History(i) => self.history_sel = i,
+            Hit::Activity(i) => {
+                self.activity_state.select(Some(i));
+                self.activity_scroll = 0;
+            }
+            Hit::AgentToggle => self.toggle_agent(),
             Hit::Range(i) => {
                 self.range = i;
                 self.refresh_summary();
@@ -971,6 +1042,14 @@ impl App {
                 let len = self.visible_notes().len();
                 move_sel(&mut self.notes_state, len, d);
                 self.scroll = 0;
+            }
+            Screen::Agent if over_preview => {
+                self.activity_scroll = if d > 0 { self.activity_scroll.saturating_add(3) } else { self.activity_scroll.saturating_sub(3) };
+            }
+            Screen::Agent => {
+                let len = self.visible_requests().len();
+                move_sel(&mut self.activity_state, len, d);
+                self.activity_scroll = 0;
             }
             Screen::History => {
                 let len = status::snapshot().history.len();
@@ -1174,6 +1253,14 @@ fn heard_name(text: &str) -> String {
 }
 
 /// `global.anthropic.claude-haiku-5-5` → `claude-haiku-5-5`.
+/// "Claude Code at /Users/x/.local/bin/claude (haiku)" → "Claude Code (haiku)".
+fn short_brain(label: &str) -> String {
+    match label.strip_prefix("Claude Code at ").and_then(|rest| rest.rfind(" (").map(|i| &rest[i..])) {
+        Some(model) => format!("Claude Code{model}"),
+        None => label.to_owned(),
+    }
+}
+
 fn short_model(id: &str) -> String {
     id.rsplit('.').next().unwrap_or(id).to_owned()
 }

@@ -56,6 +56,7 @@ impl App {
             Screen::Now => self.draw_now(f, content, &st),
             Screen::History => self.draw_history(f, content, &st),
             Screen::Notes => self.draw_notes(f, content),
+            Screen::Agent => self.draw_agent(f, content),
             Screen::Insights => self.draw_insights(f, content),
             Screen::Settings => self.draw_settings(f, content),
         }
@@ -107,7 +108,7 @@ impl App {
 
     /// Text typed in a dialog of its own (filters are typed in place, speaker names in theirs).
     fn prompt_input(&self) -> bool {
-        !matches!(self.input, Input::None | Input::ModelFilter | Input::NoteFilter | Input::SpeakerName)
+        !matches!(self.input, Input::None | Input::ModelFilter | Input::NoteFilter | Input::ActivityFilter | Input::SpeakerName)
     }
 
     // ---------- frame ----------
@@ -182,6 +183,7 @@ impl App {
             let count = match s {
                 Screen::History if !st.history.is_empty() => st.history.len().to_string(),
                 Screen::Notes if !self.notes.is_empty() => self.notes.len().to_string(),
+                Screen::Agent if self.agent_on() => "on".to_owned(),
                 _ => String::new(),
             };
             let line = Line::from(vec![
@@ -228,10 +230,18 @@ impl App {
             Some(s) => vec![keycap(&key_label(&s)), label(" to talk")],
             None => vec![Span::styled("no shortcut", fg(WARN))],
         };
+        let agent = if self.agent_starting {
+            row(WARN, "Agent starting".to_owned())
+        } else if self.agent_on() {
+            row(OK, "Agent on".to_owned())
+        } else {
+            row(DIM, "Agent off".to_owned())
+        };
         vec![
             Line::from(Span::styled("─".repeat(width as usize), fg(LINE))),
             row(mic_c, mic),
             row(call_c, call),
+            agent,
             Line::from(key),
         ]
     }
@@ -279,6 +289,7 @@ impl App {
         }
         match &self.input {
             Input::None => {}
+            Input::ActivityFilter => return vec![("type", "to search"), ("↑↓", "pick"), ("Enter", "done"), ("Esc", "clear")],
             Input::ModelFilter | Input::NoteFilter => return vec![("type", "to filter"), ("↑↓", "pick"), ("Enter", "done"), ("Esc", "clear")],
             _ => return vec![("Enter", "save"), ("Esc", "cancel"), ("ctrl+u", "clear")],
         }
@@ -304,6 +315,14 @@ impl App {
             }
             Screen::History => vec![("↑↓", "choose"), ("c", "copy"), ("C", "copy as heard"), ("a", "add a word")],
             Screen::Notes => vec![("↑↓", "note"), ("s", "name speakers"), ("space", "scroll"), ("r", "rewrite"), ("o", "open"), ("e", "edit"), ("/", "filter")],
+            Screen::Agent => {
+                let mut v = vec![("o", if self.agent_on() { "switch off" } else { "switch on" })];
+                if self.agent_on() {
+                    v.extend([("space", "talk"), ("Esc", "stop it")]);
+                }
+                v.extend([("/", "search"), ("↑↓", "request"), ("c", "copy")]);
+                v
+            }
             Screen::Insights => vec![("←→", "period")],
             Screen::Settings => {
                 if self.section == Section::Models {
@@ -1498,17 +1517,18 @@ impl App {
     }
 
     fn draw_help(&mut self, f: &mut Frame, area: Rect) {
-        let groups: [(&str, &[(&str, &str)]); 6] = [
-            ("Everywhere", &[("ctrl+k", "commands"), ("1 … 5", "go to a screen"), ("m", "record a meeting"), ("?", "this help"), ("q", "quit")]),
+        let groups: [(&str, &[(&str, &str)]); 7] = [
+            ("Everywhere", &[("ctrl+k", "commands"), ("1 … 6", "go to a screen"), ("m", "record a meeting"), ("?", "this help"), ("q", "quit")]),
             ("Now", &[("Enter", "next setup step"), ("c", "copy the last dictation")]),
             ("History", &[("↑↓", "choose"), ("c", "copy"), ("C", "copy as heard"), ("a", "add a word")]),
+            ("Agent", &[("o", "switch it on or off"), ("space", "talk to it"), ("/", "search what it did"), ("c", "copy a request")]),
             ("Notes", &[("s", "name the speakers"), ("r", "rewrite the summary"), ("space", "scroll"), ("o / e", "open / edit"), ("/", "filter")]),
             ("Settings", &[("Tab", "next section"), ("Enter", "change"), ("x", "remove or turn off"), ("d", "default shortcut")]),
             ("Mouse", &[("click", "anything"), ("wheel", "scroll lists and notes")]),
         ];
-        let inner = Self::dialog(f, area, 78, 20, "Keys", ACCENT);
+        let inner = Self::dialog(f, area, 78, 24, "Keys", ACCENT);
         let [l, r] = Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)]).spacing(2).areas(inner);
-        for (col, half) in [(l, &groups[..3]), (r, &groups[3..])] {
+        for (col, half) in [(l, &groups[..4]), (r, &groups[4..])] {
             let mut lines = Vec::new();
             for (name, keys) in half.iter() {
                 lines.push(Line::from(Span::styled(name.to_uppercase(), bold(DIM))));

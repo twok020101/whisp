@@ -177,6 +177,17 @@ impl Toolbox {
             return ToolOutput::err("stopped by the user");
         }
         let name = name.rsplit("__").next().unwrap_or(name);
+        let out = self.call_tool(name, input);
+        let mut detail = serde_json::to_string(input).unwrap_or_default();
+        if !out.text.is_empty() {
+            detail.push_str("\n→ ");
+            detail.push_str(&out.text);
+        }
+        super::activity::log().add(super::activity::Kind::Step, &super::activity::describe_call(name, input), &detail, out.error);
+        out
+    }
+
+    fn call_tool(&self, name: &str, input: &Value) -> ToolOutput {
         let result = match name {
             "run" => self.run(input),
             "applescript" => self.applescript(input),
@@ -196,13 +207,20 @@ impl Toolbox {
         }
     }
 
+    /// Asks the user yes or no, and keeps the question and the answer in the activity.
+    fn confirm(&self, question: &str) -> bool {
+        let yes = self.front.confirm(question);
+        super::activity::log().add(super::activity::Kind::Asked, question, if yes { "yes" } else { "no" }, false);
+        yes
+    }
+
     /// Applies the policy to something about to happen. `Ok(())` means go ahead.
     fn allow(&self, verdict: Verdict) -> Result<()> {
         match verdict {
             Verdict::Allow => Ok(()),
             Verdict::Deny(why) => bail!("Not allowed: {why}. This is a fixed safety rule; tell the user, and do not look for another way to do it."),
             Verdict::Ask(what) => {
-                if self.front.confirm(&what) {
+                if self.confirm(&what) {
                     Ok(())
                 } else {
                     bail!("The user did not say yes to: {what}. It was not done.")
@@ -336,7 +354,7 @@ impl Toolbox {
             bail!("the plan has no steps");
         }
         self.front.acting(&format!("Working in {app}"));
-        let confirm = |q: &str| self.front.confirm(q);
+        let confirm = |q: &str| self.confirm(q);
         let report = uiplan::run(self.screen.as_ref(), &self.policy, &app, &steps, &confirm, &self.cancel);
         Ok(ToolOutput { text: report.text, image: None, error: !report.done })
     }

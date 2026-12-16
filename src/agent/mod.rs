@@ -11,6 +11,7 @@
 //! when it waits it holds no model and no Claude Code process: only the key listener (and the
 //! small wake word model, if that is on).
 
+pub mod activity;
 pub mod appmap;
 pub mod brain;
 pub mod claude_code;
@@ -28,7 +29,7 @@ pub mod wake;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -39,6 +40,7 @@ use crate::config::{self, Config};
 use crate::dictation::{Action, Gesture};
 use crate::live::{display_level, Heard, Pause};
 use crate::platform::{self, KeyEvent};
+use crate::shortcut::{self as keys, Shortcuts};
 use crate::stt::{self, Options, Transcriber};
 use crate::{dictionary, overlay};
 
@@ -362,7 +364,12 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
         }
     };
     let input = format!("{}{text}", core.context());
+    activity::log().begin("typed", text);
     let result = core.turn(&input, &mut out, cancel);
+    match &result {
+        Ok(said) => activity::log().add(activity::Kind::Answer, said, "", false),
+        Err(e) => activity::log().add(activity::Kind::Failed, &format!("{e:#}"), "", true),
+    }
     println!();
     if let Some(s) = speaker {
         if let Some(rest) = splitter.finish() {
@@ -392,6 +399,10 @@ enum Event {
     /// The request with this id is over; listen for a reply when true.
     Done(u64, bool),
     Tick,
+    /// Listen for a request now, hands-free (from whisp's window).
+    Listen,
+    /// Switch the agent off.
+    Stop,
 }
 
 /// The running voice agent, for the shortcut thread to talk to.
@@ -407,6 +418,99 @@ impl Handle {
 
     pub fn escape(&self) {
         let _ = self.tx.send(Event::Escape);
+    }
+
+    pub fn listen(&self) {
+        let _ = self.tx.send(Event::Listen);
+    }
+
+    pub fn stop(&self) {
+        let _ = self.tx.send(Event::Stop);
+    }
+}
+
+/// The agent as the rest of whisp sees it: on or off, switched from whisp's window without a
+/// restart. The shortcut thread passes keys through it.
+pub struct Switch {
+    stt: Arc<Transcriber>,
+    rt: &'static Runtime,
+    shortcuts: Arc<Shortcuts>,
+    handle: Mutex<Option<Handle>>,
+}
+
+impl Switch {
+    pub fn new(stt: Arc<Transcriber>, rt: &'static Runtime, shortcuts: Arc<Shortcuts>) -> Arc<Self> {
+        Arc::new(Self { stt, rt, shortcuts, handle: Mutex::new(None) })
+    }
+
+    fn handle(&self) -> std::sync::MutexGuard<'_, Option<Handle>> {
+        self.handle.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn on(&self) -> bool {
+        self.handle().is_some()
+    }
+
+    /// Starts the agent with these settings, and its shortcut. A shortcut that cannot be used
+    /// comes back as a problem; the agent runs anyway (the wake word and whisp's window reach it).
+    pub fn start(&self, cfg: Arc<Config>) -> Result<Option<String>> {
+        let mut handle = self.handle();
+        if handle.is_some() {
+            return Ok(None);
+        }
+        let problem = if self.shortcuts.get(keys::Action::Agent).is_some() {
+            None
+        } else {
+            match cfg.agent.hotkey.trim() {
+                "" | "off" | "none" => None,
+                t => keys::Shortcut::parse(t)
+                    .and_then(|s| self.shortcuts.set(keys::Action::Agent, Some(s)))
+                    .err()
+                    .map(|e| format!("agent shortcut off: {e:#}")),
+            }
+        };
+        match start(cfg, self.stt.clone(), self.rt) {
+            Ok(h) => {
+                *handle = Some(h);
+                Ok(problem)
+            }
+            Err(e) => {
+                let _ = self.shortcuts.set(keys::Action::Agent, None);
+                Err(e)
+            }
+        }
+    }
+
+    /// Stops whatever it is doing and switches it off: the microphone, the wake word and any
+    /// Claude Code process close. Background tasks it started keep running.
+    pub fn stop(&self) {
+        if let Some(h) = self.handle().take() {
+            h.stop();
+        }
+        let _ = self.shortcuts.set(keys::Action::Agent, None);
+    }
+
+    pub fn key(&self, event: KeyEvent) {
+        if let Some(h) = self.handle().as_ref() {
+            h.key(event);
+        }
+    }
+
+    pub fn escape(&self) {
+        if let Some(h) = self.handle().as_ref() {
+            h.escape();
+        }
+    }
+
+    /// Starts listening for a request, as if the key were tapped. False when the agent is off.
+    pub fn listen(&self) -> bool {
+        match self.handle().as_ref() {
+            Some(h) => {
+                h.listen();
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -440,6 +544,19 @@ enum Kind {
     Wake,
     /// Listening for a reply after an answer: ends on a pause, or quietly when nothing is said.
     FollowUp,
+    /// Started from whisp's window: ends on a pause.
+    App,
+}
+
+impl Kind {
+    fn source(self) -> &'static str {
+        match self {
+            Kind::Key => "key",
+            Kind::Wake => "wake word",
+            Kind::FollowUp => "follow-up",
+            Kind::App => "whisp window",
+        }
+    }
 }
 
 struct Recording {
@@ -532,12 +649,14 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     let wake = if cfg.agent.wake_word { start_wake(&cfg, busy.clone(), tx.clone()) } else { None };
     // Rescan the apps in the background once a day, so new installs are known.
     {
-        let core = core.clone();
+        // Weak: once the agent is switched off this lets go of it.
+        let core: Weak<Core> = Arc::downgrade(&core);
         std::thread::Builder::new().name("whisp-agent-apps".into()).spawn(move || {
             let home = dirs::home_dir().unwrap_or_default();
             let file = dir().join("app-map.json");
             loop {
                 std::thread::sleep(Duration::from_secs(6 * 3_600));
+                let Some(core) = core.upgrade() else { break };
                 let map = appmap::AppMap::load_or_scan(&file, &home);
                 *core.tools.apps.write().unwrap_or_else(|e| e.into_inner()) = map;
             }
@@ -628,10 +747,36 @@ impl Session {
                     }
                 }
                 Event::Tick => self.tick(),
+                Event::Listen => {
+                    if self.recording.is_none() {
+                        self.speaker.stop();
+                        self.start_recording(Kind::App, None);
+                    }
+                }
+                Event::Stop => {
+                    self.shut_down();
+                    return;
+                }
             }
             let busy = self.recording.is_some() || self.working.is_some() || self.speaker.speaking() || self.quiet.load(Ordering::Relaxed);
             self.busy.store(busy, Ordering::Relaxed);
         }
+    }
+
+    /// Switched off: stop listening, talking and working, and close Claude Code.
+    fn shut_down(&mut self) {
+        self.recording = None;
+        self.speaker.stop();
+        if let Some(w) = self.working.take() {
+            w.cancel.store(true, Ordering::Relaxed);
+        }
+        self.current.store(0, Ordering::SeqCst);
+        self._wake = None;
+        self.busy.store(false, Ordering::Relaxed);
+        overlay::hide();
+        let core = self.core.clone();
+        std::thread::spawn(move || core.brain.lock().unwrap_or_else(|e| e.into_inner()).shutdown());
+        log::info!("agent off");
     }
 
     fn next_id(&self) -> u64 {
@@ -682,6 +827,9 @@ impl Session {
             return;
         }
         log::info!("agent stopped");
+        if self.working.is_some() {
+            activity::log().add(activity::Kind::Failed, "Stopped by you", "", false);
+        }
         self.recording = None;
         self.gesture = Gesture::default();
         self.speaker.stop();
@@ -703,7 +851,7 @@ impl Session {
                 }
             },
         };
-        if kind == Kind::Key && self.cfg.dictation.sounds {
+        if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Tink");
         }
         let id = self.next_id();
@@ -735,7 +883,7 @@ impl Session {
         let kind = rec.kind;
         let Recording { source, _meter, .. } = rec;
         drop(_meter);
-        if kind == Kind::Key && self.cfg.dictation.sounds {
+        if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Pop");
         }
         let audio = source.finish();
@@ -869,6 +1017,7 @@ impl Worker {
     fn run(self, input: Input) {
         let listen = self.handle(input).unwrap_or_else(|e| {
             log::error!("agent: {e:#}");
+            activity::log().add(activity::Kind::Failed, &format!("{e:#}"), "", true);
             let short = format!("{e}").lines().next().unwrap_or("").chars().take(140).collect::<String>();
             self.say_now(&format!("Sorry, that didn't work. {short}"));
             false
@@ -929,13 +1078,16 @@ impl Worker {
                 } else {
                     heard
                 };
+                if !heard.trim().is_empty() {
+                    activity::log().begin(kind.source(), &heard);
+                }
                 if heard.trim().is_empty() {
                     if kind == Kind::Wake {
                         // Just the name: answer, and listen.
                         self.say_now("Yes?");
                         return Ok(true);
                     }
-                    if kind == Kind::Key {
+                    if matches!(kind, Kind::Key | Kind::App) {
                         self.show(overlay::Phase::Failed, "No speech heard");
                         std::thread::sleep(Duration::from_millis(1_200));
                     }
@@ -944,13 +1096,16 @@ impl Worker {
                 }
                 format!("{}<heard>{heard}</heard>", self.core.context())
             }
-            Input::Note(note) => format!(
+            Input::Note(note) => {
+                activity::log().begin("background", &note.text);
+                format!(
                 "{}<background>{}</background>\nThis came from a background task, not from the user. Tell them in one short sentence, \
                  with the address if a server is up, and the error in a few words if something failed. Do not act unless it is \
                  clearly needed.",
                 self.core.context(),
                 note.text
-            ),
+            )
+            }
         };
         if !self.still_wanted() {
             return Ok(false);
@@ -974,6 +1129,7 @@ impl Worker {
             self.show(overlay::Phase::Speaking, &shown.replace('\n', " "));
         };
         let said = self.core.turn(&request, &mut out, &self.cancel)?;
+        activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
         if let Some(rest) = splitter.finish() {
             if speak {
                 self.speaker.say(&speech::speakable(&rest));
@@ -995,12 +1151,28 @@ impl Worker {
     }
 }
 
+/// Which brain the agent uses with these settings, in a few words.
+pub fn brain_label(cfg: &Config) -> String {
+    let a = &cfg.agent;
+    match a.brain.trim().to_lowercase().as_str() {
+        "bedrock" => format!("Bedrock {}", a.model),
+        other => match claude_code::find_exe() {
+            Some(_) if other == "auto" && crate::llm::bedrock_configured(&cfg.llm) => {
+                format!("Bedrock {} (this Mac has the AWS profile \"{}\")", a.model, cfg.llm.aws_profile)
+            }
+            Some(exe) => format!("Claude Code at {} ({})", exe.display(), a.claude_code_model),
+            None if other == "auto" => format!("Bedrock {} (Claude Code not found)", a.model),
+            None => "Claude Code (not installed!)".into(),
+        },
+    }
+}
+
 /// `whisp agent on|off|status`.
 pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<()> {
     match what {
         "on" | "off" => {
             let path = config::save_setting(config_file, "agent", "enabled", if what == "on" { "true" } else { "false" })?;
-            println!("agent {what} (saved in {}). Restart whisp for it to take effect.", path.display());
+            println!("agent {what} (saved in {}). Restart whisp for it to take effect, or switch it on its Agent screen.", path.display());
             if what == "on" {
                 println!("Hold {} and speak, or tap it and speak hands-free; Escape stops it.", cfg.agent.hotkey);
                 if cfg.agent.wake_word && !wake::installed(&cfg.models.dir) {
@@ -1013,18 +1185,7 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
             let a = &cfg.agent;
             println!("agent      {}", if a.enabled { "on" } else { "off (whisp agent on)" });
             println!("key        {} (hold to talk, tap for hands-free, Escape stops)", a.hotkey);
-            let brain = match a.brain.trim().to_lowercase().as_str() {
-                "bedrock" => format!("Bedrock {}", a.model),
-                other => match claude_code::find_exe() {
-                    Some(_) if other == "auto" && crate::llm::bedrock_configured(&cfg.llm) => {
-                        format!("Bedrock {} (this Mac has the AWS profile \"{}\")", a.model, cfg.llm.aws_profile)
-                    }
-                    Some(exe) => format!("Claude Code at {} ({})", exe.display(), a.claude_code_model),
-                    None if other == "auto" => format!("Bedrock {} (Claude Code not found)", a.model),
-                    None => "Claude Code (not installed!)".into(),
-                },
-            };
-            println!("brain      {brain}");
+            println!("brain      {}", brain_label(cfg));
             println!(
                 "wake word  {}",
                 match (a.wake_word, wake::installed(&cfg.models.dir)) {
