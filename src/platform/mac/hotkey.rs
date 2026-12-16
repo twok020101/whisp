@@ -22,6 +22,20 @@ use crate::shortcut::{self, mods, Action, Modifier, Shortcut, Shortcuts};
 
 extern "C" {
     fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    fn CGEventTapIsEnabled(tap: *mut c_void) -> bool;
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
+}
+
+/// Whether macOS lets this terminal (and so whisp) see key presses: Input Monitoring. With
+/// `ask`, macOS also puts the terminal in that list and shows its prompt the first time.
+pub fn keyboard_allowed(ask: bool) -> bool {
+    unsafe {
+        if CGPreflightListenEventAccess() {
+            return true;
+        }
+        ask && CGRequestListenEventAccess()
+    }
 }
 
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -94,6 +108,13 @@ struct State {
 
 /// Runs the key listener on the current thread until the process exits.
 pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()> {
+    // Without Input Monitoring macOS still makes the tap, but switched off and blind to key
+    // presses, so nothing would ever say why the shortcuts do nothing.
+    if !keyboard_allowed(true) {
+        shortcuts.set_keyboard_blocked(true);
+        return Err(anyhow!(shortcut::keyboard_blocked_help()));
+    }
+    let blocked = shortcuts.clone();
     let state = Mutex::new(State::default());
     let tap = CGEventTap::new(
         CGEventTapLocation::HID,
@@ -142,18 +163,21 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
         },
     )
     .map_err(|_| {
-        anyhow!(
-            "could not watch the keyboard. Allow your terminal app under System Settings → \
-             Privacy & Security → Input Monitoring, then restart it."
-        )
+        blocked.set_keyboard_blocked(true);
+        anyhow!(shortcut::keyboard_blocked_help())
     })?;
-    TAP_PORT.store(tap.mach_port().as_concrete_TypeRef() as *mut c_void, Ordering::Relaxed);
+    let port = tap.mach_port().as_concrete_TypeRef() as *mut c_void;
+    TAP_PORT.store(port, Ordering::Relaxed);
     let source = tap
         .mach_port()
         .create_runloop_source(0)
         .map_err(|_| anyhow!("could not create the keyboard run loop source"))?;
     unsafe { CFRunLoop::get_current().add_source(&source, kCFRunLoopCommonModes) };
     tap.enable();
+    if !unsafe { CGEventTapIsEnabled(port) } {
+        blocked.set_keyboard_blocked(true);
+        return Err(anyhow!(shortcut::keyboard_blocked_help()));
+    }
     CFRunLoop::run_current();
     Ok(())
 }

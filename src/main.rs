@@ -580,6 +580,11 @@ fn doctor(cfg: &Config) -> Result<()> {
     } else {
         println!("  agent off (`whisp agent on` to try it)");
     }
-    println!("  Input Monitoring (shortcuts) and System Audio Recording (Teams audio) are checked when used.");
+    if platform::keyboard_allowed(false) {
+        println!("✓ input monitoring (shortcuts)");
+    } else {
+        println!("✗ {}", shortcut::keyboard_blocked_help());
+    }
+    println!("  System Audio Recording (Teams audio) is checked when used.");
     Ok(())
 }

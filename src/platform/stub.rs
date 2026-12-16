@@ -15,6 +15,10 @@ pub fn listen_shortcuts(_shortcuts: Arc<crate::shortcut::Shortcuts>, _tx: Sender
     bail!(ONLY_MAC)
 }
 
+pub fn keyboard_allowed(_ask: bool) -> bool {
+    false
+}
+
 pub fn paste_text(_text: &str) -> Result<()> {
     bail!(ONLY_MAC)
 }

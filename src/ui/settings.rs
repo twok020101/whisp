@@ -215,7 +215,9 @@ impl App {
         match self.section {
             Section::General => {
                 let shortcut_row = |a: Action, help: &str| {
-                    let value = if self.capturing == Some(a) {
+                    let value = if self.shortcuts.keyboard_blocked() {
+                        vec![Span::styled("can't see the keyboard", theme::bold(WARN)), theme::label("   allow your terminal under Input Monitoring")]
+                    } else if self.capturing == Some(a) {
                         vec![Span::styled("● press the new shortcut now…", theme::bold(WARN))]
                     } else {
                         match self.shortcuts.get(a) {
@@ -778,6 +780,11 @@ impl App {
 
     /// Waits for the user to press a new shortcut (the key listener catches it).
     pub(super) fn capture_shortcut(&mut self, action: Action) {
+        // Recording a key goes through the same keyboard watch, so it could never finish.
+        if self.shortcuts.keyboard_blocked() {
+            self.notify_tone(crate::shortcut::keyboard_blocked_help(), Tone::Bad);
+            return;
+        }
         self.capturing = Some(action);
         let tx = self.tx.clone();
         self.shortcuts.start_capture(move |pressed| {

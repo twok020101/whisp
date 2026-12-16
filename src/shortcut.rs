@@ -7,6 +7,7 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))] // the key listener using these is macOS-only
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use anyhow::{bail, Result};
@@ -224,6 +225,24 @@ pub struct Shortcuts {
     /// Set while the UI waits for the user to press a new shortcut: the next shortcut-like key
     /// goes here (None for Escape) instead of starting anything.
     capture: Mutex<Option<CaptureFn>>,
+    /// Set when macOS gives whisp no key presses (the terminal lacks Input Monitoring).
+    keyboard_blocked: AtomicBool,
+}
+
+/// What to do when macOS gives whisp no key presses. Names the terminal when it can tell.
+pub fn keyboard_blocked_help() -> String {
+    let app = match std::env::var("TERM_PROGRAM").as_deref() {
+        Ok("WarpTerminal") => "Warp",
+        Ok("Apple_Terminal") => "Terminal",
+        Ok("iTerm.app") => "iTerm",
+        Ok("ghostty") => "Ghostty",
+        Ok("vscode") => "your editor (VS Code or Cursor)",
+        _ => "your terminal app",
+    };
+    format!(
+        "whisp can't see the keyboard, so shortcuts do nothing. Turn on {app} under System Settings → \
+         Privacy & Security → Input Monitoring, then quit it (Cmd+Q) and open it again"
+    )
 }
 
 impl Shortcuts {
@@ -243,7 +262,7 @@ impl Shortcuts {
         };
         let d = read(dictation, "dictation");
         let m = read(meeting, "meeting");
-        (Self { dictation: RwLock::new(d), meeting: RwLock::new(m), agent: RwLock::new(None), capture: Mutex::new(None) }, problems)
+        (Self { dictation: RwLock::new(d), meeting: RwLock::new(m), agent: RwLock::new(None), capture: Mutex::new(None), keyboard_blocked: AtomicBool::new(false) }, problems)
     }
 
     /// Adds the agent's shortcut from the config (off when the agent is, or when it is taken).
@@ -288,6 +307,15 @@ impl Shortcuts {
 
     pub fn cancel_capture(&self) {
         self.capture.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+
+    /// Whether macOS refuses whisp the keyboard (set by the key listener).
+    pub fn keyboard_blocked(&self) -> bool {
+        self.keyboard_blocked.load(Ordering::Relaxed)
+    }
+
+    pub fn set_keyboard_blocked(&self, blocked: bool) {
+        self.keyboard_blocked.store(blocked, Ordering::Relaxed);
     }
 
     pub fn capturing(&self) -> bool {
