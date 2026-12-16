@@ -516,6 +516,7 @@ fn automation_hint(error: &str) -> &'static str {
 }
 
 /// A screen for systems without one (and for `whisp ask` before Accessibility is granted).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct NoScreen;
 
 impl Screen for NoScreen {
