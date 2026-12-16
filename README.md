@@ -82,6 +82,7 @@ is missing.
 | `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
 | `whisp ask "what's running?" [--say]` | One request to the agent from the terminal |
 | `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
+| `whisp look Notes [--menus] [--status] [--find text]` | Show an app the way the agent reads it (its window as text) |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when

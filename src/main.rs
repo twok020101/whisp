@@ -131,6 +131,20 @@ enum Command {
     },
     /// Read the installed apps, command-line tools and Shortcuts again (the agent's app map).
     ProbeApps,
+    /// Show an app the way the agent reads it: its window as text, element by element.
+    Look {
+        /// The app's name, e.g. "Notes" or "GlobalProtect".
+        app: String,
+        /// Its menus (File, Edit…) instead of its windows.
+        #[arg(long)]
+        menus: bool,
+        /// Its icon at the right of the menu bar instead of its windows (VPN clients, sync tools).
+        #[arg(long)]
+        status: bool,
+        /// Only elements with these words in their title, value or identifier.
+        #[arg(long, default_value = "")]
+        find: String,
+    },
     /// Run whisp in the background, without a terminal (dictation, meetings, agent).
     Start,
     /// Stop whisp running in the background.
@@ -278,6 +292,22 @@ fn real_main(cli: Cli) -> Result<()> {
             map.save(&file);
             println!("{}", map.render());
             println!("\nsaved to {}", file.display());
+            Ok(())
+        }
+        Command::Look { app, menus, status, find } => {
+            use agent::uiplan::{render, Find, Scope};
+            let scope = if status {
+                Scope::Status
+            } else if menus {
+                Scope::Menubar
+            } else {
+                Scope::Window
+            };
+            let started = std::time::Instant::now();
+            let nodes = platform::screen().snapshot(&app, scope)?;
+            let took = started.elapsed();
+            println!("{}", render(&nodes, &Find { contains: find, ..Default::default() }, 400));
+            println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }
         Command::Start => background::start(cli.config.as_deref()),

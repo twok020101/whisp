@@ -443,6 +443,27 @@ mod tests {
         assert_eq!(back, "ab😀cd");
     }
 
+    /// Drives a real app by hand: WHISP_LIVE_APP names it, WHISP_LIVE_PRESS lists button titles
+    /// ("1;Add;2;Equals"). Presses each, then prints what the window shows. Needs Accessibility.
+    #[test]
+    #[ignore]
+    fn live_press() {
+        use crate::agent::uiplan::{render, Find};
+        let (Ok(app), Ok(press)) = (std::env::var("WHISP_LIVE_APP"), std::env::var("WHISP_LIVE_PRESS")) else { return };
+        let screen = MacScreen::default();
+        for title in press.split(';').filter(|t| !t.is_empty()) {
+            let nodes = screen.snapshot(&app, Scope::Window).unwrap();
+            let find = Find { role: "Button".into(), title: title.into(), ..Default::default() };
+            let node = nodes.iter().find(|n| find.fits(n)).unwrap_or_else(|| panic!("no button \"{title}\""));
+            let started = Instant::now();
+            screen.perform(&app, node.id, &Act::Press).unwrap();
+            println!("LIVE pressed {title} in {} ms", started.elapsed().as_millis());
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let nodes = screen.snapshot(&app, Scope::Window).unwrap();
+        println!("LIVE window now:\n{}", render(&nodes, &Find::default(), 200));
+    }
+
     #[test]
     fn names_match_loosely() {
         assert!(same_app("Notes", "notes.app"));

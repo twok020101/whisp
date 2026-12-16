@@ -1011,9 +1011,12 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
                 Mode::Never => "never (the never-list still holds)",
                 Mode::Risky => "before sending, deleting, installing, pushing and the like",
             });
-            let front = crate::platform::screen().frontmost().unwrap_or_else(|e| format!("unknown ({e})"));
+            let front = match crate::platform::screen().frontmost() {
+                Ok(app) => format!("{app} is in front"),
+                Err(e) => format!("cannot tell which app is in front ({e})"),
+            };
             println!(
-                "apps       {} is in front; {}",
+                "apps       {}; {}",
                 front,
                 if crate::platform::accessibility_trusted(false) {
                     "it may read and press apps"
