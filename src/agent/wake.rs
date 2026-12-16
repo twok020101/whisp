@@ -128,7 +128,10 @@ fn tuning() -> (f32, f32) {
     if let Some(t) = TUNE.with(|t| t.get()) {
         return t;
     }
-    (1.5, 0.25)
+    // Measured on the microphone's own 48 kHz audio fed straight to the model (sherpa filters
+    // it down): 8 of 12 test phrases woke it here against 6 at 1.5/0.25. A false wake costs one
+    // short Whisper check.
+    (2.0, 0.15)
 }
 
 /// The keyword model with one stream of audio going through it.
@@ -174,6 +177,7 @@ impl Spotter {
     }
 
     /// Takes more audio (16 kHz). The word that was heard, if one was.
+    #[cfg(test)]
     pub fn feed(&mut self, samples: &[f32]) -> Option<String> {
         self.feed_at(WHISPER_RATE, samples)
     }
@@ -334,7 +338,7 @@ pub fn start(models_dir: &Path, phrases: &[String], mic: &str, busy: Arc<AtomicB
                     let from = if open { before } else { before.saturating_sub((rate as f32 * LEAD_IN) as usize) };
                     let piece: Vec<f32> = ring.iter().skip(from).copied().collect();
                     open = true;
-                    if let Some(word) = spotter.feed(&audio::resample(&piece, rate, WHISPER_RATE)) {
+                    if let Some(word) = spotter.feed_at(rate, &piece) {
                         log::info!("wake word heard ({word})");
                         let buffer = SharedBuffer::new(rate);
                         buffer.push(&ring.iter().copied().collect::<Vec<f32>>());
@@ -417,8 +421,8 @@ mod tests {
         let (list, skipped) = v.keywords(&["wisp".into(), "Wisp".into(), "hey wisp".into(), "größe".into()]);
         let lines: Vec<&str> = list.lines().collect();
         assert_eq!(lines.len(), 2, "{list}");
-        assert_eq!(lines[0], "▁W IS P :1.5 #0.25 @wisp");
-        assert_eq!(lines[1], "▁HE Y ▁W IS P :1.5 #0.25 @hey_wisp");
+        assert_eq!(lines[0], "▁W IS P :2 #0.15 @wisp");
+        assert_eq!(lines[1], "▁HE Y ▁W IS P :2 #0.15 @hey_wisp");
         assert_eq!(skipped, vec!["größe".to_owned()]);
     }
 

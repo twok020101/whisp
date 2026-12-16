@@ -266,6 +266,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
     let end = Instant::now() + Duration::from_secs(SECS);
     let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
+    let mut recorded: Vec<f32> = Vec::new();
     let mut heard_any = false;
     while Instant::now() < end {
         match heard_rx.recv_timeout(Duration::from_millis(100)) {
@@ -288,13 +289,15 @@ fn wake_test(cfg: &Config) -> Result<()> {
                     Some(rest) => println!("    → whisp would act on: \"{rest}\""),
                     None => println!("    ✗ that doesn't start with the wake word, so whisp ignores it"),
                 }
-                meter.drain();
+                recorded.extend(meter.drain());
                 tick = Instant::now();
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the wake word listener stopped"),
         }
-        peak = peak.max(crate::audio::rms(&meter.drain()));
+        let fresh = meter.drain();
+        peak = peak.max(crate::audio::rms(&fresh));
+        recorded.extend(fresh);
         if tick.elapsed() >= Duration::from_secs(1) {
             second += 1;
             let bar = "▮".repeat(((peak * 400.0) as usize).min(30));
@@ -302,6 +305,10 @@ fn wake_test(cfg: &Config) -> Result<()> {
             peak = 0.0;
             tick = Instant::now();
         }
+    }
+    let file = dir().join("wake-test.wav");
+    if crate::audio::save_wav(&file, meter.rate, &recorded).is_ok() {
+        println!("\nThe recording is at {} (it stays on this Mac).", file.display());
     }
     if !heard_any {
         println!("\nThe keyword model never heard the word. If the level stayed under 0.004 while you spoke, the microphone above is not the one you talk into.");

@@ -216,6 +216,28 @@ pub fn rms(samples: &[f32]) -> f32 {
     (samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32).sqrt()
 }
 
+/// Writes mono audio at `rate` as a 16-bit WAV file.
+pub fn save_wav(path: &Path, rate: u32, samples: &[f32]) -> Result<()> {
+    let data = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&rate.to_le_bytes());
+    out.extend_from_slice(&(rate * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data.to_le_bytes());
+    for x in samples {
+        out.extend_from_slice(&((x.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes());
+    }
+    std::fs::write(path, out).with_context(|| format!("writing {}", path.display()))
+}
+
 /// Writes 16 kHz mono audio as a 16-bit WAV file (tests).
 #[cfg(test)]
 pub fn write_wav(path: &Path, samples: &[f32]) -> Result<()> {
@@ -321,6 +343,17 @@ mod tests {
         assert_eq!(back.len(), tone.len());
         assert!((back[1234] - tone[1234]).abs() < 1e-3);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn save_wav_reads_back() {
+        let path = std::env::temp_dir().join("whisp-save-wav-test.wav");
+        save_wav(&path, 48_000, &[0.0, 0.5, -0.5, 1.0]).unwrap();
+        let mut r = hound::WavReader::open(&path).unwrap();
+        assert_eq!(r.spec().sample_rate, 48_000);
+        let got: Vec<i16> = r.samples::<i16>().map(|x| x.unwrap()).collect();
+        assert_eq!(got, vec![0, 16_383, -16_383, 32_767]);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
