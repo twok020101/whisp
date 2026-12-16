@@ -185,8 +185,10 @@ pub fn is_called(text: &str, phrases: &[String]) -> bool {
             names.push(format!("{lead}{extra}"));
         }
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
-    (1..=words.len().min(2)).any(|take| names.contains(&squash(&words[..take].join(""))))
+    sentence_starts(text).into_iter().any(|from| {
+        let words: Vec<&str> = text[from..].split_whitespace().collect();
+        (1..=words.len().min(2)).any(|take| names.contains(&squash(&words[..take].join(""))))
+    })
 }
 
 /// Asks the checker whether this sentence start (at `rate`) begins with the name.
@@ -303,16 +305,32 @@ pub fn strip(text: &str, phrases: &[String]) -> Option<String> {
         names.push(format!("okay{extra}"));
     }
     names.sort_by_key(|n| std::cmp::Reverse(n.len()));
-    let words: Vec<&str> = text.split_whitespace().collect();
-    // The word is within the first three words; try the longest stretch first.
-    for take in (1..=words.len().min(3)).rev() {
-        let front = squash(&words[..take].join(""));
-        if names.contains(&front) {
-            let rest = words[take..].join(" ");
-            return Some(rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned());
+    for from in sentence_starts(text) {
+        let words: Vec<&str> = text[from..].split_whitespace().collect();
+        // The word is within the sentence's first three words; try the longest stretch first.
+        for take in (1..=words.len().min(3)).rev() {
+            let front = squash(&words[..take].join(""));
+            if names.contains(&front) {
+                let rest = words[take..].join(" ");
+                return Some(rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned());
+            }
         }
     }
     None
+}
+
+/// Where each sentence in `text` starts (byte offsets): the start, and after each ". ", "? ",
+/// "! ". The name often comes right after something else said ("What time is it? Hey Wisp").
+fn sentence_starts(text: &str) -> Vec<usize> {
+    let mut starts = vec![0];
+    let mut after_end = false;
+    for (i, c) in text.char_indices() {
+        if after_end && c.is_whitespace() {
+            starts.push(i);
+        }
+        after_end = matches!(c, '.' | '?' | '!');
+    }
+    starts
 }
 
 #[cfg(test)]
@@ -362,12 +380,13 @@ mod tests {
         assert_eq!(strip("I'll whisper it to you later.", &words), None);
         assert_eq!(strip("A wasp flew past the window.", &words), None);
         assert_eq!(strip("So whisp handles it", &words), None, "the name in the middle of talk is not a request");
+        assert_eq!(strip("What time is it? Hey Wisp, open notes.", &words).as_deref(), Some("open notes."), "a new sentence may start with it");
     }
 
     #[test]
     fn only_the_name_at_the_start_counts_as_a_call() {
         let words = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
-        for yes in ["Hey Wisp. What time is it?", "Hey, Whisp!", "Wisp, open notes", "Okay wisp play music", "hey wisp's"] {
+        for yes in ["Hey Wisp. What time is it?", "Hey, Whisp!", "Wisp, open notes", "Okay wisp play music", "hey wisp's", "What time is it? Hey Wisp."] {
             assert!(is_called(yes, &words), "{yes}");
         }
         for no in ["West Bengal is far.", "Whisper it to me", "A wasp flew in", "Avis, can you set an alarm?", "So wisp handles it", ""] {
