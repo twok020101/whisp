@@ -32,7 +32,12 @@ pub struct AppAudioTap {
 }
 
 impl AppAudioTap {
+    #[allow(dead_code)]
     pub fn start(_process_objects: &[u32]) -> Result<Self> {
+        bail!(ONLY_MAC)
+    }
+
+    pub fn start_all() -> Result<Self> {
         bail!(ONLY_MAC)
     }
 }
@@ -52,3 +57,7 @@ pub fn accessibility_trusted(_prompt: bool) -> bool {
 }
 
 pub fn show_alert(_title: &str, _body: &str) {}
+
+pub fn teams_call_window() -> Option<bool> {
+    None
+}

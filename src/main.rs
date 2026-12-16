@@ -28,6 +28,7 @@ mod transcript;
 mod update;
 mod ui;
 mod voices;
+mod watch;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

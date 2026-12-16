@@ -19,6 +19,7 @@ use crate::focus::{self, Focus};
 use crate::stt::{self, Options, Piece, Transcriber};
 use crate::diarize::{Diarizer, TrackFile};
 use crate::voices::{self, Voices};
+use crate::watch::{CallWatch, Step};
 use crate::{mention, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
@@ -78,11 +79,13 @@ struct Tracks {
     app: Option<AppAudioTap>,
 }
 
+/// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
+/// Without a calling app (a meeting in the room), only the microphone is recorded.
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
         return None;
     }
-    match AppAudioTap::start(objects) {
+    match AppAudioTap::start_all() {
         Ok(t) => Some(t),
         Err(e) => {
             log::warn!("recording the microphone only; app audio unavailable: {e:#}");
@@ -193,10 +196,11 @@ fn record(
         if let Some(tap) = &tracks.app {
             pending_app.extend(take(&tap.buffer));
         }
-        // Swap the tap if the app's audio processes changed (Teams starts helpers mid-call).
+        // The calling app started using audio after the recording began: record the call now.
         if let Some(objects) = retap.lock().ok().and_then(|mut s| s.take()) {
-            tracks.app = None;
-            tracks.app = open_app_tap(&objects);
+            if tracks.app.is_none() {
+                tracks.app = open_app_tap(&objects);
+            }
         }
         // Keep both tracks on one clock: the shorter one is padded, so a line's time is right.
         let len = pending_mic.len().max(pending_app.len());
@@ -208,12 +212,14 @@ fn record(
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
         }
-        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(90) {
+        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(180) {
             warned_silent = true;
-            log::warn!(
-                "no sound from the app yet. If others are talking, allow your terminal under System \
-                 Settings → Privacy & Security → Screen & System Audio Recording (System Audio only)."
-            );
+            let body = "whisp hears no sound from the call. If others are talking, allow your terminal app \
+                        under System Settings → Privacy & Security → Screen & System Audio Recording, in \
+                        \"System Audio Recording Only\", then restart whisp. Until then only your microphone \
+                        is recorded.";
+            log::warn!("{body}");
+            status::push_alert("No sound from the call".to_owned(), body.to_owned());
         }
 
         let mic_audio = std::mem::take(&mut pending_mic);
@@ -572,6 +578,11 @@ impl Manual {
             std::thread::spawn(move || on_saved(s.stop()));
             return Ok(Toggled::Stopping);
         }
+        // A call whisp started recording on its own: the call watcher stops it.
+        if WATCHED.load(Ordering::Relaxed) {
+            *STOP_CALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_saved));
+            return Ok(Toggled::Stopping);
+        }
         if status::snapshot().meeting.is_some() {
             anyhow::bail!("a call is already being recorded");
         }
@@ -589,14 +600,42 @@ impl Manual {
     }
 }
 
+type OnSaved = Box<dyn FnOnce(Result<PathBuf>) + Send>;
+
+/// True while the call watcher is recording a call it started.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+/// A stop asked for that call (m, the meeting shortcut), with what to do once its note is saved.
+static STOP_CALL: Mutex<Option<OnSaved>> = Mutex::new(None);
+
+fn stop_requested() -> Option<OnSaved> {
+    STOP_CALL.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Watches the calling apps and records each call from start to end.
 pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, quit: Arc<AtomicBool>) {
     let mut session: Option<(Session, Vec<u32>)> = None;
-    let mut quiet_since: Option<Instant> = None;
-    let end_after = Duration::from_secs(u64::from(cfg.meeting.end_after_seconds));
+    let mut watch = CallWatch::new(Duration::from_secs(u64::from(cfg.meeting.end_after_seconds)));
+    let mut next_check = Instant::now();
     let mut warned = false;
+    let mut window_said_ended = false;
     while !quit.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(done) = stop_requested() {
+            match session.take() {
+                Some((s, _)) => {
+                    WATCHED.store(false, Ordering::Relaxed);
+                    watch.dismiss();
+                    log::info!("stopped by hand: writing the call notes…");
+                    done(s.stop());
+                }
+                None => done(Err(anyhow::anyhow!("no call is being recorded"))),
+            }
+            continue;
+        }
+        if Instant::now() < next_check {
+            continue;
+        }
+        next_check = Instant::now() + Duration::from_secs(2);
         let state = match platform::call_state(&cfg.meeting.apps) {
             Ok(s) => s,
             Err(e) => {
@@ -607,37 +646,49 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
                 continue;
             }
         };
-        match (&mut session, state.in_call) {
-            (None, true) => {
+        // Teams can keep the microphone open after a meeting; its window tells when it ended.
+        let window = if state.in_call { platform::teams_call_window() } else { None };
+        if session.is_some() && state.in_call && window == Some(false) && !window_said_ended {
+            log::info!("Teams no longer shows the meeting: finishing in {} s unless it comes back", cfg.meeting.end_after_seconds);
+        }
+        window_said_ended = window == Some(false);
+        match watch.step(session.is_some(), state.in_call, window, Instant::now()) {
+            Step::Start => {
                 let title = format!("Teams call {}", chrono::Local::now().format("%H:%M"));
                 match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
-                    Ok(s) => session = Some((s, state.process_objects)),
+                    Ok(s) => {
+                        session = Some((s, state.process_objects));
+                        WATCHED.store(true, Ordering::Relaxed);
+                    }
                     Err(e) => log::error!("could not start recording the call: {e:#}"),
                 }
             }
-            (Some((s, objects)), true) => {
-                quiet_since = None;
-                if *objects != state.process_objects && !state.process_objects.is_empty() {
-                    s.update_app_objects(state.process_objects.clone());
-                    *objects = state.process_objects;
-                }
-            }
-            (Some(_), false) => {
-                let since = *quiet_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= end_after {
-                    quiet_since = None;
-                    if let Some((s, _)) = session.take() {
-                        if let Err(e) = s.stop() {
-                            log::error!("finishing the call notes: {e:#}");
-                        }
+            Step::Keep => {
+                if let Some((s, objects)) = session.as_mut() {
+                    if state.in_call && *objects != state.process_objects && !state.process_objects.is_empty() {
+                        s.update_app_objects(state.process_objects.clone());
+                        *objects = state.process_objects;
                     }
                 }
             }
-            (None, false) => {}
+            Step::Stop => {
+                if let Some((s, _)) = session.take() {
+                    WATCHED.store(false, Ordering::Relaxed);
+                    if let Err(e) = s.stop() {
+                        log::error!("finishing the call notes: {e:#}");
+                    }
+                }
+            }
+            Step::Idle => {}
         }
     }
-    if let Some((s, _)) = session {
-        let _ = s.stop();
+    WATCHED.store(false, Ordering::Relaxed);
+    let saved = session.map(|(s, _)| s.stop());
+    match (stop_requested(), saved) {
+        (Some(done), Some(r)) => done(r),
+        (Some(done), None) => done(Err(anyhow::anyhow!("no call is being recorded"))),
+        (None, Some(Err(e))) => log::error!("finishing the call notes: {e:#}"),
+        (None, _) => {}
     }
 }
 
