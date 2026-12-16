@@ -97,7 +97,8 @@ impl Vocab {
         // The threshold matters little with this model (0.08 to 0.35 heard the same test
         // voices); a false wake is caught afterwards, when Whisper finds no wake word at the
         // start of what it heard (`strip` returns `None`).
-        Some(format!("{} :1.5 #0.25 @{}", pieces.join(" "), words.join("_").to_lowercase()))
+        let (boost, threshold) = tuning();
+        Some(format!("{} :{boost} #{threshold} @{}", pieces.join(" "), words.join("_").to_lowercase()))
     }
 
     /// The keyword list for the configured words. Words that cannot be spelled are left out
@@ -114,6 +115,20 @@ impl Vocab {
         }
         (lines.join("\n"), skipped)
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TUNE: std::cell::Cell<Option<(f32, f32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The keyword boost and trigger threshold.
+fn tuning() -> (f32, f32) {
+    #[cfg(test)]
+    if let Some(t) = TUNE.with(|t| t.get()) {
+        return t;
+    }
+    (1.5, 0.25)
 }
 
 /// The keyword model with one stream of audio going through it.
@@ -489,32 +504,37 @@ mod tests {
             let rate = r.spec().sample_rate;
             let speech: Vec<f32> = r.samples::<i16>().map(|x| x.unwrap() as f32 / 32768.0).collect();
             let peak = speech.iter().fold(0f32, |m, x| m.max(x.abs())).max(1e-6);
-            for gain in [0.1f32, 0.5] {
-                let mut seed = 7u32;
-                let mut audio: Vec<f32> = (0..rate).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002 }).collect();
-                audio.extend(speech.iter().map(|x| x / peak * gain));
-                audio.extend(vec![0.0f32; rate as usize]);
-                for native in [false, true] {
-                    let mut s = Spotter::new(&models, &words).unwrap();
-                    let mut gate = Gate::default();
-                    let mut open = false;
-                    let mut hits = Vec::new();
-                    let frame = (rate / 10) as usize;
-                    for (i, chunk) in audio.chunks(frame).enumerate() {
-                        if !gate.frame(crate::audio::rms(chunk)) {
-                            if open { s.clear(); }
-                            open = false;
-                            continue;
+            for tune in [(1.5f32, 0.25f32), (2.0, 0.15), (2.5, 0.1), (3.0, 0.05)] {
+                TUNE.with(|t| t.set(Some(tune)));
+                let mut line = Vec::new();
+                for gain in [0.1f32, 0.5] {
+                    let mut seed = 7u32;
+                    let mut audio: Vec<f32> = (0..rate).map(|_| { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.004 - 0.002 }).collect();
+                    audio.extend(speech.iter().map(|x| x / peak * gain));
+                    audio.extend(vec![0.0f32; rate as usize]);
+                    for native in [false, true] {
+                        let mut s = Spotter::new(&models, &words).unwrap();
+                        let mut gate = Gate::default();
+                        let mut open = false;
+                        let mut hits = Vec::new();
+                        let frame = (rate / 10) as usize;
+                        for (i, chunk) in audio.chunks(frame).enumerate() {
+                            if !gate.frame(crate::audio::rms(chunk)) {
+                                if open { s.clear(); }
+                                open = false;
+                                continue;
+                            }
+                            let at = i * frame;
+                            let from = if open { at } else { at.saturating_sub((rate as f32 * LEAD_IN) as usize) };
+                            let piece = &audio[from..at + chunk.len()];
+                            open = true;
+                            let hit = if native { s.feed_at(rate, piece) } else { s.feed(&crate::audio::resample(piece, rate, WHISPER_RATE)) };
+                            if let Some(w) = hit { hits.push(w); }
                         }
-                        let at = i * frame;
-                        let from = if open { at } else { at.saturating_sub((rate as f32 * LEAD_IN) as usize) };
-                        let piece = &audio[from..at + chunk.len()];
-                        open = true;
-                        let hit = if native { s.feed_at(rate, piece) } else { s.feed(&crate::audio::resample(piece, rate, WHISPER_RATE)) };
-                        if let Some(w) = hit { hits.push(format!("{w}@{:.1}s", i as f32 / 10.0 - 1.0)); }
+                        line.push(format!("{}{}={}", if native { "N" } else { "L" }, gain, hits.join("+")));
                     }
-                    println!("LIVE {} gain {gain} {}: {}", f.file_name().unwrap().to_string_lossy(), if native { "native" } else { "linear" }, hits.join(" "));
                 }
+                println!("LIVE {:<14} {:?}: {}", f.file_name().unwrap().to_string_lossy(), tune, line.join("  "));
             }
         }
     }
