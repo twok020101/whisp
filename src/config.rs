@@ -55,6 +55,11 @@ pub struct Agent {
     pub model: String,
     /// Model name passed to Claude Code ("haiku", "sonnet", "opus", or a full name).
     pub claude_code_model: String,
+    /// Start Claude Code with your own Claude Code settings (hooks, instructions, plugins).
+    /// Off by default: whisp's agent then starts in about a second and nothing from your coding
+    /// setup changes how it behaves. Turn it on only if Claude Code needs those settings to
+    /// reach its model (for example a Bedrock setup that lives in `~/.claude/settings.json`).
+    pub claude_code_user_settings: bool,
     /// Let the model think before answering. Off is faster; turn on if it makes mistakes.
     pub think: bool,
     /// Answer aloud. Off shows the answer in the overlay and log only.
@@ -99,6 +104,7 @@ impl Default for Agent {
             brain: "auto".into(),
             model: "global.anthropic.claude-haiku-5-5".into(),
             claude_code_model: "haiku".into(),
+            claude_code_user_settings: false,
             think: false,
             speak: true,
             voice: String::new(),

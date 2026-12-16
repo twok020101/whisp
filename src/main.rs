@@ -117,6 +117,7 @@ enum Command {
     /// Write the default config file and print its path.
     InitConfig,
     /// Ask the agent something by typing: it acts and prints its answer (Bedrock or Claude Code).
+    /// With no text it is a typed conversation, one request per line.
     Ask {
         /// What you want, e.g. "start Wakanda" or "play some music".
         text: Vec<String>,

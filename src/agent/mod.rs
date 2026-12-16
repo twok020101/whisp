@@ -144,7 +144,11 @@ fn bedrock(cfg: &Config, tools: Arc<Toolbox>, system: String, rt: &'static Runti
 
 fn choose_brain(cfg: &Config, tools: Arc<Toolbox>, system: &str, rt: &'static Runtime) -> Result<Box<dyn Brain>> {
     let a = &cfg.agent;
-    let claude = |exe: PathBuf| -> Box<dyn Brain> { Box::new(ClaudeCode::new(exe, &a.claude_code_model, a.think, system.to_owned(), tools.clone(), &dir())) };
+    let claude = |exe: PathBuf| -> Box<dyn Brain> {
+        let mut cc = ClaudeCode::new(exe, &a.claude_code_model, a.think, system.to_owned(), tools.clone(), &dir());
+        cc.user_settings = a.claude_code_user_settings;
+        Box::new(cc)
+    };
     match a.brain.trim().to_lowercase().as_str() {
         "bedrock" => Ok(bedrock(cfg, tools.clone(), system.to_owned(), rt)),
         "claude-code" | "claude_code" | "claude" => match claude_code::find_exe() {
@@ -309,13 +313,37 @@ impl Front for TerminalFront {
 
 /// `whisp ask "…"`: one typed request, the answer printed as it comes (and spoken with `say`).
 pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Result<()> {
-    if text.trim().is_empty() {
-        bail!("say what you want: whisp ask \"start Wakanda\"");
-    }
+    let setup = Instant::now();
     let (notes_tx, notes) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let core = Core::new(cfg.clone(), Arc::new(TerminalFront), notes_tx, cancel.clone(), rt)?;
     let speaker = say.then(|| Speaker::new(&cfg.agent.voice, cfg.agent.rate));
+    let result = if text.trim().is_empty() {
+        // A typed conversation: one request per line, until the input ends.
+        core.brain.lock().unwrap_or_else(|e| e.into_inner()).prepare();
+        eprintln!("Type what you want and press Return (Ctrl+D ends). Ready in {:.1} s.", setup.elapsed().as_secs_f32());
+        for line in std::io::stdin().lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Err(e) = ask_once(&core, speaker.as_ref(), &line, &cancel) {
+                eprintln!("whisp: {e:#}");
+            }
+        }
+        Ok(())
+    } else {
+        ask_once(&core, speaker.as_ref(), text, &cancel)
+    };
+    core.brain.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
+    // A background task that is already up said so in the answer; later news is for the
+    // voice session, which picks the task up from the registry.
+    drop(notes);
+    result
+}
+
+/// One typed request: prints the answer as it comes, and how long it took.
+fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicBool) -> Result<()> {
     let mut splitter = Splitter::default();
     let started = Instant::now();
     let mut first: Option<Duration> = None;
@@ -326,16 +354,16 @@ pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Res
         }
         print!("{piece}");
         let _ = std::io::stdout().flush();
-        if let Some(s) = &speaker {
+        if let Some(s) = speaker {
             for sentence in splitter.push(piece) {
                 s.say(&speech::speakable(&sentence));
             }
         }
     };
     let input = format!("{}{text}", core.context());
-    let result = core.turn(&input, &mut out, &cancel);
+    let result = core.turn(&input, &mut out, cancel);
     println!();
-    if let Some(s) = &speaker {
+    if let Some(s) = speaker {
         if let Some(rest) = splitter.finish() {
             s.say(&speech::speakable(&rest));
         }
@@ -347,12 +375,7 @@ pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Res
         first.unwrap_or_default().as_secs_f32(),
         started.elapsed().as_secs_f32()
     );
-    core.brain.lock().unwrap_or_else(|e| e.into_inner()).shutdown();
-    result?;
-    // A background task that is already up said so in the answer; later news is for the
-    // voice session, which picks the task up from the registry.
-    drop(notes);
-    Ok(())
+    result.map(|_| ())
 }
 
 /// What the session thread reacts to.

@@ -80,7 +80,7 @@ is missing.
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 | `whisp start` / `whisp stop` | Run in the background without a terminal (log in `whisp.log`) |
 | `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
-| `whisp ask "what's running?" [--say]` | One request to the agent from the terminal |
+| `whisp ask "what's running?" [--say]` | One request to the agent from the terminal; with no text, a typed conversation |
 | `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
 | `whisp look Notes [--menus] [--status] [--find text]` | Show an app the way the agent reads it (its window as text) |
 
@@ -280,6 +280,7 @@ hotkey = "right_command"     # hold to talk, tap for hands-free
 brain = "auto"               # "bedrock", "claude-code", or "auto"
 model = "global.anthropic.claude-haiku-5-5"   # Bedrock model
 claude_code_model = "haiku"
+claude_code_user_settings = false   # true loads your own Claude Code hooks and instructions (slower)
 think = false                # let the model think first (slower, more careful)
 speak = true                 # answer aloud
 voice = ""                   # a macOS voice (`say -v ?`); empty is the system voice

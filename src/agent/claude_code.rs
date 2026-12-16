@@ -83,6 +83,8 @@ pub struct ClaudeCode {
     lead: Vec<String>,
     model: String,
     think: bool,
+    /// Load the user's own Claude Code settings (hooks, instructions, plugins).
+    pub user_settings: bool,
     system: String,
     tools: Arc<Toolbox>,
     /// whisp's folder for the agent: the socket, the bridge's settings, an empty working folder.
@@ -94,7 +96,7 @@ pub struct ClaudeCode {
 
 impl ClaudeCode {
     pub fn new(exe: PathBuf, model: &str, think: bool, system: String, tools: Arc<Toolbox>, dir: &Path) -> Self {
-        Self { exe, lead: Vec::new(), model: model.to_owned(), think, system, tools, dir: dir.to_owned(), server: None, running: None, requests: 0 }
+        Self { exe, lead: Vec::new(), model: model.to_owned(), think, user_settings: false, system, tools, dir: dir.to_owned(), server: None, running: None, requests: 0 }
     }
 
     fn start(&mut self) -> Result<()> {
@@ -127,6 +129,12 @@ impl ClaudeCode {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if !self.user_settings {
+            // Without the user's hooks, instructions and plugins: measured on a Mac, the first
+            // answer starts in 1.4 s instead of 3.6 s, and a coding setup cannot steer the agent.
+            // The sign-in is not a setting, so it still applies.
+            cmd.args(["--setting-sources", ""]);
+        }
         // The environment of a terminal, so it finds node and whatever its own setup needs.
         if let Some(env) = shell::login_env() {
             cmd.envs(env);
