@@ -255,6 +255,12 @@ fn record(
         {
             let people = people.now();
             // Muted in Teams, the microphone is the office around you, not you on the call.
+            // What you said to the voice agent is not part of the meeting.
+            let to_agent = mic_lines.len();
+            mic_lines.retain(|l| !crate::agent::spoken_to_agent(started + Duration::from_millis(l.at_ms), started + Duration::from_millis(l.end_ms)));
+            if mic_lines.len() < to_agent {
+                log::info!("left out {} line(s) you said to the voice agent", to_agent - mic_lines.len());
+            }
             let before = mic_lines.len();
             mic_lines.retain(|l| !people.me_muted(l.at_ms, l.end_ms));
             if mic_lines.len() < before {

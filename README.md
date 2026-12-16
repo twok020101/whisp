@@ -213,6 +213,12 @@ turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it wa
 most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 
+**In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
+answers on screen instead of aloud and does not listen for replies on its own. Only the key or
+"wisp" at the start of what you say reaches it; while the meeting can hear you, it is told that
+"wisp …" may have been meant for the room and does nothing unless it is clearly a request. What
+you say to the agent is left out of the meeting notes whisp is taking.
+
 **What it can do.** Nothing is scripted per command. It knows your apps (`whisp probe-apps` reads
 `/Applications`, Chrome apps and Shortcuts), your projects (git folders under `project_roots`, and
 how each one starts: `package.json` scripts, `Makefile`, `cargo`, `docker compose`…) and what you

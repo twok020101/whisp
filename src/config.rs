@@ -92,7 +92,8 @@ pub struct Agent {
     pub write_roots: Vec<PathBuf>,
     /// Forget the conversation (and stop Claude Code) after this many idle minutes.
     pub idle_minutes: u32,
-    /// During a call: answer in the overlay only, never aloud, and ignore the wake word.
+    /// During a call: answer in the overlay only, never aloud. (The wake word still works, and
+    /// what you say to the agent is left out of the meeting notes.)
     pub quiet_in_calls: bool,
 }
 

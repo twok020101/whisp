@@ -677,9 +677,63 @@ impl Kind {
     }
 }
 
+/// Where the user is, call-wise, as the session last saw it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Call {
+    #[default]
+    None,
+    /// In a call with the microphone on in it (or whisp can't tell: only Teams says).
+    Open,
+    /// In a Teams call, muted.
+    Muted,
+}
+
+impl Call {
+    /// What the brain is told about the call, for a request that came this way. A request
+    /// started by the wake word while the meeting can hear the user may not be for whisp.
+    fn note(self, kind: Kind) -> Option<&'static str> {
+        match (self, kind) {
+            (Call::None, _) => None,
+            (Call::Open, Kind::Wake | Kind::FollowUp | Kind::CutIn) => Some(
+                "They are in a meeting and the meeting can hear their microphone, so this may have been said to the \
+                 people in the meeting, not to you. Act only if it is clearly a request for you; otherwise reply with \
+                 nothing and do nothing. Your reply is shown on screen, not spoken: keep it very short.",
+            ),
+            _ => Some("They are in a meeting. Your reply is shown on screen, not spoken: keep it very short."),
+        }
+    }
+}
+
+/// When the user spoke to the agent, so a meeting recorded at the same time can leave those
+/// words out of its notes.
+static TO_AGENT: Mutex<Vec<(Instant, Instant)>> = Mutex::new(Vec::new());
+
+fn note_spoken_to_agent(from: Instant, to: Instant) {
+    let mut spans = TO_AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    spans.retain(|(_, end)| end.elapsed() < Duration::from_secs(30 * 60));
+    spans.push((from, to));
+}
+
+/// Whether most of the speech between `from` and `to` was said to the agent.
+pub fn spoken_to_agent(from: Instant, to: Instant) -> bool {
+    let spans = TO_AGENT.lock().unwrap_or_else(|e| e.into_inner());
+    mostly_within(&spans, from, to)
+}
+
+fn mostly_within(spans: &[(Instant, Instant)], from: Instant, to: Instant) -> bool {
+    let len = to.saturating_duration_since(from);
+    let covered: Duration = spans.iter().map(|(a, b)| (*b).min(to).saturating_duration_since((*a).max(from))).sum();
+    if len.is_zero() {
+        return spans.iter().any(|(a, b)| *a <= from && from <= *b);
+    }
+    covered * 2 >= len
+}
+
 struct Recording {
     id: u64,
     kind: Kind,
+    /// When the user started speaking (for the wake word, a moment before it was heard).
+    began: Instant,
     source: Source,
     _meter: MeterStop,
     /// Hands-free (the meter may end it).
@@ -702,7 +756,7 @@ struct Working {
 
 /// What a request is made of.
 enum Input {
-    Heard { kind: Kind, text: String },
+    Heard { kind: Kind, text: String, call: Option<&'static str> },
     Note(Note),
 }
 
@@ -735,6 +789,7 @@ struct Session {
     queue: std::collections::VecDeque<(Kind, String)>,
     /// Ends the thread that listens for the user talking over whisp.
     cut_in_stop: Arc<AtomicBool>,
+    call: Call,
 }
 
 /// Starts the voice agent on its own threads.
@@ -812,6 +867,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         _wake: wake,
         queue: std::collections::VecDeque::new(),
         cut_in_stop,
+        call: Call::None,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
     Ok(Handle { tx })
@@ -880,8 +936,9 @@ impl Session {
                         self.working = None;
                         self.last_active = Instant::now();
                         if let Some((kind, text)) = self.queue.pop_front() {
-                            self.begin(Input::Heard { kind, text });
-                        } else if listen && self.cfg.agent.follow_up_seconds > 0.0 && self.recording.is_none() && !self.quiet.load(Ordering::Relaxed) {
+                            let call = self.call.note(kind);
+                            self.begin(Input::Heard { kind, text, call });
+                        } else if listen && self.cfg.agent.follow_up_seconds > 0.0 && self.recording.is_none() && !self.quiet.load(Ordering::Relaxed) && self.call == Call::None {
                             self.start_recording(Kind::FollowUp, None);
                         } else if self.recording.is_none() {
                             overlay::hide();
@@ -901,9 +958,9 @@ impl Session {
                     return;
                 }
             }
-            // The wake word stays on while whisp works and talks: only a recording (or a call)
+            // The wake word stays on while whisp works and talks, and in calls: only a recording
             // turns it off.
-            let busy = self.recording.is_some() || self.quiet.load(Ordering::Relaxed);
+            let busy = self.recording.is_some();
             self.busy.store(busy, Ordering::Relaxed);
         }
     }
@@ -1032,7 +1089,10 @@ impl Session {
                 }
                 self.queue.push_back((kind, text));
             }
-            _ => self.begin(Input::Heard { kind, text }),
+            _ => {
+                let call = self.call.note(kind);
+                self.begin(Input::Heard { kind, text, call });
+            }
         }
     }
 
@@ -1077,13 +1137,15 @@ impl Session {
                 let _ = stt.warm();
             });
         }
-        self.recording = Some(Recording { id, kind, source, _meter: MeterStop(meter_stop), free });
+        let began = if kind == Kind::Wake { Instant::now().checked_sub(Duration::from_millis(1_200)).unwrap_or_else(Instant::now) } else { Instant::now() };
+        self.recording = Some(Recording { id, kind, began, source, _meter: MeterStop(meter_stop), free });
     }
 
     fn finish(&mut self, rec: Recording) {
         let kind = rec.kind;
-        let Recording { source, _meter, .. } = rec;
+        let Recording { source, _meter, began, .. } = rec;
         drop(_meter);
+        note_spoken_to_agent(began, Instant::now());
         if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Pop");
         }
@@ -1159,10 +1221,35 @@ impl Session {
     fn tick(&mut self) {
         self.ticks += 1;
         let idle = self.recording.is_none() && self.working.is_none() && !self.speaker.speaking();
-        if self.cfg.agent.quiet_in_calls && self.ticks % 5 == 0 {
-            let in_call = platform::call_state(&self.cfg.meeting.apps).map(|s| s.in_call).unwrap_or(false);
-            if self.quiet.swap(in_call, Ordering::Relaxed) != in_call {
-                log::info!("agent: {}", if in_call { "in a call, answering in the overlay only" } else { "call over, answering aloud again" });
+        if self.ticks % 3 == 0 {
+            let call = platform::call_state(&self.cfg.meeting.apps).ok().filter(|s| s.in_call);
+            let now = match call {
+                None => Call::None,
+                // Teams says whether you are muted; other apps are taken as listening.
+                Some(state) if state.bundle_ids.iter().any(|b| b.to_lowercase().contains("teams")) => {
+                    let me = platform::teams_tiles().and_then(|tiles| tiles.iter().filter_map(|t| crate::roster::parse_tile(t)).find(|p| p.me));
+                    if me.is_some_and(|p| p.muted) {
+                        Call::Muted
+                    } else {
+                        Call::Open
+                    }
+                }
+                Some(_) => Call::Open,
+            };
+            if now != self.call {
+                log::info!(
+                    "agent: {}",
+                    match now {
+                        Call::None => "call over",
+                        Call::Open => "in a call, the meeting can hear you",
+                        Call::Muted => "in a call, muted",
+                    }
+                );
+                self.call = now;
+            }
+            let quiet = self.cfg.agent.quiet_in_calls && now != Call::None;
+            if self.quiet.swap(quiet, Ordering::Relaxed) != quiet {
+                log::info!("agent: {}", if quiet { "answering in the overlay only" } else { "answering aloud again" });
             }
         }
         let limit = Duration::from_secs(u64::from(self.cfg.agent.idle_minutes.max(1)) * 60);
@@ -1373,9 +1460,10 @@ impl Worker {
         }
         self.cancel.store(false, Ordering::Relaxed);
         let request = match input {
-            Input::Heard { kind, text } => {
+            Input::Heard { kind, text, call } => {
                 activity::log().begin(kind.source(), &text);
-                format!("{}<heard>{text}</heard>", self.core.context())
+                let call = call.map(|c| format!("<meeting>{c}</meeting>\n")).unwrap_or_default();
+                format!("{}{call}<heard>{text}</heard>", self.core.context())
             }
             Input::Note(note) => {
                 activity::log().begin("background", &note.text);
@@ -1544,6 +1632,25 @@ mod tests {
         assert_eq!(intent("Also open Outlook."), Intent::Another);
         assert_eq!(intent("Stop the Wakanda server"), Intent::Another, "a request that starts with stop is still a request");
         assert_eq!(intent("Nobody called?"), Intent::Another);
+    }
+
+    #[test]
+    fn words_said_to_the_agent_are_left_out_of_the_meeting() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let spans = vec![(at(10_000), at(14_000))];
+        assert!(mostly_within(&spans, at(10_500), at(13_800)), "the request itself");
+        assert!(mostly_within(&spans, at(9_500), at(14_000)), "with a moment of the meeting before it");
+        assert!(!mostly_within(&spans, at(2_000), at(10_400)), "meeting talk that runs into it stays");
+        assert!(!mostly_within(&spans, at(20_000), at(25_000)));
+    }
+
+    #[test]
+    fn a_meeting_that_can_hear_you_makes_the_wake_word_doubtful() {
+        assert!(Call::Open.note(Kind::Wake).unwrap().contains("may have been said to the"));
+        assert!(!Call::Open.note(Kind::Key).unwrap().contains("may have been"), "the key is always for whisp");
+        assert!(!Call::Muted.note(Kind::Wake).unwrap().contains("may have been"));
+        assert_eq!(Call::None.note(Kind::Wake), None);
     }
 
     #[test]

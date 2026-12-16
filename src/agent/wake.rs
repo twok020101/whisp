@@ -418,6 +418,7 @@ mod tests {
         // What the spotter also fired on in the ElevenLabs recordings: Whisper's text drops them.
         assert_eq!(strip("I'll whisper it to you later.", &words), None);
         assert_eq!(strip("A wasp flew past the window.", &words), None);
+        assert_eq!(strip("So whisp handles it", &words), None, "the name in the middle of talk is not a request");
     }
 
     #[test]
