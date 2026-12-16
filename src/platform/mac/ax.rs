@@ -96,15 +96,33 @@ impl Screen for MacScreen {
         }
         unsafe { AXUIElementSetMessagingTimeout(root.0, AX_TIMEOUT_S) };
         enable_tree(root.0);
-        let roots = match scope {
-            Scope::Window => {
-                let mut wins = element_list(copy_attr(root.0, "AXWindows"));
-                wins.truncate(MAX_WINDOWS);
-                wins
-            }
-            Scope::Menubar => element_one(copy_attr(root.0, "AXMenuBar")).into_iter().collect(),
-            Scope::Status => element_one(copy_attr(root.0, "AXExtrasMenuBar")).into_iter().collect(),
+        let (attr, what) = match scope {
+            Scope::Window => ("AXWindows", "window"),
+            Scope::Menubar => ("AXMenuBar", "menu bar"),
+            Scope::Status => ("AXExtrasMenuBar", "menu-bar icon"),
         };
+        let (value, code) = copy_attr_code(root.0, attr);
+        let mut roots = match scope {
+            Scope::Window => element_list(value),
+            _ => element_one(value).into_iter().collect(),
+        };
+        if roots.is_empty() && scope == Scope::Window {
+            // Some apps list no windows but still answer for the one in focus.
+            for single in ["AXFocusedWindow", "AXMainWindow"] {
+                if let Some(w) = element_one(copy_attr(root.0, single)) {
+                    roots.push(w);
+                    break;
+                }
+            }
+        }
+        roots.truncate(MAX_WINDOWS);
+        if roots.is_empty() {
+            self.latest.lock().unwrap().remove(&key(app));
+            if code != 0 {
+                bail!("{app} did not show its {what} ({})", ax_code(code));
+            }
+            return Ok(Vec::new());
+        }
         let mut walk = Walk::new();
         for r in roots {
             walk.visit(r, 0);
@@ -270,6 +288,26 @@ fn set(el: accessibility_sys::AXUIElementRef, attr: &str, value: CFTypeRef, what
         Ok(())
     } else {
         Err(ax_error(err, what))
+    }
+}
+
+/// An attribute's value and the Accessibility error code that came with it (0 is success).
+fn copy_attr_code(el: accessibility_sys::AXUIElementRef, name: &str) -> (Option<CFType>, i32) {
+    let key = CFString::new(name);
+    let mut value: CFTypeRef = std::ptr::null();
+    let err = unsafe { accessibility_sys::AXUIElementCopyAttributeValue(el, key.as_concrete_TypeRef(), &mut value) };
+    if err != 0 || value.is_null() {
+        return (None, err);
+    }
+    (Some(unsafe { CFType::wrap_under_create_rule(value) }), 0)
+}
+
+fn ax_code(code: i32) -> String {
+    match code {
+        -25204 => "the app did not answer; it may be busy or still starting".into(),
+        -25211 => "Accessibility is off for whisp: allow your terminal under System Settings → Privacy & Security → Accessibility".into(),
+        -25212 | -25205 => "it has none right now".into(),
+        c => format!("Accessibility error {c}"),
     }
 }
 
