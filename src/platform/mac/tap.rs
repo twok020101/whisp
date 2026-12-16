@@ -1,6 +1,7 @@
-//! Records only the calling app's own audio (what the other people say), with a CoreAudio
-//! process tap (macOS 14.4+). Nothing else playing on the Mac is captured, and the app keeps
-//! playing to the speakers or headphones as usual.
+//! Records what the Mac plays during a call (what the other people say), with a CoreAudio
+//! process tap (macOS 14.4+): everything but whisp itself, as OpenWhispr does, because the
+//! process that plays a call's audio is not always the one that holds the microphone. The app
+//! keeps playing to the speakers or headphones as usual.
 //!
 //! Chain: CATapDescription → process tap → private aggregate device that carries the tap → an IO
 //! block that copies the samples into a buffer. Needs the "System Audio Recording" permission
@@ -63,17 +64,33 @@ fn status(what: &str, code: i32) -> Result<()> {
     }
 }
 
+fn numbers(objects: &[u32]) -> Retained<NSArray<NSNumber>> {
+    let numbers: Vec<Retained<NSNumber>> = objects.iter().map(|id| NSNumber::numberWithUnsignedInt(*id)).collect();
+    NSArray::from_retained_slice(&numbers)
+}
+
 impl AppAudioTap {
     /// Starts capturing the given CoreAudio process objects, mixed to mono.
+    #[allow(dead_code)]
     pub fn start(process_objects: &[u32]) -> Result<Self> {
         if process_objects.is_empty() {
             bail!("no app processes to record");
         }
+        let desc = unsafe { CATapDescription::initMonoMixdownOfProcesses(CATapDescription::alloc(), &numbers(process_objects)) };
+        Self::open(desc)
+    }
+
+    /// Starts capturing everything the Mac plays except whisp itself, mixed to mono, as
+    /// OpenWhispr does: the other people on a call, whichever of the app's processes (or the
+    /// web view it uses) plays them, on speakers or AirPods alike.
+    pub fn start_all() -> Result<Self> {
+        let own: Vec<u32> = super::calls::own_process_object().into_iter().collect();
+        let desc = unsafe { CATapDescription::initMonoGlobalTapButExcludeProcesses(CATapDescription::alloc(), &numbers(&own)) };
+        Self::open(desc)
+    }
+
+    fn open(desc: Retained<CATapDescription>) -> Result<Self> {
         unsafe {
-            let numbers: Vec<Retained<NSNumber>> =
-                process_objects.iter().map(|id| NSNumber::numberWithUnsignedInt(*id)).collect();
-            let list = NSArray::from_retained_slice(&numbers);
-            let desc = CATapDescription::initMonoMixdownOfProcesses(CATapDescription::alloc(), &list);
             desc.setPrivate(true);
             desc.setName(&NSString::from_str("whisp"));
 

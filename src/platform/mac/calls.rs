@@ -9,7 +9,8 @@ use std::ptr::NonNull;
 
 use anyhow::{bail, Result};
 use objc2_core_audio::{
-    kAudioHardwarePropertyProcessObjectList, kAudioObjectPropertyElementMain,
+    kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslatePIDToProcessObject,
+    kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioProcessPropertyBundleID,
     kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyPID, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
@@ -96,6 +97,25 @@ fn read_bundle_id(object: AudioObjectID) -> Option<String> {
     // The property follows the Copy rule: we own the returned string.
     let string = unsafe { CFRetained::from_raw(NonNull::new(value as *mut CFString)?) };
     Some(string.to_string())
+}
+
+/// whisp's own CoreAudio process object, to leave it out of what is recorded.
+pub(crate) fn own_process_object() -> Option<AudioObjectID> {
+    let mut addr = address(kAudioHardwarePropertyTranslatePIDToProcessObject);
+    let pid: i32 = std::process::id() as i32;
+    let mut object: AudioObjectID = 0;
+    let mut size = size_of::<AudioObjectID>() as u32;
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            kAudioObjectSystemObject as AudioObjectID,
+            NonNull::from(&mut addr),
+            size_of::<i32>() as u32,
+            (&pid as *const i32).cast::<c_void>(),
+            NonNull::from(&mut size),
+            NonNull::from(&mut object).cast(),
+        )
+    };
+    (status == 0 && object != 0).then_some(object)
 }
 
 /// Matches a bundle ID against the configured prefixes ("com.microsoft.teams" covers

@@ -32,7 +32,12 @@ pub struct AppAudioTap {
 }
 
 impl AppAudioTap {
+    #[allow(dead_code)]
     pub fn start(_process_objects: &[u32]) -> Result<Self> {
+        bail!(ONLY_MAC)
+    }
+
+    pub fn start_all() -> Result<Self> {
         bail!(ONLY_MAC)
     }
 }

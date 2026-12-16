@@ -94,8 +94,12 @@ running transcription (it re-reads the last 25 seconds about once a second on th
   window shows a meeting's controls for 20 seconds, the call is over too. Press `m` (or Ctrl+Option+M)
   to stop any recording yourself; whisp then leaves that call alone until it ends. Nothing
   connects to Teams or your Microsoft account.
-- **Two tracks:** your microphone, and a CoreAudio *process tap* that records only Teams' own
-  audio. Lines from the microphone are you; lines from Teams are `Others`. Mic lines that just
+- **Two tracks:** your microphone, and a CoreAudio *process tap* that records what the Mac plays
+  (everything except whisp, as OpenWhispr does, since the process that plays a call's audio is not
+  always the one holding the microphone). It works with speakers and AirPods alike. Lines from the
+  microphone are you; lines from the call are `Others`. The tap needs your terminal app under
+  System Settings → Privacy & Security → Screen & System Audio Recording ("System Audio Recording
+  Only"); without it the call is silent and whisp says so after three minutes. Mic lines that just
   repeat what Teams played through your speakers are dropped.
 - **Languages:** each chunk is detected separately, so English and Hindi calls both work. Notes are
   written in English.

@@ -77,11 +77,13 @@ struct Tracks {
     app: Option<AppAudioTap>,
 }
 
+/// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
+/// Without a calling app (a meeting in the room), only the microphone is recorded.
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
         return None;
     }
-    match AppAudioTap::start(objects) {
+    match AppAudioTap::start_all() {
         Ok(t) => Some(t),
         Err(e) => {
             log::warn!("recording the microphone only; app audio unavailable: {e:#}");
@@ -179,10 +181,11 @@ fn record(
         if let Some(tap) = &tracks.app {
             pending_app.extend(take(&tap.buffer));
         }
-        // Swap the tap if the app's audio processes changed (Teams starts helpers mid-call).
+        // The calling app started using audio after the recording began: record the call now.
         if let Some(objects) = retap.lock().ok().and_then(|mut s| s.take()) {
-            tracks.app = None;
-            tracks.app = open_app_tap(&objects);
+            if tracks.app.is_none() {
+                tracks.app = open_app_tap(&objects);
+            }
         }
         // Keep both tracks on one clock: the shorter one is padded, so a line's time is right.
         let len = pending_mic.len().max(pending_app.len());
@@ -194,12 +197,14 @@ fn record(
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
         }
-        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(90) {
+        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(180) {
             warned_silent = true;
-            log::warn!(
-                "no sound from the app yet. If others are talking, allow your terminal under System \
-                 Settings → Privacy & Security → Screen & System Audio Recording (System Audio only)."
-            );
+            let body = "whisp hears no sound from the call. If others are talking, allow your terminal app \
+                        under System Settings → Privacy & Security → Screen & System Audio Recording, in \
+                        \"System Audio Recording Only\", then restart whisp. Until then only your microphone \
+                        is recorded.";
+            log::warn!("{body}");
+            status::push_alert("No sound from the call".to_owned(), body.to_owned());
         }
 
         let mic_audio = std::mem::take(&mut pending_mic);
