@@ -229,16 +229,9 @@ pub struct Shortcuts {
     keyboard_blocked: AtomicBool,
 }
 
-/// What to do when macOS gives whisp no key presses. Names the terminal when it can tell.
+/// What to do when macOS gives whisp no key presses.
 pub fn keyboard_blocked_help() -> String {
-    let app = match std::env::var("TERM_PROGRAM").as_deref() {
-        Ok("WarpTerminal") => "Warp",
-        Ok("Apple_Terminal") => "Terminal",
-        Ok("iTerm.app") => "iTerm",
-        Ok("ghostty") => "Ghostty",
-        Ok("vscode") => "your editor (VS Code or Cursor)",
-        _ => "your terminal app",
-    };
+    let app = crate::permissions::host_app();
     format!(
         "whisp can't see the keyboard, so shortcuts do nothing. Turn on {app} under System Settings → \
          Privacy & Security → Input Monitoring, then quit it (Cmd+Q) and open it again"

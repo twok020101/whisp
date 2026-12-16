@@ -19,6 +19,12 @@ pub fn keyboard_allowed(_ask: bool) -> bool {
     false
 }
 
+pub fn mic_allowed() -> Option<bool> {
+    None
+}
+
+pub fn open_privacy_pane(_anchor: &str) {}
+
 pub fn paste_text(_text: &str) -> Result<()> {
     bail!(ONLY_MAC)
 }

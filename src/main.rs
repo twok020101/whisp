@@ -18,6 +18,7 @@ mod myvoice;
 mod mention;
 mod models;
 mod overlay;
+mod permissions;
 mod platform;
 mod roster;
 mod shortcut;
@@ -390,9 +391,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
-    if !platform::accessibility_trusted(true) {
-        log::warn!("Accessibility is off for this terminal: dictation will be copied, not pasted.");
-    }
+    std::thread::Builder::new().name("whisp-permissions".into()).spawn(permissions::ask_on_first_run)?;
     let (key_tx, key_rx) = std::sync::mpsc::channel();
     let (shortcuts, problems) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
     for p in problems {
@@ -559,7 +558,6 @@ fn doctor(cfg: &Config) -> Result<()> {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());
     }
-    println!("{} accessibility (paste, reading Teams)", ok(platform::accessibility_trusted(false)));
     match platform::call_state(&cfg.meeting.apps) {
         Ok(s) => println!("✓ call detection works (Teams in a call: {})", s.in_call),
         Err(e) => println!("✗ call detection: {e:#}"),
@@ -580,11 +578,14 @@ fn doctor(cfg: &Config) -> Result<()> {
     } else {
         println!("  agent off (`whisp agent on` to try it)");
     }
-    if platform::keyboard_allowed(false) {
-        println!("✓ input monitoring (shortcuts)");
-    } else {
-        println!("✗ {}", shortcut::keyboard_blocked_help());
+    for p in permissions::current() {
+        let mark = match p.allowed {
+            Some(true) => "✓",
+            Some(false) => "✗",
+            None => "?",
+        };
+        println!("{mark} {} ({}) for {}", p.name.to_lowercase(), p.why, permissions::host_app());
     }
-    println!("  System Audio Recording (Teams audio) is checked when used.");
+    println!("  System Audio Recording (other people's voices in meetings) can't be read; macOS asks on first use.");
     Ok(())
 }

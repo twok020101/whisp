@@ -1055,7 +1055,18 @@ impl App {
         let speech = m.whisper_path().exists();
         let cleanup_model = self.llm.model(Role::Cleanup);
         let llm_ready = self.cfg.llm.provider != "none" && !cleanup_model.is_empty() && cleanup_model != "none";
+        let missing = crate::permissions::missing();
         vec![
+            SetupStep {
+                title: "Allow whisp in macOS",
+                detail: if missing.is_empty() {
+                    "microphone, keys, pasting".into()
+                } else {
+                    format!("{}: {}", crate::permissions::host_app(), missing.iter().map(|p| p.name).collect::<Vec<_>>().join(", "))
+                },
+                done: missing.is_empty(),
+                go: Cmd::Privacy,
+            },
             SetupStep {
                 title: "Download the speech model",
                 detail: if speech { "runs on this Mac".into() } else { "whisp models pull".into() },

@@ -35,6 +35,8 @@ pub(crate) enum Cmd {
     Quit,
     /// Shows a short explanation (for steps done outside whisp's screen).
     Hint(&'static str),
+    /// Opens System Settings at the first macOS permission still missing.
+    Privacy,
 }
 
 pub(crate) struct Item {
@@ -264,6 +266,15 @@ impl App {
                 }
             }
             Cmd::Hint(text) => self.notify_tone(text, Tone::Info),
+            Cmd::Privacy => match crate::permissions::missing().first() {
+                Some(p) => {
+                    crate::platform::open_privacy_pane(p.pane);
+                    if let Some(help) = crate::permissions::missing_help() {
+                        self.notify_tone(help, Tone::Info);
+                    }
+                }
+                None => self.notify_tone("macOS permissions are all set", Tone::Good),
+            },
         }
         if self.input != Input::None && !matches!(self.input, Input::ModelFilter | Input::NoteFilter) {
             self.overlay = None;

@@ -1,4 +1,5 @@
 mod ax;
+mod privacy;
 mod calls;
 mod hotkey;
 mod overlay;
@@ -9,6 +10,7 @@ mod teams;
 
 pub use calls::call_state;
 pub use hotkey::{keyboard_allowed, listen_shortcuts};
+pub use privacy::{mic_allowed, open_privacy_pane};
 pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;
