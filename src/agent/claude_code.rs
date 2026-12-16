@@ -278,7 +278,7 @@ fn died(why: &str) -> anyhow::Error {
     }
 }
 
-fn signed_out(text: &str) -> bool {
+pub(crate) fn signed_out(text: &str) -> bool {
     let t = text.to_lowercase();
     [
         "authentication", "failed to authenticate", "not logged in", "not signed in", "/login", "invalid api key",

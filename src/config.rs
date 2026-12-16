@@ -220,7 +220,9 @@ pub struct Models {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Llm {
-    /// "bedrock" or "none".
+    /// Where cleanup, meeting notes and catch-ups go. "auto" (default): Bedrock when this Mac has
+    /// the AWS profile below, otherwise the Claude Code signed in on this Mac. "bedrock",
+    /// "claude-code" or "none" pick one. Bedrock model IDs work for Claude Code too.
     pub provider: String,
     /// AWS profile from ~/.aws/config.
     pub aws_profile: String,
@@ -292,7 +294,7 @@ impl Default for Models {
 impl Default for Llm {
     fn default() -> Self {
         Self {
-            provider: "bedrock".into(),
+            provider: "auto".into(),
             aws_profile: "claude-code".into(),
             aws_region: String::new(),
             cleanup_model: "global.anthropic.claude-haiku-5-5".into(),

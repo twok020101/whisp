@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::RwLock;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -14,6 +15,8 @@ use aws_sdk_bedrockruntime::types::{
 use aws_smithy_types::Document;
 use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
+
+mod claude_code;
 
 use crate::config::Llm as LlmConfig;
 use crate::stats;
@@ -50,6 +53,10 @@ pub trait Provider: Send + Sync {
     fn list_models(&self) -> Result<Vec<ModelInfo>>;
     /// One short request to each configured model, to check access.
     fn ping(&self) -> Result<String>;
+    /// Called when you start to dictate, so a slow-starting model can get ready meanwhile.
+    fn warm(&self) {}
+    /// Where the text goes, for the settings screen and `whisp doctor`.
+    fn describe(&self) -> String;
 
     fn clean(&self, text: &str, words: &[String]) -> Result<String> {
         self.clean_with(&self.model(Role::Cleanup), text, words)
@@ -64,16 +71,54 @@ pub trait Provider: Send + Sync {
 }
 
 pub fn from_config(cfg: &LlmConfig, rt: &'static Runtime) -> Result<Box<dyn Provider>> {
-    match cfg.provider.as_str() {
-        "bedrock" => Ok(Box::new(Bedrock {
+    let bedrock = || -> Box<dyn Provider> {
+        Box::new(Bedrock {
             models: RwLock::new((cfg.cleanup_model.clone(), cfg.notes_model.clone())),
             cfg: cfg.clone(),
             rt,
             sdk: OnceCell::new(),
-        })),
+        })
+    };
+    match cfg.provider.trim().to_lowercase().as_str() {
+        "bedrock" => Ok(bedrock()),
+        "claude-code" | "claude_code" | "claude" => match crate::agent::claude_code::find_exe() {
+            Some(exe) => Ok(Box::new(claude_code::ClaudeCodeText::new(exe, cfg))),
+            None => bail!("llm.provider is \"claude-code\" but Claude Code is not installed (no `claude` found)"),
+        },
+        "auto" | "" => Ok(match (bedrock_configured(cfg), crate::agent::claude_code::find_exe()) {
+            (false, Some(exe)) => Box::new(claude_code::ClaudeCodeText::new(exe, cfg)),
+            _ => bedrock(),
+        }),
         "none" => Ok(Box::new(NoModel)),
-        other => bail!("unknown llm.provider \"{other}\" (use \"bedrock\" or \"none\")"),
+        other => bail!("unknown llm.provider \"{other}\" (use \"auto\", \"bedrock\", \"claude-code\" or \"none\")"),
     }
+}
+
+/// Whether this Mac has the AWS profile whisp is set to use (or AWS keys in the environment).
+/// Only the profile names are read, never the credentials. "auto" picks Bedrock when it does,
+/// so a work Mac never sends text anywhere else.
+pub fn bedrock_configured(cfg: &LlmConfig) -> bool {
+    if ["AWS_ACCESS_KEY_ID", "AWS_PROFILE", "AWS_CONTAINER_CREDENTIALS_FULL_URI", "AWS_WEB_IDENTITY_TOKEN_FILE"]
+        .iter()
+        .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+    {
+        return true;
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let files = [
+        std::env::var_os("AWS_CONFIG_FILE").map(PathBuf::from).unwrap_or_else(|| home.join(".aws/config")),
+        std::env::var_os("AWS_SHARED_CREDENTIALS_FILE").map(PathBuf::from).unwrap_or_else(|| home.join(".aws/credentials")),
+    ];
+    files.iter().any(|f| std::fs::read_to_string(f).is_ok_and(|text| has_profile(&text, &cfg.aws_profile)))
+}
+
+/// Whether an AWS config or credentials file names the profile.
+fn has_profile(text: &str, profile: &str) -> bool {
+    text.lines().filter_map(|l| l.trim().strip_prefix('[')?.strip_suffix(']')).any(|section| {
+        let name = section.trim();
+        let name = name.strip_prefix("profile ").map(str::trim).unwrap_or(name);
+        name == profile
+    })
 }
 
 /// Used when no model is allowed: dictation pastes the raw text, meetings keep the transcript.
@@ -98,6 +143,9 @@ impl Provider for NoModel {
     }
     fn ping(&self) -> Result<String> {
         Ok("llm.provider is \"none\": nothing to check".into())
+    }
+    fn describe(&self) -> String {
+        "no model (llm.provider = \"none\")".into()
     }
 }
 
@@ -315,6 +363,10 @@ impl Provider for Bedrock {
         }
         Ok(report)
     }
+
+    fn describe(&self) -> String {
+        format!("Bedrock via AWS profile \"{}\"", self.cfg.aws_profile)
+    }
 }
 
 const CLEANUP_SYSTEM: &str = "You clean up dictated text. The user message holds a raw speech \
@@ -400,5 +452,15 @@ mod tests {
         assert_eq!(NoModel.clean("raw words", &[]).unwrap(), "raw words");
         assert!(NoModel.notes("", "", "").is_err());
         assert_eq!(NoModel.model(Role::Notes), "none");
+    }
+
+    #[test]
+    fn aws_profiles_are_found_by_name() {
+        let config = "[default]\nregion = us-east-1\n\n[profile claude-code]\nsso_session = work\n[sso-session work]\n";
+        assert!(has_profile(config, "claude-code"));
+        assert!(has_profile(config, "default"));
+        assert!(!has_profile(config, "work"), "an sso-session is not a profile");
+        assert!(has_profile("[claude-code]\naws_access_key_id = x\n", "claude-code"));
+        assert!(!has_profile("", "claude-code"));
     }
 }

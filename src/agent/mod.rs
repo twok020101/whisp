@@ -155,7 +155,8 @@ fn choose_brain(cfg: &Config, tools: Arc<Toolbox>, system: &str, rt: &'static Ru
             Some(exe) => Ok(claude(exe)),
             None => bail!("[agent] brain is \"claude-code\" but Claude Code is not installed (no `claude` found)"),
         },
-        _ => Ok(match claude_code::find_exe() {
+        // A Mac with the Bedrock profile (the work one) stays on Bedrock; otherwise Claude Code.
+        _ => Ok(match claude_code::find_exe().filter(|_| !crate::llm::bedrock_configured(&cfg.llm)) {
             Some(exe) => claude(exe),
             None => bedrock(cfg, tools.clone(), system.to_owned(), rt),
         }),
@@ -1015,6 +1016,9 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
             let brain = match a.brain.trim().to_lowercase().as_str() {
                 "bedrock" => format!("Bedrock {}", a.model),
                 other => match claude_code::find_exe() {
+                    Some(_) if other == "auto" && crate::llm::bedrock_configured(&cfg.llm) => {
+                        format!("Bedrock {} (this Mac has the AWS profile \"{}\")", a.model, cfg.llm.aws_profile)
+                    }
                     Some(exe) => format!("Claude Code at {} ({})", exe.display(), a.claude_code_model),
                     None if other == "auto" => format!("Bedrock {} (Claude Code not found)", a.model),
                     None => "Claude Code (not installed!)".into(),

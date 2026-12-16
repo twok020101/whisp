@@ -562,7 +562,10 @@ fn doctor(cfg: &Config) -> Result<()> {
         Ok(s) => println!("✓ call detection works (Teams in a call: {})", s.in_call),
         Err(e) => println!("✗ call detection: {e:#}"),
     }
-    println!("  llm: {} via profile \"{}\" (run `whisp test-llm` to check access)", cfg.llm.provider, cfg.llm.aws_profile);
+    match llm::from_config(&cfg.llm, runtime()) {
+        Ok(l) => println!("  text model: {} (run `whisp test-llm` to check access)", l.describe()),
+        Err(e) => println!("✗ text model: {e:#}"),
+    }
     if cfg.agent.enabled {
         let brain = match cfg.agent.brain.as_str() {
             "bedrock" => "Bedrock".to_owned(),

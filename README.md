@@ -226,8 +226,9 @@ instructions. Files are only written under `write_roots` (your projects by defau
 **The brain.** `brain = "bedrock"` uses your organization's model. `brain = "claude-code"` uses the
 Claude Code already installed and signed in on the Mac: whisp starts the unmodified `claude`
 program with its own tools only (Claude Code's built-in tools are off), and never reads or stores
-Claude's sign-in. `"auto"` (the default) uses Claude Code when it is signed in and otherwise
-Bedrock.
+Claude's sign-in. `"auto"` (the default) uses Bedrock on a Mac that has the AWS profile set
+under `[llm]` (so a work Mac never sends text elsewhere), and otherwise the Claude Code installed
+there.
 
 **Resources.** Nothing extra loads until you use it. The wake word adds a small model (about 18 MB on disk) that listens
 on the built-in microphone (so AirPods stay in music quality) using a few percent of one core; it
@@ -266,7 +267,8 @@ whisper = "ggml-large-v3-turbo-q5_0.bin"
 unload_after_minutes = 10    # frees ~1 GB when idle
 
 [llm]
-provider = "bedrock"         # or "none": raw dictation, transcript-only meetings
+provider = "auto"            # Bedrock if this Mac has aws_profile, else the signed-in Claude Code;
+                             # or "bedrock", "claude-code", "none" (raw dictation, transcript-only meetings)
 aws_profile = "claude-code"
 aws_region = ""              # empty uses the profile's Region
 cleanup_model = "global.anthropic.claude-haiku-5-5"

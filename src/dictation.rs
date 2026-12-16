@@ -143,6 +143,9 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 status::set_hands_free(free);
             }
         }
+        if matches!(action, Some(Action::Start)) && cfg.dictation.cleanup {
+            llm.warm(); // Claude Code starts while you speak
+        }
         match action {
             Some(Action::Start) => match MicRecorder::start() {
                 Ok(r) => {

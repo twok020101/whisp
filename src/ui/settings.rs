@@ -11,7 +11,7 @@ use crate::diarize::Diarizer;
 use crate::llm::{ModelInfo, Role};
 use crate::shortcut::{Action, Shortcut};
 use crate::status;
-use crate::theme::{self, ACCENT, ACCENT2, DIM, MUTED, OK, WARN};
+use crate::theme::{self, ACCENT, ACCENT2, DIM, OK, WARN};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
@@ -521,8 +521,8 @@ impl App {
                     ),
                     Row::new(
                         "Model access",
-                        vec![theme::label(&format!("{} via AWS profile ", self.cfg.llm.provider)), theme::chip(&self.cfg.llm.aws_profile, MUTED)],
-                        "whisp uses the AWS profile on this Mac (SSO or keys you already have). It never stores credentials.",
+                        vec![theme::label(&self.llm.describe())],
+                        "Bedrock through the AWS profile on this Mac (SSO or keys you already have), or, on a Mac without it, the Claude Code signed in here. whisp never reads or stores credentials.",
                         Act::Info,
                     )
                     .group("Privacy"),
