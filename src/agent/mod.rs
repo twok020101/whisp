@@ -222,7 +222,7 @@ fn overlay_on() -> bool {
 /// Turns audio into text with the dictation settings (language, words, replacements).
 fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
     let dict = &cfg.dictation.replacements;
-    let words = dictionary::vocabulary(&cfg.dictation.words, dict);
+    let words = dictionary::dictation_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(audio, &opts)?;
     Ok(dictionary::apply(stt::join_text(&pieces).trim(), dict))

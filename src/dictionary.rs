@@ -17,6 +17,18 @@ pub fn vocabulary(words: &[String], replacements: &BTreeMap<String, String>) -> 
     out
 }
 
+/// The words Whisper is told to expect when you dictate or talk to the agent: your list, the
+/// written forms of your replacements, and your own name, which you say often and which Whisper
+/// rarely knows ("Kshitij" came out as "the Secretary"). Meetings leave the name out on purpose.
+pub fn dictation_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
+    let mut words = cfg.dictation.words.clone();
+    let name = cfg.meeting.my_name.trim();
+    if !name.is_empty() && name != "Me" {
+        words.push(name.to_owned());
+    }
+    vocabulary(&words, &cfg.dictation.replacements)
+}
+
 /// Replaces each heard phrase with its written form, case ignored, whole words only
 /// ("cube control" → "kubectl", but "cat" never changes "category"). Longer phrases go first,
 /// so "pie torch lightning" wins over "pie torch".
@@ -82,6 +94,16 @@ pub fn parse_replacement(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dictation_hints_carry_your_name() {
+        let mut cfg = crate::config::Config::default();
+        cfg.dictation.words = vec!["Bedrock".into()];
+        cfg.meeting.my_name = "Kshitij".into();
+        assert_eq!(dictation_vocabulary(&cfg), vec!["Bedrock".to_owned(), "Kshitij".to_owned()]);
+        cfg.meeting.my_name = "Me".into();
+        assert_eq!(dictation_vocabulary(&cfg), vec!["Bedrock".to_owned()]);
+    }
 
     fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
