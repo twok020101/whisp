@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::audio::{resample, rms, MicRecorder, SharedBuffer, WHISPER_RATE};
+use crate::overlay;
 use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
@@ -168,11 +169,23 @@ fn record(
     let mut pending_app: Vec<f32> = Vec::new();
     let (mut conf_sum, mut conf_len) = (0f64, 0f64);
     status::set_meeting(Some(title.clone()));
+    let mut captions = Captions::new(&title, cfg.meeting.captions);
+    let preview_opts = Options { language: &cfg.meeting.language, words: &words, vad: false };
 
     loop {
         let deadline = Instant::now() + chunk;
+        let mut next_preview = Instant::now() + PREVIEW_EVERY;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
+            if !captions.on {
+                continue;
+            }
+            captions.level(&tracks);
+            if Instant::now() >= next_preview {
+                captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, &preview_opts);
+                next_preview = Instant::now() + PREVIEW_EVERY;
+            }
+            captions.publish();
         }
         let stopping = stop.load(Ordering::Relaxed);
 
@@ -235,6 +248,11 @@ fn record(
             use std::io::Write;
             let _ = writeln!(live, "{text}");
         }
+        if let Some(line) = added.iter().max_by_key(|l| l.at_ms) {
+            captions.last = Some(caption(&line.speaker, &line.text));
+        }
+        captions.partial = None;
+        captions.publish();
         if cfg.meeting.alert_on_name && !names.is_empty() {
             for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name) {
                 if mention::find(&line.text, &names).is_none() {
@@ -269,6 +287,7 @@ fn record(
         }
     }
     drop(tracks);
+    drop(captions);
 
     let minutes = started.elapsed().as_secs() / 60;
     let mut heard_voices = std::collections::BTreeMap::new();
@@ -327,6 +346,107 @@ fn record(
     platform::play_sound("Glass");
     log::info!("■ saved {}", note_path.display());
     Ok(note_path)
+}
+
+/// How often the live captions re-read the words being said, and how much of them.
+const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+const PREVIEW_SECONDS: usize = 6;
+/// Characters of each caption line: two lines fit the floating panel.
+const CAPTION_CHARS: usize = 64;
+
+/// Live captions while a call is recorded: the last line said, the words being said now and
+/// the call's level, in the UI and, when wanted, the floating panel. Gone when dropped.
+struct Captions {
+    on: bool,
+    title: String,
+    started: Instant,
+    last: Option<String>,
+    partial: Option<String>,
+    levels: std::collections::VecDeque<f32>,
+}
+
+impl Captions {
+    fn new(title: &str, on: bool) -> Self {
+        let c = Self { on, title: title.to_owned(), started: Instant::now(), last: None, partial: None, levels: Default::default() };
+        c.publish();
+        c
+    }
+
+    /// The louder side of the last 200 ms, for the level meter.
+    fn level(&mut self, tracks: &Tracks) {
+        let tail = |b: &SharedBuffer| rms(&b.copy_from(b.len().saturating_sub(b.rate as usize / 5)));
+        let loudest = tracks.app.as_ref().map_or(0.0, |t| tail(&t.buffer)).max(tail(&tracks.mic.buffer));
+        if self.levels.len() >= overlay::LEVELS {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(crate::live::display_level(loudest));
+    }
+
+    fn text(&self) -> String {
+        [self.last.as_deref(), self.partial.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    }
+
+    fn publish(&self) {
+        status::set_meeting_partial(self.partial.clone());
+        if self.on {
+            overlay::meeting(Some(overlay::State {
+                phase: overlay::Phase::Meeting,
+                text: self.text(),
+                levels: self.levels.iter().copied().collect(),
+                seconds: self.started.elapsed().as_secs_f32(),
+                title: self.title.clone(),
+                ..overlay::State::default()
+            }));
+        }
+    }
+}
+
+impl Drop for Captions {
+    fn drop(&mut self) {
+        status::set_meeting_partial(None);
+        if self.on {
+            overlay::meeting(None);
+        }
+    }
+}
+
+/// "Others: …the end of what they said", short enough for one line of the panel.
+fn caption(who: &str, text: &str) -> String {
+    let room = CAPTION_CHARS.saturating_sub(who.chars().count() + 2).max(16);
+    format!("{who}: {}", overlay::tail(text, room))
+}
+
+/// The words being said now, from whichever side is talking (the call first), before their
+/// chunk is transcribed properly. Only audible sound is read, as in the chunks.
+fn preview(stt: &Transcriber, tracks: &Tracks, mic_focus: &Focus, cfg: &Config, opts: &Options) -> Option<String> {
+    let window = |b: &SharedBuffer| {
+        let n = PREVIEW_SECONDS * b.rate as usize;
+        resample(&b.copy_from(b.len().saturating_sub(n)), b.rate, WHISPER_RATE)
+    };
+    // Something kept in the last two seconds: someone is talking now.
+    let talking = |keep: &[std::ops::Range<usize>], len: usize| keep.iter().any(|r| r.end + 2 * WHISPER_RATE as usize > len);
+    let say = |audio: &[f32], keep: &[std::ops::Range<usize>]| -> Option<String> {
+        let text = crate::stt::join_text(&transcribe_kept(stt, audio, keep, opts).ok()?);
+        let text = crate::dictionary::apply(text.trim(), &cfg.dictation.replacements);
+        (!text.is_empty()).then_some(text)
+    };
+    if let Some(tap) = &tracks.app {
+        let clip = window(&tap.buffer);
+        let keep = focus::audible(&clip);
+        if talking(&keep, clip.len()) {
+            return say(&clip, &keep).map(|t| caption(OTHERS, &t));
+        }
+    }
+    let clip = window(&tracks.mic.buffer);
+    // Steady room noise is not someone talking, even where the voice filter keeps it for Whisper.
+    if !talking(&focus::audible(&clip), clip.len()) {
+        return None;
+    }
+    let keep = if tracks.app.is_some() && cfg.dictation.only_my_voice { mic_focus.clone().find(&clip) } else { focus::audible(&clip) };
+    if !talking(&keep, clip.len()) {
+        return None;
+    }
+    say(&clip, &keep).map(|t| caption(&cfg.meeting.my_name, &t))
 }
 
 /// Whisper's pieces for the stretches of `audio` in `keep`, timed against `audio`. Nothing to
@@ -518,5 +638,32 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
     }
     if let Some((s, _)) = session {
         let _ = s.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captions_keep_the_speaker_and_the_newest_words() {
+        let c = caption("Others", "so the plan is that we move the launch to Thursday and the pricing deck goes out on Monday");
+        assert!(c.starts_with("Others: …"), "{c}");
+        assert!(c.ends_with("goes out on Monday"), "{c}");
+        assert!(c.chars().count() <= CAPTION_CHARS + 2, "{c}");
+        assert_eq!(caption("Kshitij", "ok, sounds good"), "Kshitij: ok, sounds good");
+    }
+
+    #[test]
+    fn captions_show_the_last_line_then_what_is_said_now() {
+        let mut c = Captions::new("Teams call", false);
+        assert_eq!(c.text(), "");
+        c.last = Some(caption("Others", "can we move the launch?"));
+        c.partial = Some(caption("Kshitij", "yes, I'll update"));
+        assert_eq!(c.text(), "Others: can we move the launch?\nKshitij: yes, I'll update");
+        c.publish();
+        assert_eq!(status::snapshot().meeting_partial.as_deref(), Some("Kshitij: yes, I'll update"));
+        drop(c);
+        assert_eq!(status::snapshot().meeting_partial, None);
     }
 }

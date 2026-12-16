@@ -105,6 +105,13 @@ be to count as background. `only_my_voice = false` turns it all off.
   repeat what Teams played through your speakers are dropped.
 - **Languages:** each chunk is detected separately, so English and Hindi calls both work. Notes are
   written in English.
+- **Live captions:** while a call is recorded, a small floating panel shows the last line said and
+  the words being said now, with who said them (about every 1.5 s; the careful pass follows every
+  15 s). The Now screen shows the same. whisp asks macOS to keep the panel out of screen shares;
+  check once before you present. `captions = false` turns the panel off.
+- **Only sound is transcribed:** silent stretches of either track (a muted call) never reach
+  Whisper, which otherwise invents words over silence. Your own name is never among Whisper's hints
+  in meetings, and a name alert needs the name in audible call audio.
 - **Files:** `~/Notes/whisp/2026-12-15 1030 Teams call 10:30.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved.
@@ -179,9 +186,10 @@ auto_record = true
 apps = ["com.microsoft.teams"]
 my_name = "Me"
 language = "auto"            # per-chunk detection (English / Hindi)
-chunk_seconds = 30
+chunk_seconds = 15
 end_after_seconds = 20
 notes_dir = "/Users/you/Notes/whisp"
+captions = true              # live captions in a floating panel during calls
 
 [models]
 whisper = "ggml-large-v3-turbo-q5_0.bin"

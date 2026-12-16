@@ -29,6 +29,8 @@ pub enum Phase {
     Copied,
     /// Nothing was heard, or something failed: `text` says what.
     Failed,
+    /// A call being recorded: live captions in `text`.
+    Meeting,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -43,6 +45,8 @@ pub struct State {
     pub auto_stop_in: Option<f32>,
     /// Seconds since the recording started.
     pub seconds: f32,
+    /// What is being recorded (captions only: the call's title).
+    pub title: String,
 }
 
 struct Proc {
@@ -83,13 +87,13 @@ fn spawn() -> Option<Proc> {
 }
 
 fn send(state: &State) {
+    if let Ok(mut l) = LAST.lock() {
+        *l = Some(state.clone());
+    }
     if !cfg!(target_os = "macos") {
         return;
     }
     let Ok(line) = serde_json::to_string(state) else { return };
-    if let Ok(mut l) = LAST.lock() {
-        *l = Some(state.clone());
-    }
     let mut guard = PROC.lock().unwrap_or_else(|e| e.into_inner());
     // A hidden overlay that isn't running needn't be started.
     if guard.is_none() && state.phase == Phase::Hidden {
@@ -115,6 +119,21 @@ pub fn show(state: &State) {
     send(state);
 }
 
+/// Live captions while a call is recorded (`None` when it ends). A dictation in progress keeps
+/// the panel; the captions come back when it is done.
+pub fn meeting(state: Option<State>) {
+    if let Ok(mut m) = MEETING.lock() {
+        *m = state.clone();
+    }
+    let dictating = LAST.lock().map(|l| l.as_ref().is_some_and(|s| !matches!(s.phase, Phase::Hidden | Phase::Meeting))).unwrap_or(false);
+    if !dictating {
+        send(&state.unwrap_or_default());
+    }
+}
+
+/// The captions to go back to when a dictation's panel closes.
+static MEETING: Mutex<Option<State>> = Mutex::new(None);
+
 /// Shows a last state for a moment, then hides the overlay.
 pub fn flash(state: State, for_how_long: Duration) {
     send(&state);
@@ -127,8 +146,10 @@ pub fn flash(state: State, for_how_long: Duration) {
     });
 }
 
+/// Hides the panel, or goes back to the call's captions if one is being recorded.
 pub fn hide() {
-    send(&State::default());
+    let back = MEETING.lock().ok().and_then(|m| m.clone());
+    send(&back.unwrap_or_default());
 }
 
 /// What was shown last, so `flash` knows whether to hide it.
@@ -157,6 +178,26 @@ pub fn run() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
+    fn shown() -> Phase {
+        LAST.lock().unwrap().as_ref().map(|s| s.phase).unwrap_or_default()
+    }
+
+    #[test]
+    fn captions_give_way_to_dictation_and_come_back() {
+        let captions = |text: &str| State { phase: Phase::Meeting, text: text.into(), ..State::default() };
+        meeting(Some(captions("Others: hello")));
+        assert_eq!(shown(), Phase::Meeting);
+        show(&State { phase: Phase::Listening, ..State::default() });
+        meeting(Some(captions("Others: still talking")));
+        assert_eq!(shown(), Phase::Listening, "a dictation keeps the panel");
+        hide();
+        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: still talking"));
+        meeting(None);
+        assert_eq!(shown(), Phase::Hidden);
+        hide();
+        assert_eq!(shown(), Phase::Hidden);
+    }
+
     #[test]
     fn state_round_trips_as_one_line() {
         let s = State {
@@ -166,6 +207,7 @@ mod tests {
             hands_free: true,
             auto_stop_in: Some(1.2),
             seconds: 3.0,
+            title: "Teams call".into(),
         };
         let line = serde_json::to_string(&s).unwrap();
         assert!(!line.contains('\n'));

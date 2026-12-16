@@ -18,11 +18,19 @@ use crate::shortcut::{Action, Shortcut, Shortcuts};
 use crate::stt::Transcriber;
 use crate::{status, theme, transcript};
 
+/// The settings in use are one copy for the whole program, so tests that change them take turns,
+/// each starting from its own.
+fn live_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn app_with(cfg: Config, cfg_path: Option<PathBuf>) -> (App, Arc<Shortcuts>, Receiver<Msg>) {
     let rt: &'static tokio::runtime::Runtime = Box::leak(Box::new(tokio::runtime::Runtime::new().unwrap()));
     let llm: Arc<dyn Provider> = Arc::from(crate::llm::from_config(&cfg.llm, rt).unwrap());
     let stt = Arc::new(Transcriber::new("x".into(), "y".into(), 0));
     let cfg = Arc::new(cfg);
+    crate::config::set_live(cfg.clone());
     let (shortcuts, _) = Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
     let shortcuts = Arc::new(shortcuts);
     let manual = Arc::new(Manual::new(cfg.clone(), stt.clone(), llm.clone()));
@@ -100,6 +108,7 @@ fn every_screen_draws() {
     );
     std::fs::write(dir.join("2026-12-15 1000 Standup.md"), note).unwrap();
     std::fs::write(dir.join("2026-12-14 1600 Pricing review.md"), transcript::note_markdown("Pricing review", "2026-12-14 16:00", 30, None, "[00:00] Kshitij (en): ok\n")).unwrap();
+    let _live = live_lock();
     let (mut app, _, _) = app_with(cfg, None);
     app.models = vec![
         ModelInfo { id: "global.anthropic.claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), provider: "Anthropic".into(), kind: "profile" },
@@ -169,6 +178,24 @@ fn every_screen_draws() {
     status::set_partial("");
     status::set_phase(status::Phase::Idle);
 
+    // A call being recorded: its lines, then the words being said now.
+    status::set_meeting(Some("Teams call 14:30".into()));
+    status::push_log("14:31:05 [00:12] Others (en): can we move the launch to Thursday?".into());
+    status::push_log("14:31:20 [00:27] Kshitij (en): yes, I'll update the plan today".into());
+    status::set_meeting_partial(Some("Others: and the pricing deck goes out on".into()));
+    let text = draw(&mut app, &mut term, "130-now-meeting");
+    assert!(text.contains("can we move the launch"), "the call's lines show");
+    assert!(text.contains("the pricing deck goes out"), "and what is being said now");
+    // A long call: the newest lines stay in sight however long the lines are.
+    for i in 0..40 {
+        status::push_log(format!("14:40:{i:02} [10:{i:02}] Others (en): line {i} of a long call where people keep talking about the plan"));
+    }
+    let text = draw(&mut app, &mut term, "130-now-meeting-long");
+    assert!(text.contains("line 39 of a long call"), "the newest line shows");
+    assert!(text.contains("the pricing deck goes out"), "with what is being said now under it");
+    status::set_meeting_partial(None);
+    status::set_meeting(None);
+
     // Small and tiny terminals still draw.
     for (w, h) in [(80, 24), (60, 16), (30, 8)] {
         let mut small = Terminal::new(TestBackend::new(w, h)).unwrap();
@@ -186,6 +213,7 @@ fn settings_sets_and_saves_a_shortcut() {
     let cfg_path = dir.join("config.toml");
     let mut cfg = Config::default();
     cfg.llm.provider = "none".into();
+    let _live = live_lock();
     let (mut app, shortcuts, rx) = app_with(cfg, Some(cfg_path.clone()));
     app.go_section(Section::General);
 
@@ -233,6 +261,7 @@ fn only_my_voice_cycles_and_saves() {
     let cfg_path = dir.join("config.toml");
     let mut cfg = Config::default();
     cfg.llm.provider = "none".into();
+    let _live = live_lock();
     let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
     app.go_section(Section::General);
     let row = app.setting_rows().iter().position(|r| r.label == "Only my voice").expect("the row is there");
@@ -260,6 +289,7 @@ fn you_saves_name_spellings_and_a_heard_name() {
     let cfg_path = dir.join("config.toml");
     let mut cfg = Config::default();
     cfg.llm.provider = "none".into();
+    let _live = live_lock();
     let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
     app.go_section(Section::You);
 
@@ -303,6 +333,7 @@ fn dictionary_adds_edits_and_removes() {
     std::fs::write(&cfg_path, "# mine\n[meeting]\nmy_name = \"K\"\n").unwrap();
     let mut cfg = Config::default();
     cfg.llm.provider = "none".into();
+    let _live = live_lock();
     let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
     app.go_section(Section::Dictionary);
 
@@ -346,6 +377,7 @@ fn palette_finds_and_runs_commands() {
     let mut cfg = Config::default();
     cfg.llm.provider = "none".into();
     cfg.meeting.notes_dir = temp_dir("palette");
+    let _live = live_lock();
     let (mut app, _, _) = app_with(cfg.clone(), None);
     app.overlay = Some(Overlay::Palette { query: "dict".into(), sel: 0 });
     let items = app.palette_items();

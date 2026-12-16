@@ -219,6 +219,7 @@ fn meter(
                 hands_free: free,
                 auto_stop_in: countdown,
                 seconds: started.elapsed().as_secs_f32(),
+                ..overlay::State::default()
             });
         }
         if auto && heard == Heard::Done {

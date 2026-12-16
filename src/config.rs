@@ -110,6 +110,9 @@ pub struct Meeting {
     pub alert_on_name: bool,
     /// Minutes of the call the catch-up covers.
     pub catch_up_minutes: u32,
+    /// Live captions in a small floating panel while a call is recorded: the last line said and
+    /// the words being said now.
+    pub captions: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +186,7 @@ impl Default for Meeting {
             name_heard_as: Vec::new(),
             alert_on_name: true,
             catch_up_minutes: 5,
+            captions: true,
         }
     }
 }

@@ -96,6 +96,7 @@ pub(crate) enum Act {
     MyVoice,
     UpdateMode,
     Speakers,
+    Captions,
     AutoRecord,
     NotesDir,
     /// A learned voice (x forgets it).
@@ -444,6 +445,12 @@ impl App {
                     )
                     .group("Recording"),
                     Row::new(
+                        "Live captions",
+                        on_off(m.captions, "a floating panel with what is being said"),
+                        "While a call is recorded, a small panel over every app shows the last line said and the words being said now, with who said them. whisp asks macOS to leave it out of screen shares; check once before you present. Applies from the next call.",
+                        Act::Captions,
+                    ),
+                    Row::new(
                         "Tell voices apart",
                         voices,
                         "After a call, whisp separates the remote voices into Speaker 1, Speaker 2… and uses names it has learned. Runs on this Mac.",
@@ -690,6 +697,10 @@ impl App {
             Act::Speakers => {
                 let on = !self.cfg.meeting.speakers;
                 self.save_flag("meeting", "speakers", on, "Telling voices apart", "from the next call", |c| c.meeting.speakers = on);
+            }
+            Act::Captions => {
+                let on = !self.cfg.meeting.captions;
+                self.save_flag("meeting", "captions", on, "Live captions", "from the next call", |c| c.meeting.captions = on);
             }
             Act::AutoRecord => {
                 let on = !self.cfg.meeting.auto_record;
