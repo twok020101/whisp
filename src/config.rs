@@ -71,6 +71,14 @@ pub struct Dictation {
     /// A small floating panel at the bottom of the screen while you dictate: the level, the
     /// words so far, the pause countdown, then what was pasted.
     pub overlay: bool,
+    /// Keep only the voice of the person at the microphone. Voices well below yours (people
+    /// talking behind you) and background noise are silenced before Whisper hears them, and,
+    /// once whisp has learnt your voice, loud speech that isn't you too. Also applies to your
+    /// side of a call (the microphone track).
+    pub only_my_voice: bool,
+    /// How much quieter than you a voice must be to count as background, in dB. Lower drops
+    /// more: 12 suits most offices, 8 a crowded floor, 18 keeps a soft-spoken colleague nearby.
+    pub background_db: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +162,8 @@ impl Default for Dictation {
             auto_stop_seconds: 2.0,
             live_preview: true,
             overlay: true,
+            only_my_voice: true,
+            background_db: 12.0,
         }
     }
 }

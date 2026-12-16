@@ -14,7 +14,8 @@ use crate::audio::{resample, rms, MicRecorder, SharedBuffer, WHISPER_RATE};
 use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
-use crate::stt::{Options, Piece, Transcriber};
+use crate::focus::{self, Focus};
+use crate::stt::{self, Options, Piece, Transcriber};
 use crate::diarize::{Diarizer, TrackFile};
 use crate::voices::{self, Voices};
 use crate::{mention, stats, status};
@@ -150,11 +151,12 @@ fn record(
     let names = mention::names(&cfg.meeting.my_name, &cfg.meeting.name_heard_as);
     let mut throttle = mention::Throttle::default();
     let known_voices = Voices::load();
-    // Whisper spells your name right more often when it expects it.
+    // Your own name stays out of Whisper's hints: over a quiet call it reads them back as if
+    // someone spoke, and a name it invents would raise an alert.
     let mut words = crate::dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
-    if cfg.meeting.my_name != "Me" {
-        words.push(cfg.meeting.my_name.clone());
-    }
+    words.retain(|w| mention::find(w, &names).is_none());
+    // Your voice, remembered across chunks, so colleagues behind you stay out of your lines.
+    let mut mic_focus = Focus::new(cfg.dictation.background_db);
 
     let chunk = Duration::from_secs(u64::from(cfg.meeting.chunk_seconds.max(5)));
     let mut transcript = Transcript::default();
@@ -204,8 +206,17 @@ fn record(
         let mic_audio = std::mem::take(&mut pending_mic);
         let app_audio = std::mem::take(&mut pending_app);
         let opts = Options { language: &cfg.meeting.language, words: &words, vad: true };
-        let mic_pieces = stt.transcribe(&mic_audio, &opts);
-        let app_pieces = if app_audio.is_empty() { Ok(Vec::new()) } else { stt.transcribe(&app_audio, &opts) };
+        // Only sound goes to Whisper: over silence (a muted call) it invents words.
+        let app_keep = focus::audible(&app_audio);
+        let mic_keep = if tracks.app.is_some() && cfg.dictation.only_my_voice {
+            // On a call everyone else is on the app track; the mic is you, minus the office.
+            mic_focus.find(&mic_audio)
+        } else {
+            // In a room everyone is on the mic: keep every voice.
+            focus::audible(&mic_audio)
+        };
+        let mic_pieces = transcribe_kept(&stt, &mic_audio, &mic_keep, &opts);
+        let app_pieces = transcribe_kept(&stt, &app_audio, &app_keep, &opts);
         for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
             conf_sum += f64::from(p.confidence) * p.text.len() as f64;
             conf_len += p.text.len() as f64;
@@ -226,7 +237,16 @@ fn record(
         }
         if cfg.meeting.alert_on_name && !names.is_empty() {
             for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name) {
-                if mention::find(&line.text, &names).is_some() && throttle.ready(Instant::now()) {
+                if mention::find(&line.text, &names).is_none() {
+                    continue;
+                }
+                let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms));
+                let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).max(a + 1);
+                if focus::coverage(&app_keep, a..b) < 0.3 {
+                    log::info!("ignored your name heard over silence on the call: \"{}\"", line.text);
+                    continue;
+                }
+                if throttle.ready(Instant::now()) {
                     // Whose voice it was, when they have been named in an earlier meeting.
                     let who = diarizer
                         .as_ref()
@@ -307,6 +327,22 @@ fn record(
     platform::play_sound("Glass");
     log::info!("■ saved {}", note_path.display());
     Ok(note_path)
+}
+
+/// Whisper's pieces for the stretches of `audio` in `keep`, timed against `audio`. Nothing to
+/// transcribe, nothing heard.
+fn transcribe_kept(stt: &Transcriber, audio: &[f32], keep: &[std::ops::Range<usize>], opts: &Options) -> Result<Vec<Piece>> {
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let joined = focus::join_mapped(audio, keep);
+    let back = |ms: u64| (joined.original(ms_index(ms)) as u64) * 1000 / u64::from(WHISPER_RATE);
+    Ok(stt
+        .transcribe(&joined.samples, opts)?
+        .into_iter()
+        .filter(|p| !stt::is_prompt_echo(&p.text, opts.words))
+        .map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p })
+        .collect())
 }
 
 fn ms_index(ms: u64) -> usize {

@@ -315,7 +315,7 @@ impl App {
                 match rows.get(sel).map(|r| &r.act) {
                     Some(Act::Shortcut(_)) => v.extend([("e", "type it"), ("x", "off"), ("d", "default")]),
                     Some(Act::Word(_)) | Some(Act::Replacement(_)) => v.push(("x", "remove")),
-                    Some(Act::Voice(_)) => v.push(("x", "forget")),
+                    Some(Act::Voice(_)) | Some(Act::MyVoice) => v.push(("x", "forget")),
                     _ => {}
                 }
                 match self.section {

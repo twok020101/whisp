@@ -228,6 +228,33 @@ fn settings_sets_and_saves_a_shortcut() {
 }
 
 #[test]
+fn only_my_voice_cycles_and_saves() {
+    let dir = temp_dir("only-me");
+    let cfg_path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    let (mut app, _, _) = app_with(cfg, Some(cfg_path.clone()));
+    app.go_section(Section::General);
+    let row = app.setting_rows().iter().position(|r| r.label == "Only my voice").expect("the row is there");
+    app.rows_sel[Section::General.index()] = row;
+    let mut term = Terminal::new(TestBackend::new(110, 34)).unwrap();
+    let text = draw(&mut app, &mut term, "110-only-my-voice");
+    assert!(text.contains("normal: drops voices 12 dB quieter"), "{text}");
+
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        app.settings_key(press(KeyCode::Enter));
+        let saved = Config::load(Some(&cfg_path)).unwrap().dictation;
+        seen.push(if saved.only_my_voice { saved.background_db.to_string() } else { "off".into() });
+    }
+    assert_eq!(seen, ["18", "off", "8", "12"], "normal, gentle, off, strict, normal");
+
+    app.go_section(Section::You);
+    assert!(app.setting_rows().iter().any(|r| r.label == "Your voice" && r.act == settings::Act::MyVoice));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn you_saves_name_spellings_and_a_heard_name() {
     let dir = temp_dir("you");
     let cfg_path = dir.join("config.toml");

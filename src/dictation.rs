@@ -16,6 +16,8 @@ use crate::platform::{self, KeyEvent};
 use crate::stt::{self, Options, Transcriber};
 use crate::live::{AutoStop, Session};
 use crate::overlay;
+use crate::focus::{self, Focus};
+use crate::myvoice::{self, Checked};
 use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
@@ -205,13 +207,42 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
     }
 }
 
+/// Your voice from the recording: voices well below yours and noise left out, and, once whisp
+/// knows your voice, loud stretches that aren't you. The whole recording with `only_my_voice` off.
+fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
+    if !cfg.dictation.only_my_voice {
+        return audio.to_vec();
+    }
+    let keep = Focus::new(cfg.dictation.background_db).find(audio);
+    let loud_s = focus::seconds(&keep);
+    let checked = match myvoice::get() {
+        Some(me) if !keep.is_empty() => me.check(audio, keep),
+        _ => Checked { keep, dropped_s: 0.0 },
+    };
+    let total_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
+    log::info!(
+        "your voice: kept {:.1} s of {total_s:.1} s ({:.1} s quieter than you, {:.1} s not your voice)",
+        focus::seconds(&checked.keep),
+        (total_s - loud_s).max(0.0),
+        checked.dropped_s
+    );
+    focus::join(audio, &checked.keep)
+}
+
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
     let dict = &cfg.dictation.replacements;
     let words = dictionary::vocabulary(&cfg.dictation.words, dict);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     status::set_phase(status::Phase::Transcribing);
-    let pieces = stt.transcribe(audio, &opts);
+    let heard = my_voice(cfg, audio);
+    if heard.is_empty() {
+        status::set_phase(status::Phase::Idle);
+        overlay_result(cfg, overlay::Phase::Failed, "Only voices behind you: nothing pasted");
+        log::info!("only background voices heard");
+        return Ok(());
+    }
+    let pieces = stt.transcribe(&heard, &opts);
     let pieces = match pieces {
         Ok(p) => p,
         Err(e) => {

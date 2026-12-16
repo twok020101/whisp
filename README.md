@@ -85,6 +85,16 @@ countdown once you pause, then what was pasted. The same live view is in the ter
 `overlay = false` turns the panel off; `live_preview = false` keeps the meter but stops the
 running transcription (it re-reads the last 25 seconds about once a second on the GPU).
 
+**Only your voice.** In an office, people talk behind you. You sit close to the microphone, so your
+voice arrives much louder than theirs (a colleague two metres away is about 12 dB quieter). whisp
+measures your level and silences everything well below it before Whisper hears it. The same
+check decides when hands-free dictation has finished, and what the live words show, so chatter
+behind you doesn't keep a dictation open. With the voice model downloaded, whisp also learns your
+voiceprint from your own dictations (numbers only, in `voices.json`). After a few, it drops
+speech that is loud but clearly not you, such as someone leaning over your shoulder. On a call
+the same filter cleans your microphone track. `background_db` sets how much quieter a voice must
+be to count as background. `only_my_voice = false` turns it all off.
+
 ## How meetings work
 
 - **Call detection** reads CoreAudio's list of processes using audio, as OpenWhispr does: when a
@@ -160,6 +170,8 @@ replacements = { "cube control" = "kubectl" }   # heard = written, whole words, 
 auto_stop_seconds = 2.0      # hands-free dictation ends after this much silence; 0 = press again
 live_preview = true          # show the words while you speak
 overlay = true               # the floating panel while dictating
+only_my_voice = true         # drop voices behind you and background noise (also your side of calls)
+background_db = 12.0         # how much quieter than you a voice must be to be dropped (8 = stricter)
 
 [meeting]
 hotkey = "ctrl+option+m"     # starts/stops a recording from any app; "" turns it off

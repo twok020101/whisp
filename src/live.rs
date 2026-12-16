@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::config::Config;
+use crate::focus::{self, Focus};
 use crate::stt::{self, Options, Transcriber};
 use crate::{dictionary, overlay, status};
 
@@ -33,16 +34,24 @@ pub fn display_level(rms: f32) -> f32 {
 }
 
 /// Tells speech from silence on 100 ms frames, against the room's noise: the quietest frame of
-/// the last 3 seconds (speech always has gaps that fall back to it).
+/// the last 3 seconds (speech always has gaps that fall back to it). With `only_my_voice`, speech
+/// must also be near the level of the person at the microphone, so colleagues talking behind
+/// them count as silence and don't hold a hands-free dictation open.
 #[derive(Debug, Clone, Default)]
 pub struct Pause {
     recent: std::collections::VecDeque<f32>,
+    /// Levels of the recent frames that sounded like speech, to find how loud you are.
+    voices: std::collections::VecDeque<f32>,
+    /// Speech this many dB below yours is background (None: any speech counts).
+    quieter_db: Option<f32>,
     speech_s: f32,
     silence_s: f32,
     listened_s: f32,
 }
 
 const FLOOR_FRAMES: usize = 30;
+/// Frames of speech the level of your voice is taken from (8 s).
+const VOICE_FRAMES: usize = 80;
 
 /// What the pause detector says after a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +65,11 @@ pub enum Heard {
 }
 
 impl Pause {
+    /// `quieter_db`: speech this much quieter than yours counts as silence.
+    pub fn new(quieter_db: Option<f32>) -> Self {
+        Self { quieter_db, ..Self::default() }
+    }
+
     /// Feeds one frame (its RMS and length) and says where the dictation is, given the pause
     /// that ends it (`stop_after` seconds; None: pauses never end it, as while the key is held).
     pub fn frame(&mut self, rms: f32, secs: f32, stop_after: Option<f32>) -> Heard {
@@ -65,7 +79,17 @@ impl Pause {
         }
         self.recent.push_back(rms);
         let floor = self.recent.iter().copied().fold(f32::MAX, f32::min);
-        let speech = rms > (floor * 4.0).max(0.008);
+        let mut speech = rms > (floor * 4.0).max(0.008);
+        if let (true, Some(q)) = (speech, self.quieter_db) {
+            if self.voices.len() >= VOICE_FRAMES {
+                self.voices.pop_front();
+            }
+            self.voices.push_back(rms);
+            let mut sorted: Vec<f32> = self.voices.iter().copied().collect();
+            sorted.sort_by(f32::total_cmp);
+            let yours = sorted[(sorted.len() - 1) * 9 / 10];
+            speech = rms >= yours * 10f32.powf(-q / 20.0);
+        }
         if speech {
             self.speech_s += secs;
             self.silence_s = 0.0;
@@ -116,12 +140,13 @@ impl Session {
         let hands_free = Arc::new(AtomicBool::new(false));
         let partial = Arc::new(Mutex::new(String::new()));
         let stop_after = cfg.dictation.auto_stop_seconds;
+        let quieter_db = cfg.dictation.only_my_voice.then_some(cfg.dictation.background_db);
         let show_overlay = cfg.dictation.overlay;
         {
             let (stop, hands_free, partial, buffer) = (stop.clone(), hands_free.clone(), partial.clone(), buffer.clone());
             std::thread::Builder::new()
                 .name("whisp-meter".into())
-                .spawn(move || meter(buffer, stop, hands_free, partial, stop_after, show_overlay, id, auto_stop))
+                .spawn(move || meter(buffer, stop, hands_free, partial, stop_after, quieter_db, show_overlay, id, auto_stop))
                 .ok();
         }
         if cfg.dictation.live_preview {
@@ -131,7 +156,7 @@ impl Session {
             let language = cfg.dictation.language.clone();
             std::thread::Builder::new()
                 .name("whisp-preview".into())
-                .spawn(move || preview(buffer, stt, stop, partial, &words, &dict, &language))
+                .spawn(move || preview(buffer, stt, stop, partial, &words, &dict, &language, quieter_db))
                 .ok();
         }
         Self { stop, hands_free, partial }
@@ -157,12 +182,13 @@ fn meter(
     hands_free: Arc<AtomicBool>,
     partial: Arc<Mutex<String>>,
     stop_after: f32,
+    quieter_db: Option<f32>,
     show_overlay: bool,
     id: u64,
     auto_stop: Sender<AutoStop>,
 ) {
     let mut read = 0usize;
-    let mut pause = Pause::default();
+    let mut pause = Pause::new(quieter_db);
     let mut levels: Vec<f32> = Vec::new();
     let started = Instant::now();
     while !stop.load(Ordering::Relaxed) {
@@ -202,6 +228,7 @@ fn meter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview(
     buffer: SharedBuffer,
     stt: Arc<Transcriber>,
@@ -210,10 +237,11 @@ fn preview(
     words: &[String],
     dict: &std::collections::BTreeMap<String, String>,
     language: &str,
+    quieter_db: Option<f32>,
 ) {
     let opts = Options { language, words, vad: false };
     let mut last_len = 0usize;
-    let mut speech = Pause::default();
+    let mut speech = Pause::new(quieter_db);
     let mut read = 0usize;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
@@ -230,7 +258,15 @@ fn preview(
         last_len = len;
         let window = PREVIEW_WINDOW_S * buffer.rate as usize;
         let start = len.saturating_sub(window);
-        let clip = audio::resample(&buffer.copy_from(start), buffer.rate, WHISPER_RATE);
+        let mut clip = audio::resample(&buffer.copy_from(start), buffer.rate, WHISPER_RATE);
+        if let Some(q) = quieter_db {
+            // Only your voice, as the final pass will hear it.
+            let keep = Focus::new(q).find(&clip);
+            if keep.is_empty() {
+                continue;
+            }
+            clip = focus::join(&clip, &keep);
+        }
         if stop.load(Ordering::Relaxed) {
             break;
         }
@@ -346,6 +382,29 @@ mod tests {
         assert_eq!(got.0, 7);
         drop(session);
         let _ = feeder.join();
+    }
+
+    /// Colleagues talking behind you: words 16 dB below your voice, with gaps between them.
+    fn chatter(p: &mut Pause, secs: f32) -> Heard {
+        let mut last = Heard::Talking;
+        for i in 0..(secs / 0.1).round() as usize {
+            last = p.frame(if i % 3 == 2 { 0.003 } else { 0.032 }, 0.1, Some(2.0));
+        }
+        last
+    }
+
+    #[test]
+    fn chatter_behind_you_does_not_hold_the_dictation_open() {
+        let mut p = Pause::new(Some(12.0));
+        feed(&mut p, 0.003, 0.5, 2.0);
+        assert_eq!(feed(&mut p, 0.2, 2.0, 2.0), Heard::Talking);
+        assert!(matches!(chatter(&mut p, 1.0), Heard::Pausing { .. }), "their voices count as a pause");
+        assert_eq!(chatter(&mut p, 1.1), Heard::Done);
+        // Without the filter, the same chatter keeps it open.
+        let mut p = Pause::new(None);
+        feed(&mut p, 0.003, 0.5, 2.0);
+        feed(&mut p, 0.2, 2.0, 2.0);
+        assert_eq!(chatter(&mut p, 3.0), Heard::Talking);
     }
 
     #[test]

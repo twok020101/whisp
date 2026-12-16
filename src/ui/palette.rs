@@ -94,6 +94,7 @@ impl App {
             item("Switch", "▭", "Floating overlay", on(d.overlay), "", Cmd::Toggle(Act::Overlay)),
             item("Switch", "≋", "Words as you speak", on(d.live_preview), "", Cmd::Toggle(Act::LivePreview)),
             item("Switch", "◷", "Finish hands-free dictation on a pause", if d.auto_stop_seconds > 0.0 { "on now" } else { "off now" }, "", Cmd::Toggle(Act::AutoStop)),
+            item("Switch", "◐", "Only my voice", if d.only_my_voice { "on now" } else { "off now" }, "", Cmd::Toggle(Act::OnlyMe)),
             item("Switch", "◆", "Name alerts", on(m.alert_on_name), "", Cmd::Toggle(Act::Alerts)),
             item("Switch", "◉", "Tell voices apart", on(m.speakers), "", Cmd::Toggle(Act::Speakers)),
             item("Switch", "◎", "Record Teams calls automatically", on(m.auto_record), "", Cmd::Toggle(Act::AutoRecord)),

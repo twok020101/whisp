@@ -38,12 +38,7 @@ impl Diarizer {
         if !Self::available(models) {
             bail!("speaker models missing. Run `whisp models pull`.");
         }
-        let embedding = SpeakerEmbeddingExtractorConfig {
-            model: Some(models.speaker_embedding_path().to_string_lossy().into_owned()),
-            num_threads: threads(),
-            debug: false,
-            provider: Some("cpu".into()),
-        };
+        let embedding = embedding_config(models);
         let cfg = OfflineSpeakerDiarizationConfig {
             segmentation: OfflineSpeakerSegmentationModelConfig {
                 pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
@@ -88,16 +83,7 @@ impl Diarizer {
 
     /// One embedding for a stretch of speech, or None when it is too short.
     pub fn embed(&self, samples: &[f32]) -> Option<Vec<f32>> {
-        if (samples.len() as f32) < EMBED_MIN_SECONDS * RATE as f32 {
-            return None;
-        }
-        let stream = self.emb.create_stream()?;
-        stream.accept_waveform(RATE as i32, samples);
-        stream.input_finished();
-        if !self.emb.is_ready(&stream) {
-            return None;
-        }
-        self.emb.compute(&stream)
+        embed_with(&self.emb, samples, EMBED_MIN_SECONDS)
     }
 
     /// One embedding per speaker, from up to 30 s of that speaker's audio (longest turns first).
@@ -127,6 +113,53 @@ impl Diarizer {
             }
         }
         out
+    }
+}
+
+fn embedding_config(models: &Models) -> SpeakerEmbeddingExtractorConfig {
+    SpeakerEmbeddingExtractorConfig {
+        model: Some(models.speaker_embedding_path().to_string_lossy().into_owned()),
+        num_threads: threads(),
+        debug: false,
+        provider: Some("cpu".into()),
+    }
+}
+
+fn embed_with(emb: &SpeakerEmbeddingExtractor, samples: &[f32], min_seconds: f32) -> Option<Vec<f32>> {
+    if (samples.len() as f32) < min_seconds * RATE as f32 {
+        return None;
+    }
+    let samples = &samples[..samples.len().min(EMBED_MAX_SECONDS * RATE as usize)];
+    let stream = emb.create_stream()?;
+    stream.accept_waveform(RATE as i32, samples);
+    stream.input_finished();
+    if !emb.is_ready(&stream) {
+        return None;
+    }
+    emb.compute(&stream)
+}
+
+/// The voice model alone (no segmentation), for checking that a dictation is you.
+pub struct Embedder {
+    emb: SpeakerEmbeddingExtractor,
+}
+
+impl Embedder {
+    pub fn available(models: &Models) -> bool {
+        models.speaker_embedding_path().exists()
+    }
+
+    pub fn load(models: &Models) -> Result<Self> {
+        if !Self::available(models) {
+            bail!("voice model missing. Run `whisp models pull`.");
+        }
+        let emb = SpeakerEmbeddingExtractor::create(&embedding_config(models)).context("loading the speaker embedding model")?;
+        Ok(Self { emb })
+    }
+
+    /// One embedding for at least `min_seconds` of 16 kHz speech (up to 30 s of it is used).
+    pub fn embed(&self, samples: &[f32], min_seconds: f32) -> Option<Vec<f32>> {
+        embed_with(&self.emb, samples, min_seconds)
     }
 }
 

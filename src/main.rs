@@ -6,9 +6,13 @@ mod config;
 mod diarize;
 mod dictionary;
 mod dictation;
+#[cfg(test)]
+mod eval;
+mod focus;
 mod live;
 mod llm;
 mod meeting;
+mod myvoice;
 mod mention;
 mod models;
 mod overlay;
@@ -276,6 +280,7 @@ fn engines(cfg: &Config) -> Result<(Arc<Transcriber>, Arc<dyn llm::Provider>)> {
         cfg.models.vad_path(),
         cfg.models.unload_after_minutes,
     ));
+    myvoice::init(&cfg.models);
     let llm: Arc<dyn llm::Provider> = Arc::from(llm::from_config(&cfg.llm, runtime())?);
     Ok((stt, llm))
 }
@@ -369,6 +374,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(60));
                 stt.unload_if_idle();
+                myvoice::unload_if_idle();
             }
         });
     }
