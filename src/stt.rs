@@ -187,8 +187,21 @@ fn is_hallucination(text: &str) -> bool {
         "you",
         "bye",
     ];
-    t.is_empty() || KNOWN.contains(&t.as_str()) || text.starts_with('[') && text.ends_with(']')
+    // Whisper sometimes repeats its prompt ("Glossary: …") over silence.
+    t.is_empty() || KNOWN.contains(&t.as_str()) || t.starts_with("glossary") || text.starts_with('[') && text.ends_with(']')
         || text.starts_with('(') && text.ends_with(')')
+}
+
+/// A piece made only of the hint words, two or more ("Bedrock, Kshitij."): Whisper repeating its
+/// prompt, not someone listing them. One word alone ("Kshitij?") may well be someone calling.
+/// Meetings only: in a dictation you may well say two of your own words.
+pub fn is_prompt_echo(text: &str, hints: &[String]) -> bool {
+    let split = |t: &str| -> Vec<String> {
+        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+    };
+    let known: Vec<String> = hints.iter().flat_map(|h| split(h)).collect();
+    let said = split(text);
+    said.len() >= 2 && said.iter().all(|w| known.contains(w))
 }
 
 /// Mean confidence over pieces, weighted by text length.
@@ -223,7 +236,18 @@ mod tests {
         assert!(is_hallucination("Thank you."));
         assert!(is_hallucination("[BLANK_AUDIO]"));
         assert!(is_hallucination("(music)"));
+        assert!(is_hallucination("Glossary: Bedrock, Kshitij."), "its own prompt");
         assert!(!is_hallucination("Thank you for the update on the launch."));
+    }
+
+    #[test]
+    fn the_prompt_read_back_is_dropped() {
+        let hints = vec!["Bedrock".to_owned(), "Kshitij".to_owned(), "Claude Code".to_owned()];
+        assert!(is_prompt_echo("Bedrock, Kshitij.", &hints));
+        assert!(is_prompt_echo("Kshitij, Claude Code", &hints));
+        assert!(!is_prompt_echo("Kshitij?", &hints), "one word may be someone calling");
+        assert!(!is_prompt_echo("Kshitij, can you check Bedrock?", &hints));
+        assert!(!is_prompt_echo("Bedrock, Kshitij.", &[]));
     }
 
     #[test]

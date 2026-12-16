@@ -315,7 +315,7 @@ impl App {
                 match rows.get(sel).map(|r| &r.act) {
                     Some(Act::Shortcut(_)) => v.extend([("e", "type it"), ("x", "off"), ("d", "default")]),
                     Some(Act::Word(_)) | Some(Act::Replacement(_)) => v.push(("x", "remove")),
-                    Some(Act::Voice(_)) => v.push(("x", "forget")),
+                    Some(Act::Voice(_)) | Some(Act::MyVoice) => v.push(("x", "forget")),
                     _ => {}
                 }
                 match self.section {
@@ -637,11 +637,31 @@ impl App {
                     transcript_line(rest, &me)
                 })
                 .collect();
-            let room = inner.height.saturating_sub(2) as usize;
-            if said.is_empty() {
-                lines.push(Line::from(dim("The transcript appears here every few seconds.")));
+            let now: Option<Line> = st.meeting_partial.as_ref().map(|p| {
+                let (who, text) = p.split_once(": ").unwrap_or(("", p));
+                Line::from(vec![
+                    Span::styled("now   ", fg(DIM)),
+                    Span::styled(who.to_owned(), Style::new().fg(theme::speaker(who, &me)).add_modifier(Modifier::BOLD)),
+                    Span::styled(format!(" {text}"), fg(MUTED).add_modifier(Modifier::ITALIC)),
+                ])
+            });
+            if said.is_empty() && now.is_none() {
+                lines.push(Line::from(dim("The transcript appears here as people speak.")));
             } else {
-                lines.extend(said.into_iter().rev().take(room).rev());
+                // Newest at the bottom: keep as many of the last lines as fit once wrapped, so
+                // long lines never push the newest out of sight.
+                let rows = |l: &Line| l.width().div_ceil((inner.width as usize).saturating_sub(6).max(10)).max(1);
+                let mut room = (inner.height as usize).saturating_sub(lines.iter().map(rows).sum());
+                let mut newest: Vec<Line> = Vec::new();
+                for l in now.into_iter().chain(said.into_iter().rev()) {
+                    let r = rows(&l);
+                    if r > room {
+                        break;
+                    }
+                    room -= r;
+                    newest.push(l);
+                }
+                lines.extend(newest.into_iter().rev());
             }
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
             return;

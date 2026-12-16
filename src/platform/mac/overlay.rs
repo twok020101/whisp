@@ -15,7 +15,7 @@ use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSPanel, NSScreen, NSStatusWindowLevel,
     NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
-    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 
@@ -91,6 +91,8 @@ impl Ui {
         panel.setOpaque(false);
         panel.setHasShadow(true);
         panel.setHidesOnDeactivate(false);
+        // Keep the panel (captions, dictated words) out of screen shares where macOS allows.
+        panel.setSharingType(NSWindowSharingType::None);
         panel.setBackgroundColor(Some(&NSColor::clearColor()));
         panel.setCollectionBehavior(
             NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -153,6 +155,7 @@ impl Ui {
     }
 
     fn apply(&self, s: &State, now: Instant) {
+        let meeting_title = crate::overlay::tail(&s.title, 22);
         let (title, color) = match s.phase {
             Phase::Hidden => return,
             Phase::Listening => (if s.hands_free { "Listening · hands-free" } else { "Listening" }, NSColor::systemRedColor()),
@@ -161,6 +164,7 @@ impl Ui {
             Phase::Done => ("Pasted", NSColor::systemGreenColor()),
             Phase::Copied => ("Copied · press ⌘V", NSColor::systemYellowColor()),
             Phase::Failed => ("Nothing pasted", NSColor::systemGrayColor()),
+            Phase::Meeting => (if meeting_title.is_empty() { "Recording call" } else { meeting_title.as_str() }, NSColor::systemRedColor()),
         };
         set_color(&self.dot, &color);
         self.title.setStringValue(&NSString::from_str(title));
@@ -168,7 +172,7 @@ impl Ui {
         let secs = (s.seconds as u32) % 60;
         let info = match (s.phase, s.auto_stop_in) {
             (Phase::Listening, Some(left)) => format!("done in {left:.1}s · {mins}:{secs:02}"),
-            (Phase::Listening, None) => format!("{mins}:{secs:02}"),
+            (Phase::Listening, None) | (Phase::Meeting, _) => format!("{mins}:{secs:02}"),
             _ => String::new(),
         };
         self.info.setStringValue(&NSString::from_str(&info));
@@ -177,8 +181,15 @@ impl Ui {
         } else {
             self.info.setTextColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.65)));
         }
-        let text = if s.text.trim().is_empty() && s.phase == Phase::Listening { "Speak now…" } else { s.text.as_str() };
-        self.text.setStringValue(&NSString::from_str(&crate::overlay::tail(text, 130)));
+        let text = match s.phase {
+            _ if !s.text.trim().is_empty() => s.text.as_str(),
+            Phase::Listening => "Speak now…",
+            Phase::Meeting => "Captions appear here as people speak.",
+            _ => "",
+        };
+        // Captions are two lines already (the last line said, then what is being said now).
+        let text = if s.phase == Phase::Meeting { text.to_owned() } else { crate::overlay::tail(text, 130) };
+        self.text.setStringValue(&NSString::from_str(&text));
         let text_color = if s.text.trim().is_empty() { NSColor::colorWithWhite_alpha(1.0, 0.45) } else { NSColor::whiteColor() };
         self.text.setTextColor(Some(&text_color));
 
@@ -187,10 +198,11 @@ impl Ui {
         let working = matches!(s.phase, Phase::Transcribing | Phase::Cleaning);
         let t = now.elapsed().as_secs_f64();
         let bar_color = if working { color.clone() } else { NSColor::systemPinkColor() };
-        let show_bars = s.phase == Phase::Listening || working;
+        let listening = matches!(s.phase, Phase::Listening | Phase::Meeting);
+        let show_bars = listening || working;
         for (i, bar) in self.bars.iter().enumerate() {
             bar.setHidden(!show_bars);
-            let level = if s.phase == Phase::Listening {
+            let level = if listening {
                 let from_end = LEVELS - 1 - i;
                 s.levels.len().checked_sub(1 + from_end).and_then(|j| s.levels.get(j)).copied().unwrap_or(0.0) as f64
             } else if working {
@@ -204,7 +216,7 @@ impl Ui {
             set_color(bar, &bar_color);
         }
         // The dot pulses with the voice while listening.
-        let pulse = if s.phase == Phase::Listening { 0.55 + 0.45 * s.levels.last().copied().unwrap_or(0.0) as f64 } else { 1.0 };
+        let pulse = if listening { 0.55 + 0.45 * s.levels.last().copied().unwrap_or(0.0) as f64 } else { 1.0 };
         self.dot.setAlphaValue(pulse);
     }
 

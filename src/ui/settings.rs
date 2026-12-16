@@ -61,6 +61,8 @@ const LANGS: [(&str, &str); 3] = [("en", "English"), ("hi", "Hindi"), ("auto", "
 const CATCH_UP: [u32; 4] = [2, 5, 10, 15];
 /// Seconds of quiet that finish hands-free dictation (0: never).
 const AUTO_STOP: [f32; 5] = [1.5, 2.0, 3.0, 5.0, 0.0];
+/// How much quieter than you a voice must be to be dropped, in dB, and what that is called.
+const ONLY_ME: [(f32, &str); 3] = [(8.0, "strict"), (12.0, "normal"), (18.0, "gentle")];
 /// What whisp does when a new version is out, and how it reads.
 const UPDATE_MODES: [(&str, &str); 3] = [("install", "install by themselves"), ("notify", "tell me, I'll run whisp update"), ("off", "never check")];
 
@@ -89,8 +91,12 @@ pub(crate) enum Act {
     AutoStop,
     LivePreview,
     Overlay,
+    OnlyMe,
+    /// Your own voiceprint (x forgets it).
+    MyVoice,
     UpdateMode,
     Speakers,
+    Captions,
     AutoRecord,
     NotesDir,
     /// A learned voice (x forgets it).
@@ -182,6 +188,11 @@ fn update_mode_name(mode: &str) -> &'static str {
     UPDATE_MODES.iter().find(|(m, _)| *m == mode).map(|(_, n)| *n).unwrap_or("install by themselves")
 }
 
+/// The name of an "Only my voice" setting: strict, normal, gentle, or the dB itself.
+fn only_me_name(db: f32) -> String {
+    ONLY_ME.iter().find(|(d, _)| (d - db).abs() < 0.5).map(|(_, n)| (*n).to_owned()).unwrap_or_else(|| format!("{} dB", secs(db)))
+}
+
 fn on_off(on: bool, rest: &str) -> Vec<Span<'static>> {
     let mut v = theme::switch(on);
     if !rest.is_empty() {
@@ -253,6 +264,16 @@ impl App {
                         },
                         "Tap the shortcut (instead of holding it) to dictate hands-free. whisp then finishes by itself once you stop talking for this long, and pastes. Enter changes it: 1.5, 2, 3 or 5 seconds, or off.",
                         Act::AutoStop,
+                    ),
+                    Row::new(
+                        "Only my voice",
+                        if d.only_my_voice {
+                            on_off(true, &format!("{}: drops voices {} dB quieter than yours", only_me_name(d.background_db), secs(d.background_db)))
+                        } else {
+                            on_off(false, "every voice the microphone hears is typed")
+                        },
+                        "For a busy office: whisp drops voices quieter than yours, like people behind you, and once it knows your voice, other voices close by. Enter: strict (8 dB), normal (12), gentle (18), off. Strict if colleagues still get typed, gentle if your soft words go missing.",
+                        Act::OnlyMe,
                     ),
                     Row::new(
                         "Words as you speak",
@@ -327,18 +348,34 @@ impl App {
                         Act::CatchUp,
                     ),
                 ];
+                let mine = match &self.voices.me {
+                    Some(v) => vec![
+                        Span::styled("● ", theme::fg(OK)),
+                        theme::label(&format!("learned from {} dictation{}", v.samples, if v.samples == 1 { "" } else { "s" })),
+                    ],
+                    None if d.only_my_voice => vec![theme::dim("learned from your next dictations")],
+                    None => vec![theme::dim("not learned: Only my voice is off")],
+                };
+                rows.push(
+                    Row::new(
+                        "Your voice",
+                        mine,
+                        "With Only my voice on, whisp learns your voice from what you dictate and drops other voices close to the microphone. Only numbers describing the voice are kept, never audio. x forgets it, and whisp learns it again.",
+                        Act::MyVoice,
+                    )
+                    .group("Voices whisp knows"),
+                );
                 if self.voices.voices.is_empty() {
                     rows.push(
                         Row::new(
-                            "No voices yet",
+                            "No other voices yet",
                             vec![theme::dim("name speakers in a note (Notes, then s)")],
                             "After a call, open its note and press s to name Speaker 1, Speaker 2… whisp remembers each voice and names it in later meetings. Only numbers describing the voice are kept, never audio.",
                             Act::Info,
-                        )
-                        .group("Voices whisp knows"),
+                        ),
                     );
                 } else {
-                    for (i, (name, v)) in self.voices.voices.iter().enumerate() {
+                    for (name, v) in &self.voices.voices {
                         let row = Row::new(
                             name.clone(),
                             vec![
@@ -348,7 +385,7 @@ impl App {
                             "whisp names this voice in new meetings. x forgets it (their past notes keep the name).",
                             Act::Voice(name.clone()),
                         );
-                        rows.push(if i == 0 { row.group("Voices whisp knows") } else { row });
+                        rows.push(row);
                     }
                 }
                 rows
@@ -407,6 +444,12 @@ impl App {
                         Act::AutoRecord,
                     )
                     .group("Recording"),
+                    Row::new(
+                        "Live captions",
+                        on_off(m.captions, "a floating panel with what is being said"),
+                        "While a call is recorded, a small panel over every app shows the last line and the words said now, with who said them. whisp asks macOS to keep it out of screen shares; check once before you present. From the next call.",
+                        Act::Captions,
+                    ),
                     Row::new(
                         "Tell voices apart",
                         voices,
@@ -541,6 +584,7 @@ impl App {
                     self.store_replacements(map, format!("Removed {h}"));
                 }
                 Some(Act::Voice(name)) => self.forget_voice(&name),
+                Some(Act::MyVoice) => self.forget_my_voice(),
                 _ => {}
             },
             KeyCode::Char('d') => {
@@ -654,6 +698,10 @@ impl App {
                 let on = !self.cfg.meeting.speakers;
                 self.save_flag("meeting", "speakers", on, "Telling voices apart", "from the next call", |c| c.meeting.speakers = on);
             }
+            Act::Captions => {
+                let on = !self.cfg.meeting.captions;
+                self.save_flag("meeting", "captions", on, "Live captions", "from the next call", |c| c.meeting.captions = on);
+            }
             Act::AutoRecord => {
                 let on = !self.cfg.meeting.auto_record;
                 self.save_flag("meeting", "auto_record", on, "Recording Teams calls automatically", "when whisp next starts", |c| {
@@ -665,7 +713,33 @@ impl App {
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("open").arg(&dir).spawn();
             }
-            Act::Voice(_) => self.notify("x forgets this voice"),
+            Act::Voice(_) | Act::MyVoice => self.notify("x forgets this voice"),
+            Act::OnlyMe => {
+                let d = &self.cfg.dictation;
+                // strict → normal → gentle → off → strict
+                let next = if !d.only_my_voice {
+                    Some(ONLY_ME[0].0)
+                } else {
+                    ONLY_ME.iter().map(|(db, _)| *db).find(|db| *db > d.background_db + 0.5)
+                };
+                let on = next.is_some();
+                let db = next.unwrap_or(d.background_db);
+                let mut saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "dictation", "only_my_voice", toml_edit::value(on));
+                if on && saved.is_ok() {
+                    saved = crate::config::save_setting_item(
+                        self.cfg_path.as_deref(),
+                        "dictation",
+                        "background_db",
+                        toml_edit::value(f64::from(db)),
+                    );
+                }
+                self.cfg = crate::config::update_live(&self.cfg, |c| {
+                    c.dictation.only_my_voice = on;
+                    c.dictation.background_db = db;
+                });
+                let what = if on { format!("Only my voice: {}", only_me_name(db)) } else { "Only my voice off".to_owned() };
+                self.after_save(saved, &what, "from the next dictation");
+            }
             Act::Word(i) => {
                 if let Some(w) = self.cfg.dictation.words.get(i) {
                     self.buffer = w.clone();
@@ -729,7 +803,20 @@ impl App {
         }
     }
 
+    fn forget_my_voice(&mut self) {
+        // Read the file again: dictations may have taught it more since this screen loaded it.
+        let mut fresh = crate::voices::Voices::load();
+        fresh.me = None;
+        match fresh.save() {
+            Ok(()) => self.notify_tone("Forgot your voice: whisp learns it again from your next dictations", Tone::Good),
+            Err(e) => self.notify_tone(format!("Could not save: {e:#}"), Tone::Bad),
+        }
+        self.voices = fresh;
+    }
+
     fn forget_voice(&mut self, name: &str) {
+        // Read the file again, so your own voice learned since this screen loaded it is kept.
+        self.voices = crate::voices::Voices::load();
         self.voices.forget(name);
         match self.voices.save() {
             Ok(()) => self.notify_tone(format!("Forgot {name}'s voice"), Tone::Good),

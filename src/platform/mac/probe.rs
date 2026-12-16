@@ -35,7 +35,7 @@ const TEXT_ATTRS: &[&str] = &[
 /// Words worth flagging in the summary: where speaker names are likely to show up.
 const HINTS: &[&str] = &["caption", "speaking", "is talking", "muted", "unmuted", "participant", "people", "roster", "transcript"];
 
-struct Element(AXUIElementRef);
+pub(super) struct Element(pub(super) AXUIElementRef);
 
 impl Drop for Element {
     fn drop(&mut self) {
@@ -43,7 +43,7 @@ impl Drop for Element {
     }
 }
 
-fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFType> {
+pub(super) fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFType> {
     let key = CFString::new(name);
     let mut value: CFTypeRef = std::ptr::null();
     let err = unsafe { AXUIElementCopyAttributeValue(el, key.as_concrete_TypeRef(), &mut value) };
@@ -53,7 +53,7 @@ fn copy_attr(el: AXUIElementRef, name: &str) -> Option<CFType> {
     Some(unsafe { CFType::wrap_under_create_rule(value) })
 }
 
-fn as_text(value: &CFType) -> Option<String> {
+pub(super) fn as_text(value: &CFType) -> Option<String> {
     if value.instance_of::<CFString>() {
         let s = unsafe { CFString::wrap_under_get_rule(value.as_CFTypeRef() as CFStringRef) };
         return Some(s.to_string());
@@ -65,8 +65,13 @@ fn as_text(value: &CFType) -> Option<String> {
     None
 }
 
-fn children(el: AXUIElementRef) -> Vec<Element> {
-    let Some(value) = copy_attr(el, "AXChildren") else { return Vec::new() };
+pub(super) fn children(el: AXUIElementRef) -> Vec<Element> {
+    elements(el, "AXChildren")
+}
+
+/// The elements an attribute holds (children, windows).
+pub(super) fn elements(el: AXUIElementRef, attr: &str) -> Vec<Element> {
+    let Some(value) = copy_attr(el, attr) else { return Vec::new() };
     if !value.instance_of::<CFArray>() {
         return Vec::new();
     }
@@ -86,7 +91,7 @@ fn children(el: AXUIElementRef) -> Vec<Element> {
         .collect()
 }
 
-fn teams_pids() -> Vec<i32> {
+pub(super) fn teams_pids() -> Vec<i32> {
     let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output();
     let Ok(out) = out else { return Vec::new() };
     String::from_utf8_lossy(&out.stdout)
@@ -102,7 +107,7 @@ fn teams_pids() -> Vec<i32> {
 
 /// Asks a Chromium/WebKit-based app to build its accessibility tree, which it otherwise does
 /// only when VoiceOver is running.
-fn enable_tree(app: AXUIElementRef) {
+pub(super) fn enable_tree(app: AXUIElementRef) {
     for attr in ["AXManualAccessibility", "AXEnhancedUserInterface"] {
         let key = CFString::new(attr);
         unsafe {

@@ -61,6 +61,8 @@ pub struct Status {
     pub meeting: Option<(String, String)>,
     /// When the meeting recording began.
     pub meeting_started: Option<std::time::Instant>,
+    /// Words being said in the call right now, before their chunk is transcribed ("Others: …").
+    pub meeting_partial: Option<String>,
     pub last: Option<LastDictation>,
     /// This session's dictations, newest first. Kept in memory only, never written to disk.
     pub history: VecDeque<LastDictation>,
@@ -161,6 +163,10 @@ pub fn set_meeting(title: Option<String>) {
         s.meeting_started = title.as_ref().map(|_| std::time::Instant::now());
         s.meeting = title.map(|t| (t, now));
     });
+}
+
+pub fn set_meeting_partial(text: Option<String>) {
+    with(|s| s.meeting_partial = text);
 }
 
 pub fn set_last_dictation(raw: &str, text: &str, speech_ms: u32, total_ms: u32) {

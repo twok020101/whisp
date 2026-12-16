@@ -11,12 +11,16 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::audio::{resample, rms, MicRecorder, SharedBuffer, WHISPER_RATE};
+use crate::overlay;
 use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
-use crate::stt::{Options, Piece, Transcriber};
+use crate::focus::{self, Focus};
+use crate::stt::{self, Options, Piece, Transcriber};
 use crate::diarize::{Diarizer, TrackFile};
 use crate::voices::{self, Voices};
+use crate::watch::{CallWatch, Step};
+use crate::roster::{self, Basis, Timeline};
 use crate::{mention, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
@@ -76,11 +80,13 @@ struct Tracks {
     app: Option<AppAudioTap>,
 }
 
+/// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
+/// Without a calling app (a meeting in the room), only the microphone is recorded.
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
         return None;
     }
-    match AppAudioTap::start(objects) {
+    match AppAudioTap::start_all() {
         Ok(t) => Some(t),
         Err(e) => {
             log::warn!("recording the microphone only; app audio unavailable: {e:#}");
@@ -150,11 +156,12 @@ fn record(
     let names = mention::names(&cfg.meeting.my_name, &cfg.meeting.name_heard_as);
     let mut throttle = mention::Throttle::default();
     let known_voices = Voices::load();
-    // Whisper spells your name right more often when it expects it.
+    // Your own name stays out of Whisper's hints: over a quiet call it reads them back as if
+    // someone spoke, and a name it invents would raise an alert.
     let mut words = crate::dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
-    if cfg.meeting.my_name != "Me" {
-        words.push(cfg.meeting.my_name.clone());
-    }
+    words.retain(|w| mention::find(w, &names).is_none());
+    // Your voice, remembered across chunks, so colleagues behind you stay out of your lines.
+    let mut mic_focus = Focus::new(cfg.dictation.background_db);
 
     let chunk = Duration::from_secs(u64::from(cfg.meeting.chunk_seconds.max(5)));
     let mut transcript = Transcript::default();
@@ -166,11 +173,27 @@ fn record(
     let mut pending_app: Vec<f32> = Vec::new();
     let (mut conf_sum, mut conf_len) = (0f64, 0f64);
     status::set_meeting(Some(title.clone()));
+    let mut captions = Captions::new(&title, cfg.meeting.captions);
+    let preview_opts = Options { language: &cfg.meeting.language, words: &words, vad: false };
+    // Who is in the call and who is muted, from the Teams window.
+    let people = PeopleWatch::start(started);
+    let mut dropped_muted = 0usize;
 
     loop {
         let deadline = Instant::now() + chunk;
+        let mut next_preview = Instant::now() + PREVIEW_EVERY;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
+            people.on_call(tracks.app.is_some());
+            if !captions.on {
+                continue;
+            }
+            captions.level(&tracks);
+            if Instant::now() >= next_preview {
+                captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, &preview_opts);
+                next_preview = Instant::now() + PREVIEW_EVERY;
+            }
+            captions.publish();
         }
         let stopping = stop.load(Ordering::Relaxed);
 
@@ -178,10 +201,11 @@ fn record(
         if let Some(tap) = &tracks.app {
             pending_app.extend(take(&tap.buffer));
         }
-        // Swap the tap if the app's audio processes changed (Teams starts helpers mid-call).
+        // The calling app started using audio after the recording began: record the call now.
         if let Some(objects) = retap.lock().ok().and_then(|mut s| s.take()) {
-            tracks.app = None;
-            tracks.app = open_app_tap(&objects);
+            if tracks.app.is_none() {
+                tracks.app = open_app_tap(&objects);
+            }
         }
         // Keep both tracks on one clock: the shorter one is padded, so a line's time is right.
         let len = pending_mic.len().max(pending_app.len());
@@ -193,19 +217,30 @@ fn record(
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
         }
-        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(90) {
+        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(180) {
             warned_silent = true;
-            log::warn!(
-                "no sound from the app yet. If others are talking, allow your terminal under System \
-                 Settings → Privacy & Security → Screen & System Audio Recording (System Audio only)."
-            );
+            let body = "whisp hears no sound from the call. If others are talking, allow your terminal app \
+                        under System Settings → Privacy & Security → Screen & System Audio Recording, in \
+                        \"System Audio Recording Only\", then restart whisp. Until then only your microphone \
+                        is recorded.";
+            log::warn!("{body}");
+            status::push_alert("No sound from the call".to_owned(), body.to_owned());
         }
 
         let mic_audio = std::mem::take(&mut pending_mic);
         let app_audio = std::mem::take(&mut pending_app);
         let opts = Options { language: &cfg.meeting.language, words: &words, vad: true };
-        let mic_pieces = stt.transcribe(&mic_audio, &opts);
-        let app_pieces = if app_audio.is_empty() { Ok(Vec::new()) } else { stt.transcribe(&app_audio, &opts) };
+        // Only sound goes to Whisper: over silence (a muted call) it invents words.
+        let app_keep = focus::audible(&app_audio);
+        let mic_keep = if tracks.app.is_some() && cfg.dictation.only_my_voice {
+            // On a call everyone else is on the app track; the mic is you, minus the office.
+            mic_focus.find(&mic_audio)
+        } else {
+            // In a room everyone is on the mic: keep every voice.
+            focus::audible(&mic_audio)
+        };
+        let mic_pieces = transcribe_kept(&stt, &mic_audio, &mic_keep, &opts);
+        let app_pieces = transcribe_kept(&stt, &app_audio, &app_keep, &opts);
         for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
             conf_sum += f64::from(p.confidence) * p.text.len() as f64;
             conf_len += p.text.len() as f64;
@@ -215,8 +250,24 @@ fn record(
             mic_file.append(&mic_audio);
         }
         let dict = &cfg.dictation.replacements;
-        let mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name, dict);
-        let app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
+        let mut mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name, dict);
+        let mut app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
+        {
+            let people = people.now();
+            // Muted in Teams, the microphone is the office around you, not you on the call.
+            let before = mic_lines.len();
+            mic_lines.retain(|l| !people.me_muted(l.at_ms, l.end_ms));
+            if mic_lines.len() < before {
+                dropped_muted += before - mic_lines.len();
+                log::debug!("left out {} microphone line(s): you were muted in Teams", before - mic_lines.len());
+            }
+            // With one other person unmuted, whatever the call says is theirs.
+            for l in &mut app_lines {
+                if let Some(name) = people.alone(l.at_ms, l.end_ms) {
+                    l.speaker = name.to_owned();
+                }
+            }
+        }
         let added = transcript.add_chunk(mic_lines, app_lines);
         for line in &added {
             let text = format_line(line);
@@ -224,11 +275,26 @@ fn record(
             use std::io::Write;
             let _ = writeln!(live, "{text}");
         }
+        if let Some(line) = added.iter().max_by_key(|l| l.at_ms) {
+            captions.last = Some(caption(&line.speaker, &line.text));
+        }
+        captions.partial = None;
+        captions.publish();
         if cfg.meeting.alert_on_name && !names.is_empty() {
             for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name) {
-                if mention::find(&line.text, &names).is_some() && throttle.ready(Instant::now()) {
-                    // Whose voice it was, when they have been named in an earlier meeting.
-                    let who = diarizer
+                if mention::find(&line.text, &names).is_none() {
+                    continue;
+                }
+                let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms));
+                let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).max(a + 1);
+                if focus::coverage(&app_keep, a..b) < 0.3 {
+                    log::info!("ignored your name heard over silence on the call: \"{}\"", line.text);
+                    continue;
+                }
+                if throttle.ready(Instant::now()) {
+                    // Whose voice it was: the one person unmuted, or a voice named in an
+                    // earlier meeting.
+                    let who = (line.speaker != OTHERS).then(|| line.speaker.clone()).or_else(|| diarizer
                         .as_ref()
                         .and_then(|d| {
                             let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms)).min(app_audio.len());
@@ -236,7 +302,7 @@ fn record(
                             d.embed(&app_audio[a..b])
                         })
                         .and_then(|e| known_voices.identify(&e))
-                        .map(|(n, _)| n);
+                        .map(|(n, _)| n));
                     let recent = transcript.recent(u64::from(cfg.meeting.catch_up_minutes.max(1)) * 60_000).render();
                     alert(llm.clone(), &cfg.meeting.my_name, who, line, recent, &live_path);
                     break;
@@ -249,6 +315,11 @@ fn record(
         }
     }
     drop(tracks);
+    drop(captions);
+    let people = people.finish();
+    if dropped_muted > 0 {
+        log::info!("left out {dropped_muted} microphone line(s) said while you were muted in Teams");
+    }
 
     let minutes = started.elapsed().as_secs() / 60;
     let mut heard_voices = std::collections::BTreeMap::new();
@@ -262,7 +333,8 @@ fn record(
             app_file.discard();
             (cfg.meeting.my_name.clone(), mic_file.finish())
         };
-        heard_voices = tell_voices_apart(d, &known_voices, &mut transcript, &label, &audio, !app_heard_anything);
+        let people = if app_heard_anything { Some(&people) } else { None };
+        heard_voices = tell_voices_apart(d, &known_voices, people, &mut transcript, &label, &audio, !app_heard_anything);
         log::info!("{} voices in {:.0} s", heard_voices.len(), t0.elapsed().as_secs_f32());
     }
     let rendered = transcript.render();
@@ -309,16 +381,203 @@ fn record(
     Ok(note_path)
 }
 
+/// How often the Teams window is read for who is in the call and who is muted.
+const PEOPLE_EVERY: Duration = Duration::from_secs(3);
+/// Heard this long while one person alone was unmuted, a voice is remembered as theirs.
+const LEARN_ALONE_MS: u64 = 10_000;
+
+/// How often the live captions re-read the words being said, and how much of them.
+const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+const PREVIEW_SECONDS: usize = 6;
+/// Characters of each caption line: two lines fit the floating panel.
+const CAPTION_CHARS: usize = 64;
+
+/// Live captions while a call is recorded: the last line said, the words being said now and
+/// the call's level, in the UI and, when wanted, the floating panel. Gone when dropped.
+struct Captions {
+    on: bool,
+    title: String,
+    started: Instant,
+    last: Option<String>,
+    partial: Option<String>,
+    levels: std::collections::VecDeque<f32>,
+}
+
+impl Captions {
+    fn new(title: &str, on: bool) -> Self {
+        let c = Self { on, title: title.to_owned(), started: Instant::now(), last: None, partial: None, levels: Default::default() };
+        c.publish();
+        c
+    }
+
+    /// The louder side of the last 200 ms, for the level meter.
+    fn level(&mut self, tracks: &Tracks) {
+        let tail = |b: &SharedBuffer| rms(&b.copy_from(b.len().saturating_sub(b.rate as usize / 5)));
+        let loudest = tracks.app.as_ref().map_or(0.0, |t| tail(&t.buffer)).max(tail(&tracks.mic.buffer));
+        if self.levels.len() >= overlay::LEVELS {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(crate::live::display_level(loudest));
+    }
+
+    fn text(&self) -> String {
+        [self.last.as_deref(), self.partial.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n")
+    }
+
+    fn publish(&self) {
+        status::set_meeting_partial(self.partial.clone());
+        if self.on {
+            overlay::meeting(Some(overlay::State {
+                phase: overlay::Phase::Meeting,
+                text: self.text(),
+                levels: self.levels.iter().copied().collect(),
+                seconds: self.started.elapsed().as_secs_f32(),
+                title: self.title.clone(),
+                ..overlay::State::default()
+            }));
+        }
+    }
+}
+
+impl Drop for Captions {
+    fn drop(&mut self) {
+        status::set_meeting_partial(None);
+        if self.on {
+            overlay::meeting(None);
+        }
+    }
+}
+
+/// "Others: …the end of what they said", short enough for one line of the panel.
+fn caption(who: &str, text: &str) -> String {
+    let room = CAPTION_CHARS.saturating_sub(who.chars().count() + 2).max(16);
+    format!("{who}: {}", overlay::tail(text, room))
+}
+
+/// The words being said now, from whichever side is talking (the call first), before their
+/// chunk is transcribed properly. Only audible sound is read, as in the chunks.
+fn preview(stt: &Transcriber, tracks: &Tracks, mic_focus: &Focus, cfg: &Config, opts: &Options) -> Option<String> {
+    let window = |b: &SharedBuffer| {
+        let n = PREVIEW_SECONDS * b.rate as usize;
+        resample(&b.copy_from(b.len().saturating_sub(n)), b.rate, WHISPER_RATE)
+    };
+    // Something kept in the last two seconds: someone is talking now.
+    let talking = |keep: &[std::ops::Range<usize>], len: usize| keep.iter().any(|r| r.end + 2 * WHISPER_RATE as usize > len);
+    let say = |audio: &[f32], keep: &[std::ops::Range<usize>]| -> Option<String> {
+        let text = crate::stt::join_text(&transcribe_kept(stt, audio, keep, opts).ok()?);
+        let text = crate::dictionary::apply(text.trim(), &cfg.dictation.replacements);
+        (!text.is_empty()).then_some(text)
+    };
+    if let Some(tap) = &tracks.app {
+        let clip = window(&tap.buffer);
+        let keep = focus::audible(&clip);
+        if talking(&keep, clip.len()) {
+            return say(&clip, &keep).map(|t| caption(OTHERS, &t));
+        }
+    }
+    let clip = window(&tracks.mic.buffer);
+    // Steady room noise is not someone talking, even where the voice filter keeps it for Whisper.
+    if !talking(&focus::audible(&clip), clip.len()) {
+        return None;
+    }
+    let keep = if tracks.app.is_some() && cfg.dictation.only_my_voice { mic_focus.clone().find(&clip) } else { focus::audible(&clip) };
+    if !talking(&keep, clip.len()) {
+        return None;
+    }
+    say(&clip, &keep).map(|t| caption(&cfg.meeting.my_name, &t))
+}
+
+/// Whisper's pieces for the stretches of `audio` in `keep`, timed against `audio`. Nothing to
+/// transcribe, nothing heard.
+fn transcribe_kept(stt: &Transcriber, audio: &[f32], keep: &[std::ops::Range<usize>], opts: &Options) -> Result<Vec<Piece>> {
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let joined = focus::join_mapped(audio, keep);
+    let back = |ms: u64| (joined.original(ms_index(ms)) as u64) * 1000 / u64::from(WHISPER_RATE);
+    Ok(stt
+        .transcribe(&joined.samples, opts)?
+        .into_iter()
+        .filter(|p| !stt::is_prompt_echo(&p.text, opts.words))
+        .map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p })
+        .collect())
+}
+
 fn ms_index(ms: u64) -> usize {
     (ms as usize) * WHISPER_RATE as usize / 1000
 }
 
-/// Splits the lines labelled `label` by voice, naming known voices. Returns each voice's
-/// embedding under the name used, for the note's sidecar. With `need_two`, a track with a
-/// single voice is left as it is (a recording of just you).
+/// Reads who is in the call and who is muted from the Teams window every few seconds. It runs
+/// on its own thread, so the readings go on while a chunk is being transcribed.
+struct PeopleWatch {
+    timeline: Arc<Mutex<Timeline>>,
+    on_call: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl PeopleWatch {
+    fn start(started: Instant) -> Self {
+        let timeline = Arc::new(Mutex::new(Timeline::default()));
+        let on_call = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (timeline, on_call, done) = (timeline.clone(), on_call.clone(), done.clone());
+            std::thread::Builder::new()
+                .name("teams-people".into())
+                .spawn(move || {
+                    let mut told = false;
+                    while !done.load(Ordering::Relaxed) {
+                        let next = Instant::now() + PEOPLE_EVERY;
+                        if on_call.load(Ordering::Relaxed) {
+                            let at = started.elapsed().as_millis() as u64;
+                            if let Some(tiles) = platform::teams_tiles() {
+                                let seen: Vec<_> = tiles.iter().filter_map(|t| roster::parse_tile(t)).collect();
+                                let mut t = timeline.lock().unwrap_or_else(|e| e.into_inner());
+                                t.push(at, seen);
+                                if !told && !t.is_empty() {
+                                    told = true;
+                                    log::info!("reading the Teams window: {} people in the call", t.names().len());
+                                }
+                            }
+                        }
+                        while Instant::now() < next && !done.load(Ordering::Relaxed) {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                })
+                .map_err(|e| log::warn!("who is unmuted in Teams won't be read: {e}"))
+                .ok()
+        };
+        Self { timeline, on_call, done, thread }
+    }
+
+    /// Reads the window only while the call's own audio is being recorded.
+    fn on_call(&self, on: bool) {
+        self.on_call.store(on, Ordering::Relaxed);
+    }
+
+    fn now(&self) -> std::sync::MutexGuard<'_, Timeline> {
+        self.timeline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(mut self) -> Timeline {
+        self.done.store(true, Ordering::Relaxed);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+        std::mem::take(&mut *self.now())
+    }
+}
+
+/// Splits the lines labelled `label` by voice, naming known voices and, on a Teams call, the
+/// people Teams shows were unmuted when each voice spoke. Returns each voice's embedding under
+/// the name used, for the note's sidecar. With `need_two`, a track with a single voice is left
+/// as it is (a recording of just you).
 fn tell_voices_apart(
     d: &Diarizer,
     known: &Voices,
+    people: Option<&Timeline>,
     transcript: &mut Transcript,
     label: &str,
     audio: &[f32],
@@ -329,7 +588,42 @@ fn tell_voices_apart(
     if clusters.is_empty() || (need_two && clusters.len() < 2) {
         return Default::default();
     }
-    let names = known.name_clusters(&clusters);
+    let mut names = known.name_clusters(&clusters);
+    if let Some(people) = people.filter(|p| !p.is_empty()) {
+        let by_voice: std::collections::BTreeMap<usize, String> =
+            names.iter().filter(|(_, n)| !voices::is_placeholder(n)).map(|(id, n)| (*id, n.clone())).collect();
+        let named = people.name_voices(&turns, &by_voice);
+        let mut learned = Voices::load();
+        let mut learn = false;
+        for (id, emb) in &clusters {
+            match named.get(id) {
+                Some((name, basis)) => {
+                    log::info!("voice {id}: {name} ({basis:?})");
+                    if matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
+                        learned.learn(name, emb);
+                        learn = true;
+                    }
+                    names.insert(*id, name.clone());
+                }
+                None => {
+                    names.remove(id);
+                }
+            }
+        }
+        // Voices nobody could be named for are numbered again, in order.
+        let mut n = 0;
+        for (id, _) in &clusters {
+            if !names.contains_key(id) {
+                n += 1;
+                names.insert(*id, format!("Speaker {n}"));
+            }
+        }
+        if learn {
+            if let Err(e) = learned.save() {
+                log::warn!("voices heard on the call not remembered: {e:#}");
+            }
+        }
+    }
     voices::relabel(transcript.lines_mut(), label, &turns, &names);
     clusters.into_iter().filter_map(|(id, e)| Some((names.get(&id)?.clone(), e))).collect()
 }
@@ -416,6 +710,11 @@ impl Manual {
             std::thread::spawn(move || on_saved(s.stop()));
             return Ok(Toggled::Stopping);
         }
+        // A call whisp started recording on its own: the call watcher stops it.
+        if WATCHED.load(Ordering::Relaxed) {
+            *STOP_CALL.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(on_saved));
+            return Ok(Toggled::Stopping);
+        }
         if status::snapshot().meeting.is_some() {
             anyhow::bail!("a call is already being recorded");
         }
@@ -433,14 +732,42 @@ impl Manual {
     }
 }
 
+type OnSaved = Box<dyn FnOnce(Result<PathBuf>) + Send>;
+
+/// True while the call watcher is recording a call it started.
+static WATCHED: AtomicBool = AtomicBool::new(false);
+/// A stop asked for that call (m, the meeting shortcut), with what to do once its note is saved.
+static STOP_CALL: Mutex<Option<OnSaved>> = Mutex::new(None);
+
+fn stop_requested() -> Option<OnSaved> {
+    STOP_CALL.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Watches the calling apps and records each call from start to end.
 pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, quit: Arc<AtomicBool>) {
     let mut session: Option<(Session, Vec<u32>)> = None;
-    let mut quiet_since: Option<Instant> = None;
-    let end_after = Duration::from_secs(u64::from(cfg.meeting.end_after_seconds));
+    let mut watch = CallWatch::new(Duration::from_secs(u64::from(cfg.meeting.end_after_seconds)));
+    let mut next_check = Instant::now();
     let mut warned = false;
+    let mut window_said_ended = false;
     while !quit.load(Ordering::Relaxed) {
-        std::thread::sleep(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(250));
+        if let Some(done) = stop_requested() {
+            match session.take() {
+                Some((s, _)) => {
+                    WATCHED.store(false, Ordering::Relaxed);
+                    watch.dismiss();
+                    log::info!("stopped by hand: writing the call notes…");
+                    done(s.stop());
+                }
+                None => done(Err(anyhow::anyhow!("no call is being recorded"))),
+            }
+            continue;
+        }
+        if Instant::now() < next_check {
+            continue;
+        }
+        next_check = Instant::now() + Duration::from_secs(2);
         let state = match platform::call_state(&cfg.meeting.apps) {
             Ok(s) => s,
             Err(e) => {
@@ -451,36 +778,75 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
                 continue;
             }
         };
-        match (&mut session, state.in_call) {
-            (None, true) => {
+        // Teams can keep the microphone open after a meeting; its window tells when it ended.
+        let window = if state.in_call { platform::teams_call_window() } else { None };
+        if session.is_some() && state.in_call && window == Some(false) && !window_said_ended {
+            log::info!("Teams no longer shows the meeting: finishing in {} s unless it comes back", cfg.meeting.end_after_seconds);
+        }
+        window_said_ended = window == Some(false);
+        match watch.step(session.is_some(), state.in_call, window, Instant::now()) {
+            Step::Start => {
                 let title = format!("Teams call {}", chrono::Local::now().format("%H:%M"));
                 match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
-                    Ok(s) => session = Some((s, state.process_objects)),
+                    Ok(s) => {
+                        session = Some((s, state.process_objects));
+                        WATCHED.store(true, Ordering::Relaxed);
+                    }
                     Err(e) => log::error!("could not start recording the call: {e:#}"),
                 }
             }
-            (Some((s, objects)), true) => {
-                quiet_since = None;
-                if *objects != state.process_objects && !state.process_objects.is_empty() {
-                    s.update_app_objects(state.process_objects.clone());
-                    *objects = state.process_objects;
-                }
-            }
-            (Some(_), false) => {
-                let since = *quiet_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= end_after {
-                    quiet_since = None;
-                    if let Some((s, _)) = session.take() {
-                        if let Err(e) = s.stop() {
-                            log::error!("finishing the call notes: {e:#}");
-                        }
+            Step::Keep => {
+                if let Some((s, objects)) = session.as_mut() {
+                    if state.in_call && *objects != state.process_objects && !state.process_objects.is_empty() {
+                        s.update_app_objects(state.process_objects.clone());
+                        *objects = state.process_objects;
                     }
                 }
             }
-            (None, false) => {}
+            Step::Stop => {
+                if let Some((s, _)) = session.take() {
+                    WATCHED.store(false, Ordering::Relaxed);
+                    if let Err(e) = s.stop() {
+                        log::error!("finishing the call notes: {e:#}");
+                    }
+                }
+            }
+            Step::Idle => {}
         }
     }
-    if let Some((s, _)) = session {
-        let _ = s.stop();
+    WATCHED.store(false, Ordering::Relaxed);
+    let saved = session.map(|(s, _)| s.stop());
+    match (stop_requested(), saved) {
+        (Some(done), Some(r)) => done(r),
+        (Some(done), None) => done(Err(anyhow::anyhow!("no call is being recorded"))),
+        (None, Some(Err(e))) => log::error!("finishing the call notes: {e:#}"),
+        (None, _) => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn captions_keep_the_speaker_and_the_newest_words() {
+        let c = caption("Others", "so the plan is that we move the launch to Thursday and the pricing deck goes out on Monday");
+        assert!(c.starts_with("Others: …"), "{c}");
+        assert!(c.ends_with("goes out on Monday"), "{c}");
+        assert!(c.chars().count() <= CAPTION_CHARS + 2, "{c}");
+        assert_eq!(caption("Kshitij", "ok, sounds good"), "Kshitij: ok, sounds good");
+    }
+
+    #[test]
+    fn captions_show_the_last_line_then_what_is_said_now() {
+        let mut c = Captions::new("Teams call", false);
+        assert_eq!(c.text(), "");
+        c.last = Some(caption("Others", "can we move the launch?"));
+        c.partial = Some(caption("Kshitij", "yes, I'll update"));
+        assert_eq!(c.text(), "Others: can we move the launch?\nKshitij: yes, I'll update");
+        c.publish();
+        assert_eq!(status::snapshot().meeting_partial.as_deref(), Some("Kshitij: yes, I'll update"));
+        drop(c);
+        assert_eq!(status::snapshot().meeting_partial, None);
     }
 }
