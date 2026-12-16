@@ -490,14 +490,18 @@ done
         let (mut cc, _b) = fake("stop");
         let cancel = Arc::new(AtomicBool::new(false));
         let c = cancel.clone();
+        let fired = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let f = fired.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(300));
+            *f.lock().unwrap() = Some(Instant::now());
             c.store(true, Ordering::Relaxed);
         });
-        let started = Instant::now();
         let said = cc.turn("hang", &mut |_| {}, &cancel).unwrap();
         assert_eq!(said, "Working");
-        assert!(started.elapsed() < Duration::from_secs(2), "it stopped when asked");
+        // Counted from the interruption, not from starting the process (slow on a busy CI box).
+        let since = fired.lock().unwrap().expect("interrupted").elapsed();
+        assert!(since < Duration::from_secs(2), "it stopped when asked ({since:?})");
         let (said, _) = ask(&mut cc, "the whole thing");
         assert_eq!(said.unwrap(), "All at once.", "and goes on afterwards");
     }
