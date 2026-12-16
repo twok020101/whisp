@@ -123,6 +123,12 @@ fn named_input(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
     })
 }
 
+/// The name of the microphone `open_input` would open.
+pub fn input_name(wanted: Option<&str>) -> Option<String> {
+    let host = cpal::default_host();
+    wanted.and_then(|w| named_input(&host, w)).or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
+}
+
 /// Opens a microphone: the one named, or the system's default input when it is `None` or not
 /// found. The stream records into the buffer until it is dropped.
 pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> {

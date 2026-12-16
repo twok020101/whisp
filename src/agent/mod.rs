@@ -246,6 +246,69 @@ fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
     Ok(kept)
 }
 
+/// `whisp agent wake-test`: listens for the wake word for a while and shows each step, so a
+/// word that never wakes whisp can be traced: the microphone's level, the keyword model,
+/// the voice filter, what Whisper wrote and whether it starts with the word.
+fn wake_test(cfg: &Config) -> Result<()> {
+    const SECS: u64 = 25;
+    if !wake::installed(&cfg.models.dir) {
+        bail!("the wake word's model is missing: run `whisp models pull`");
+    }
+    crate::myvoice::init(&cfg.models);
+    let stt = Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), 0);
+    println!("microphone  {}", crate::audio::input_name(Some(&cfg.agent.wake_mic)).unwrap_or_else(|| "none found".into()));
+    println!("words       {}", cfg.agent.wake_words.join(", "));
+    println!("voice only  {}", if cfg.dictation.only_my_voice { "on (dictation's \"only my voice\")" } else { "off" });
+    println!("\nFor the next {SECS} s, say \"hey whisp, what time is it\" a few times, with a pause between.\n");
+    let (heard_tx, heard_rx) = mpsc::channel();
+    let busy = Arc::new(AtomicBool::new(false));
+    let _listener = wake::start(&cfg.models.dir, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
+    let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
+    let end = Instant::now() + Duration::from_secs(SECS);
+    let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
+    let mut heard_any = false;
+    while Instant::now() < end {
+        match heard_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(capture) => {
+                heard_any = true;
+                println!("  ✓ the keyword model heard the wake word; listening 3 s more…");
+                std::thread::sleep(Duration::from_secs(3));
+                let audio = capture.finish();
+                let kept = crate::dictation::my_voice(cfg, &audio);
+                let rate = crate::audio::WHISPER_RATE as f32;
+                println!("    voice filter kept {:.1} of {:.1} s", kept.len() as f32 / rate, audio.len() as f32 / rate);
+                let words = dictionary::dictation_vocabulary(cfg);
+                let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
+                let raw = stt::join_text(&stt.transcribe(&audio, &opts)?);
+                println!("    Whisper (all audio):    \"{}\"", raw.trim());
+                let via = hear(cfg, &stt, &audio)?;
+                println!("    Whisper (as the agent): \"{via}\"");
+                match wake::strip(&via, &cfg.agent.wake_words) {
+                    Some(rest) if rest.is_empty() => println!("    → just the name: whisp would chime and listen"),
+                    Some(rest) => println!("    → whisp would act on: \"{rest}\""),
+                    None => println!("    ✗ that doesn't start with the wake word, so whisp ignores it"),
+                }
+                meter.drain();
+                tick = Instant::now();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the wake word listener stopped"),
+        }
+        peak = peak.max(crate::audio::rms(&meter.drain()));
+        if tick.elapsed() >= Duration::from_secs(1) {
+            second += 1;
+            let bar = "▮".repeat(((peak * 400.0) as usize).min(30));
+            println!("  {second:>2}s  level {peak:.4} {bar}");
+            peak = 0.0;
+            tick = Instant::now();
+        }
+    }
+    if !heard_any {
+        println!("\nThe keyword model never heard the word. If the level stayed under 0.004 while you spoke, the microphone above is not the one you talk into.");
+    }
+    Ok(())
+}
+
 /// The text without what Whisper writes for sounds and fillers. Empty when nothing is left
 /// that could be a request.
 fn without_noise(text: &str) -> String {
@@ -1663,7 +1726,8 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
             println!("remembers  {}", dir().join("agent-memory.json").display());
             Ok(())
         }
-        other => bail!("unknown: whisp agent {other} (on, off or status)"),
+        "wake-test" | "test-wake" => wake_test(cfg),
+        other => bail!("unknown: whisp agent {other} (on, off, status or wake-test)"),
     }
 }
 
