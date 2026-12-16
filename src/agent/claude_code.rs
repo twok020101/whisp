@@ -272,7 +272,12 @@ fn died(why: &str) -> anyhow::Error {
 
 fn signed_out(text: &str) -> bool {
     let t = text.to_lowercase();
-    ["authentication", "not logged in", "not signed in", "/login", "invalid api key", "oauth token"].iter().any(|s| t.contains(s))
+    [
+        "authentication", "failed to authenticate", "not logged in", "not signed in", "/login", "invalid api key",
+        "oauth", "session expired",
+    ]
+    .iter()
+    .any(|s| t.contains(s))
 }
 
 /// What has come back for one request so far.
@@ -284,6 +289,8 @@ struct Turn {
     /// A new message has begun: put a space before its first words.
     gap: bool,
     text_blocks: HashSet<u64>,
+    /// Claude Code said this request failed on its side, and how ("authentication_failed").
+    failure: Option<String>,
 }
 
 impl Turn {
@@ -332,6 +339,12 @@ impl Turn {
                 None
             }
             "assistant" if v["parent_tool_use_id"].is_null() => {
+                // Claude Code reports its own failures (signed out, out of usage) as a made-up
+                // message. That is not an answer: keep the kind for the result line.
+                if v["error"].is_string() || v["is_api_error_message"] == true || v["message"]["model"] == "<synthetic>" {
+                    self.failure = Some(v["error"].as_str().unwrap_or("unknown").to_owned());
+                    return None;
+                }
                 for block in v["message"]["content"].as_array().map(Vec::as_slice).unwrap_or_default() {
                     match block["type"].as_str().unwrap_or_default() {
                         "text" if !self.streamed => {
@@ -348,8 +361,11 @@ impl Turn {
             "result" => {
                 let text = v["result"].as_str().unwrap_or_default();
                 if v["is_error"].as_bool().unwrap_or(false) {
-                    return Some(Err(if signed_out(text) {
+                    let kind = self.failure.take().unwrap_or_default();
+                    return Some(Err(if kind == "authentication_failed" || signed_out(text) {
                         NotSignedIn.into()
+                    } else if kind == "rate_limit" || kind == "billing_error" {
+                        anyhow!("Claude Code has no usage left right now ({})", shell::clip(text, 200))
                     } else if text.is_empty() {
                         anyhow!("Claude Code could not answer ({})", v["subtype"].as_str().unwrap_or("error"))
                     } else {
@@ -414,7 +430,8 @@ while IFS= read -r line; do
     *"hang"*)
       echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Working"}}}' ;;
     *"who"*)
-      echo '{"type":"result","subtype":"success","is_error":true,"result":"Authentication error: not logged in. Run /login"}' ;;
+      echo '{"type":"assistant","error":"authentication_failed","is_api_error_message":true,"parent_tool_use_id":null,"message":{"model":"<synthetic>","content":[{"type":"text","text":"Failed to authenticate: OAuth session expired and could not be refreshed"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":true,"result":"Failed to authenticate: OAuth session expired and could not be refreshed"}' ;;
     *"die"*)
       echo 'something broke badly' >&2
       exit 3 ;;
@@ -469,10 +486,23 @@ done
     #[test]
     fn not_signed_in_is_told_apart() {
         let (mut cc, _b) = fake("auth");
-        let (said, _) = ask(&mut cc, "who am I");
+        let (said, heard) = ask(&mut cc, "who am I");
         let e = said.unwrap_err();
         assert!(e.downcast_ref::<NotSignedIn>().is_some(), "{e:#}");
         assert!(e.to_string().contains("sign in"));
+        assert_eq!(heard, "", "Claude Code's own error text is not read out as an answer");
+    }
+
+    #[test]
+    fn sign_in_errors_are_recognised_by_their_words() {
+        for text in [
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+            "Authentication error: not logged in. Run /login",
+            "Invalid API key · Please run /login",
+        ] {
+            assert!(signed_out(text), "{text}");
+        }
+        assert!(!signed_out("The server did not start: port 3000 is in use"));
     }
 
     #[test]
