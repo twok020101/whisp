@@ -415,6 +415,9 @@ mod tests {
         assert_eq!(strip("Wisp.", &words).as_deref(), Some(""));
         assert_eq!(strip("Please whisper it to me slowly", &words), None, "a false wake is dropped");
         assert_eq!(strip("Play whisper by George Michael", &words), None);
+        // What the spotter also fired on in the ElevenLabs recordings: Whisper's text drops them.
+        assert_eq!(strip("I'll whisper it to you later.", &words), None);
+        assert_eq!(strip("A wasp flew past the window.", &words), None);
     }
 
     #[test]
