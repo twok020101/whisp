@@ -1634,7 +1634,7 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
                 match (a.wake_word, wake::installed(&cfg.models.dir)) {
                     (false, _) => "off".to_owned(),
                     (true, true) => a.wake_words.join(", "),
-                    (true, false) => "on, but its model is missing (whisp models pull)".to_owned(),
+                    (true, false) => "on (its model downloads when the agent starts)".to_owned(),
                 }
             );
             println!("asks       {}", match Mode::parse(&a.confirm) {
