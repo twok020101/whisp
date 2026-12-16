@@ -157,11 +157,14 @@ impl Log {
     pub fn begin(&self, source: &str, text: &str) -> u64 {
         let now = chrono::Local::now().timestamp_millis().max(0) as u64;
         // Always later than the one before, even within the same millisecond.
-        let mut id = now;
-        let _ = self.current.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |prev| {
-            id = now.max(prev + 1);
-            Some(id)
-        });
+        let mut prev = self.current.load(Ordering::SeqCst);
+        let id = loop {
+            let id = now.max(prev + 1);
+            match self.current.compare_exchange(prev, id, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => break id,
+                Err(seen) => prev = seen,
+            }
+        };
         self.write(Entry { at: now_text(), request: id, kind: Kind::Request, text: clip(text), detail: String::new(), error: false, source: source.into() });
         id
     }
