@@ -245,9 +245,11 @@ Claude's sign-in. `"auto"` (the default) uses Bedrock on a Mac that has the AWS 
 under `[llm]` (so a work Mac never sends text elsewhere), and otherwise the Claude Code installed
 there.
 
-**Resources.** Nothing extra loads until you use it. The wake word adds a small model (about 18 MB on disk) that listens
-on the built-in microphone (so AirPods stay in music quality) using a few percent of one core; it
-only wakes the main pipeline when it hears the word. Speech out uses the Mac's own voices.
+**Resources.** Nothing extra loads until you use it. The wake word adds a small Whisper model
+(base.en, about 60 MB, downloaded the first time) that listens on the built-in microphone (so
+AirPods stay in music quality): a quiet room costs nothing, and each sentence said near the Mac
+costs one short check of its first two seconds. It only wakes the main pipeline when the
+sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Speech out uses the Mac's own voices.
 
 ## Configuration
 
@@ -310,7 +312,7 @@ screenshots = false
 project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this
-quiet_in_calls = true        # no talking (and no wake word) during calls
+quiet_in_calls = true        # answers in the overlay, never aloud, during calls
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"

@@ -35,6 +35,24 @@ pub struct Options<'a> {
     pub vad: bool,
 }
 
+/// Every model that may be loaded when whisp quits, so `unload_all` can free them first.
+static ALL: Mutex<Vec<std::sync::Weak<Transcriber>>> = Mutex::new(Vec::new());
+
+/// Puts a transcriber on the list `unload_all` frees.
+pub fn register(t: &std::sync::Arc<Transcriber>) {
+    let mut all = ALL.lock().unwrap_or_else(|e| e.into_inner());
+    all.retain(|w| w.strong_count() > 0);
+    all.push(std::sync::Arc::downgrade(t));
+}
+
+/// Frees every registered model for good, before whisp exits (see `Transcriber::unload`).
+pub fn unload_all() {
+    let all: Vec<_> = ALL.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|w| w.upgrade()).collect();
+    for t in all {
+        t.unload();
+    }
+}
+
 pub struct Transcriber {
     model: PathBuf,
     vad_model: PathBuf,

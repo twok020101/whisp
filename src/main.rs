@@ -208,7 +208,10 @@ fn main() {
             .init();
     }
     whisper_rs::install_logging_hooks();
-    if let Err(e) = real_main(cli) {
+    let result = real_main(cli);
+    // A Whisper model still loaded at exit makes the Metal backend abort ("Abort trap: 6").
+    stt::unload_all();
+    if let Err(e) = result {
         eprintln!("whisp: {e:#}");
         leave(1);
     }
@@ -349,6 +352,7 @@ fn real_main(cli: Cli) -> Result<()> {
             finish_watcher();
             bg.agent.stop();
             bg.stt.unload();
+            crate::stt::unload_all();
             result
         }
     }
@@ -360,6 +364,7 @@ fn engines(cfg: &Config) -> Result<(Arc<Transcriber>, Arc<dyn llm::Provider>)> {
         cfg.models.vad_path(),
         cfg.models.unload_after_minutes,
     ));
+    stt::register(&stt);
     myvoice::init(&cfg.models);
     let llm: Arc<dyn llm::Provider> = Arc::from(llm::from_config(&cfg.llm, runtime())?);
     Ok((stt, llm))
@@ -527,6 +532,7 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     finish_watcher();
     agent.stop();
     stt.unload();
+    crate::stt::unload_all();
     Ok(())
 }
 

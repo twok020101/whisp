@@ -247,7 +247,7 @@ fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
 }
 
 /// `whisp agent wake-test`: listens for the wake word for a while and shows each step, so a
-/// word that never wakes whisp can be traced: the microphone's level, the keyword model,
+/// word that never wakes whisp can be traced: the microphone's level, the name check,
 /// the voice filter, what Whisper wrote and whether it starts with the word.
 fn wake_test(cfg: &Config) -> Result<()> {
     const SECS: u64 = 25;
@@ -255,14 +255,16 @@ fn wake_test(cfg: &Config) -> Result<()> {
         bail!("the wake word's model is missing: run `whisp models pull`");
     }
     crate::myvoice::init(&cfg.models);
-    let stt = Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), 0);
+    let stt = Arc::new(Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), 0));
+    stt::register(&stt);
     println!("microphone  {}", crate::audio::input_name(Some(&cfg.agent.wake_mic)).unwrap_or_else(|| "none found".into()));
     println!("words       {}", cfg.agent.wake_words.join(", "));
     println!("voice only  {}", if cfg.dictation.only_my_voice { "on (dictation's \"only my voice\")" } else { "off" });
     println!("\nFor the next {SECS} s, say \"hey whisp, what time is it\" a few times, with a pause between.\n");
     let (heard_tx, heard_rx) = mpsc::channel();
     let busy = Arc::new(AtomicBool::new(false));
-    let _listener = wake::start(&cfg.models.dir, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
+    let checker = wake::checker(&cfg.models.dir, 0);
+    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
     let end = Instant::now() + Duration::from_secs(SECS);
     let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
@@ -272,7 +274,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
         match heard_rx.recv_timeout(Duration::from_millis(100)) {
             Ok(capture) => {
                 heard_any = true;
-                println!("  ✓ the keyword model heard the wake word; listening 3 s more…");
+                println!("  ✓ heard the name; listening 3 s more…");
                 std::thread::sleep(Duration::from_secs(3));
                 let audio = capture.finish();
                 let kept = crate::dictation::my_voice(cfg, &audio);
@@ -311,7 +313,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
         println!("\nThe recording is at {} (it stays on this Mac).", file.display());
     }
     if !heard_any {
-        println!("\nThe keyword model never heard the word. If the level stayed under 0.004 while you spoke, the microphone above is not the one you talk into.");
+        println!("\nThe name was never heard. If the level stayed under 0.004 while you spoke, the microphone above is not the one you talk into.");
     }
     Ok(())
 }
@@ -1010,7 +1012,8 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
 
 fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, tx: Sender<Event>) -> Option<wake::Listener> {
     let (heard_tx, heard_rx) = mpsc::channel();
-    match wake::start(&cfg.models.dir, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx) {
+    let checker = wake::checker(&cfg.models.dir, cfg.models.unload_after_minutes);
+    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 for capture in heard_rx {
