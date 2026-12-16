@@ -91,6 +91,11 @@ const KEYS: &[(&str, u16)] = &[
 
 pub const ESCAPE: u16 = 53;
 
+/// The virtual key code of a key by its name ("n", "return", "f5"), for typing shortcuts.
+pub(crate) fn key_code(name: &str) -> Option<u16> {
+    KEYS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
+}
+
 fn key_name(code: u16) -> Option<&'static str> {
     KEYS.iter().find(|(_, c)| *c == code).map(|(n, _)| *n)
 }
@@ -184,15 +189,18 @@ impl fmt::Display for Shortcut {
 pub enum Action {
     Dictation,
     Meeting,
+    /// Talk to the agent (hold to talk, tap for hands-free), like dictation.
+    Agent,
 }
 
 impl Action {
-    pub const ALL: [Action; 2] = [Action::Dictation, Action::Meeting];
+    pub const ALL: [Action; 3] = [Action::Dictation, Action::Meeting, Action::Agent];
 
     pub fn label(self) -> &'static str {
         match self {
             Action::Dictation => "Dictation",
             Action::Meeting => "Meeting",
+            Action::Agent => "Agent",
         }
     }
 
@@ -201,6 +209,7 @@ impl Action {
         match self {
             Action::Dictation => "dictation",
             Action::Meeting => "meeting",
+            Action::Agent => "agent",
         }
     }
 }
@@ -211,6 +220,7 @@ type CaptureFn = Box<dyn FnOnce(Option<Shortcut>) + Send>;
 pub struct Shortcuts {
     dictation: RwLock<Option<Shortcut>>,
     meeting: RwLock<Option<Shortcut>>,
+    agent: RwLock<Option<Shortcut>>,
     /// Set while the UI waits for the user to press a new shortcut: the next shortcut-like key
     /// goes here (None for Escape) instead of starting anything.
     capture: Mutex<Option<CaptureFn>>,
@@ -233,30 +243,41 @@ impl Shortcuts {
         };
         let d = read(dictation, "dictation");
         let m = read(meeting, "meeting");
-        (Self { dictation: RwLock::new(d), meeting: RwLock::new(m), capture: Mutex::new(None) }, problems)
+        (Self { dictation: RwLock::new(d), meeting: RwLock::new(m), agent: RwLock::new(None), capture: Mutex::new(None) }, problems)
+    }
+
+    /// Adds the agent's shortcut from the config (off when the agent is, or when it is taken).
+    pub fn with_agent(self, agent: &str) -> (Self, Option<String>) {
+        let problem = match agent.trim() {
+            "" | "off" | "none" => None,
+            t => match Shortcut::parse(t).and_then(|s| self.set(Action::Agent, Some(s))) {
+                Ok(()) => None,
+                Err(e) => Some(format!("agent shortcut off: {e:#}")),
+            },
+        };
+        (self, problem)
+    }
+
+    fn lock(&self, action: Action) -> &RwLock<Option<Shortcut>> {
+        match action {
+            Action::Dictation => &self.dictation,
+            Action::Meeting => &self.meeting,
+            Action::Agent => &self.agent,
+        }
     }
 
     pub fn get(&self, action: Action) -> Option<Shortcut> {
-        let lock = match action {
-            Action::Dictation => &self.dictation,
-            Action::Meeting => &self.meeting,
-        };
-        *lock.read().unwrap_or_else(|e| e.into_inner())
+        *self.lock(action).read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Sets (or clears) one shortcut. Refuses one the other action already uses.
     pub fn set(&self, action: Action, shortcut: Option<Shortcut>) -> Result<()> {
         if let Some(s) = shortcut {
-            let other = Action::ALL.into_iter().find(|a| *a != action).expect("two actions");
-            if self.get(other) == Some(s) {
+            if let Some(other) = Action::ALL.into_iter().find(|a| *a != action && self.get(*a) == Some(s)) {
                 bail!("{s} is already the {} shortcut", other.label().to_lowercase());
             }
         }
-        let lock = match action {
-            Action::Dictation => &self.dictation,
-            Action::Meeting => &self.meeting,
-        };
-        *lock.write().unwrap_or_else(|e| e.into_inner()) = shortcut;
+        *self.lock(action).write().unwrap_or_else(|e| e.into_inner()) = shortcut;
         Ok(())
     }
 
@@ -336,6 +357,20 @@ mod tests {
         assert!(s.set(Action::Meeting, Some(d)).is_err());
         assert!(s.set(Action::Meeting, None).is_ok());
         assert_eq!(s.get(Action::Meeting), None);
+    }
+
+    #[test]
+    fn the_agent_shortcut_is_added_unless_taken() {
+        let (s, _) = Shortcuts::from_config("right_option", "ctrl+option+m");
+        let (s, problem) = s.with_agent("right_command");
+        assert_eq!(problem, None);
+        assert_eq!(s.get(Action::Agent), Some(Shortcut::Hold(Modifier::RightCommand)));
+        let (s, _) = Shortcuts::from_config("right_option", "");
+        let (s, problem) = s.with_agent("right_option");
+        assert!(problem.unwrap().contains("already the dictation"));
+        assert_eq!(s.get(Action::Agent), None);
+        let (s, problem) = s.with_agent("off");
+        assert_eq!((s.get(Action::Agent), problem), (None, None));
     }
 
     #[test]

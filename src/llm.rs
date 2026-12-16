@@ -109,17 +109,18 @@ struct Bedrock {
     sdk: OnceCell<aws_config::SdkConfig>,
 }
 
+/// AWS settings for the configured profile and region.
+pub async fn sdk_config(cfg: &LlmConfig) -> aws_config::SdkConfig {
+    let mut loader = aws_config::from_env().profile_name(&cfg.aws_profile);
+    if !cfg.aws_region.is_empty() {
+        loader = loader.region(aws_config::Region::new(cfg.aws_region.clone()));
+    }
+    loader.load().await
+}
+
 impl Bedrock {
     async fn sdk(&self) -> &aws_config::SdkConfig {
-        self.sdk
-            .get_or_init(|| async {
-                let mut loader = aws_config::from_env().profile_name(&self.cfg.aws_profile);
-                if !self.cfg.aws_region.is_empty() {
-                    loader = loader.region(aws_config::Region::new(self.cfg.aws_region.clone()));
-                }
-                loader.load().await
-            })
-            .await
+        self.sdk.get_or_init(|| sdk_config(&self.cfg)).await
     }
 
     async fn client(&self) -> aws_sdk_bedrockruntime::Client {
@@ -213,11 +214,11 @@ impl Bedrock {
 }
 
 /// Claude Haiku 5.x thinks by default; it allows turning that off. Sonnet/Opus 5.5 do not.
-fn thinking_can_be_off(model: &str) -> bool {
+pub fn thinking_can_be_off(model: &str) -> bool {
     model.contains("anthropic.claude-haiku-5")
 }
 
-fn thinking_disabled() -> Document {
+pub fn thinking_disabled() -> Document {
     let mut thinking = HashMap::new();
     thinking.insert("type".to_string(), Document::String("disabled".into()));
     let mut root = HashMap::new();

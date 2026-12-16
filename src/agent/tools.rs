@@ -1,0 +1,695 @@
+//! The agent's hands: the small set of general tools the model works with.
+//!
+//! There is no tool per task. "Add a note", "play a song", "connect the VPN", "start my
+//! project" are all made from the same few abilities: run a command, run AppleScript, open
+//! something, drive an app through Accessibility, look at what is there, keep a task running,
+//! remember what worked. Both brains (Bedrock and Claude Code) get exactly this set, and every
+//! call passes the safety policy before anything happens.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use serde_json::{json, Value};
+
+use super::appmap::AppMap;
+use super::memory::Memory;
+use super::policy::{Policy, Verdict};
+use super::tasks::{Tasks, Until};
+use super::uiplan::{self, Find, Scope, Screen, Step};
+use super::{projects, shell};
+
+/// What a tool hands back to the model.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolOutput {
+    pub text: String,
+    /// A JPEG of the screen (the `screenshot` tool only).
+    pub image: Option<Vec<u8>>,
+    pub error: bool,
+}
+
+impl ToolOutput {
+    fn ok(text: impl Into<String>) -> Self {
+        Self { text: text.into(), image: None, error: false }
+    }
+    fn err(text: impl Into<String>) -> Self {
+        Self { text: text.into(), image: None, error: true }
+    }
+}
+
+/// A tool as the model sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Spec {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: Value,
+}
+
+/// How the tools reach the person: a line saying what is happening, and a yes/no question.
+pub trait Front: Send + Sync {
+    fn acting(&self, what: &str);
+    fn confirm(&self, question: &str) -> bool;
+}
+
+pub struct Toolbox {
+    pub policy: Policy,
+    pub screen: Arc<dyn Screen>,
+    pub tasks: Arc<Tasks>,
+    pub memory: Arc<Memory>,
+    pub apps: RwLock<AppMap>,
+    pub project_roots: Vec<PathBuf>,
+    pub home: PathBuf,
+    pub screenshots: bool,
+    pub front: Arc<dyn Front>,
+    /// Set when the user interrupts: running tools stop.
+    pub cancel: Arc<AtomicBool>,
+}
+
+impl Toolbox {
+    pub fn specs(&self) -> Vec<Spec> {
+        let mut specs = vec![
+            Spec {
+                name: "run",
+                description: "Run a shell command on the Mac (the user's own shell and PATH) and get its output. Use background=true for anything that keeps running (servers, builds, test watchers): it becomes a named task and you are told when it is ready or stops.",
+                schema: json!({"type":"object","properties":{
+                    "command":{"type":"string"},
+                    "cwd":{"type":"string","description":"Folder to run in. Default: home."},
+                    "background":{"type":"boolean"},
+                    "name":{"type":"string","description":"Task name when background."},
+                    "timeout_seconds":{"type":"integer","description":"Default 30."}},
+                    "required":["command"]}),
+            },
+            Spec {
+                name: "applescript",
+                description: "Run AppleScript (or JavaScript for Automation) with osascript. The quickest way to work scriptable apps: make a note, draft an email, read or set a browser tab's URL, control Music.",
+                schema: json!({"type":"object","properties":{
+                    "script":{"type":"string"},
+                    "language":{"type":"string","enum":["applescript","javascript"]}},
+                    "required":["script"]}),
+            },
+            Spec {
+                name: "open",
+                description: "Open an app by name, a URL, or a file. App names are matched against what is installed, so a spoken name is fine. `with` opens a URL or file in a given app.",
+                schema: json!({"type":"object","properties":{
+                    "target":{"type":"string","description":"App name, URL or path."},
+                    "with":{"type":"string","description":"App to open it with."}},
+                    "required":["target"]}),
+            },
+            Spec {
+                name: "ui",
+                description: "Work an app's controls through Accessibility, by name. Send ONE plan with every step; each step waits (default 3 s) for its element to appear, so include what shows up after a press. Steps: {do: activate|press|click|focus|set|type|keys|wait|wait_gone|menu|read, find:{role,title,contains,id,index}, value, in: window|menubar|status, timeout_ms}. `type` without find types at the caret; `keys` takes \"cmd+n\"; `menu` takes \"File > New Note\"; in:\"status\" is the app's icon at the right of the menu bar. On failure you get what is on screen instead.",
+                schema: json!({"type":"object","properties":{
+                    "app":{"type":"string","description":"App name. Web apps installed as apps: use the browser's name."},
+                    "steps":{"type":"array","items":{"type":"object","properties":{
+                        "do":{"type":"string"},
+                        "find":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"contains":{"type":"string"},"id":{"type":"string"},"index":{"type":"integer"}}},
+                        "value":{"type":"string"},
+                        "in":{"type":"string","enum":["window","menubar","status"]},
+                        "timeout_ms":{"type":"integer"}},
+                        "required":["do"]}}},
+                    "required":["app","steps"]}),
+            },
+            Spec {
+                name: "look",
+                description: "See what is there, as text. what: front (the app in front and its window), window / menus / status (one app's controls; narrow with find), apps (everything installed), clipboard.",
+                schema: json!({"type":"object","properties":{
+                    "what":{"type":"string","enum":["front","window","menus","status","apps","clipboard"]},
+                    "app":{"type":"string"},
+                    "find":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"contains":{"type":"string"}}}},
+                    "required":["what"]}),
+            },
+            Spec {
+                name: "task",
+                description: "Background tasks: list them, read one's recent output, or stop one.",
+                schema: json!({"type":"object","properties":{
+                    "action":{"type":"string","enum":["list","output","stop"]},
+                    "name":{"type":"string"}},
+                    "required":["action"]}),
+            },
+            Spec {
+                name: "watch",
+                description: "Keep checking something and speak up when it happens. Runs `command` every few seconds until: changes | succeeds | fails | contains:<text> | gone:<text>. `say` is what to tell the user then.",
+                schema: json!({"type":"object","properties":{
+                    "name":{"type":"string"},
+                    "command":{"type":"string"},
+                    "until":{"type":"string"},
+                    "every_seconds":{"type":"integer","description":"Default 15."},
+                    "say":{"type":"string"},
+                    "cwd":{"type":"string"}},
+                    "required":["name","command","until"]}),
+            },
+            Spec {
+                name: "project",
+                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task. Names are matched loosely, as heard.",
+                schema: json!({"type":"object","properties":{
+                    "action":{"type":"string","enum":["find","list","start","stop"]},
+                    "name":{"type":"string"},
+                    "command":{"type":"string","description":"For start: run this instead of the detected dev command."}},
+                    "required":["action"]}),
+            },
+            Spec {
+                name: "memory",
+                description: "What you have learned about this user, kept between conversations. save a preference (\"music app\" → which app and how), a routine (the exact steps that worked for a request) or a fact; forget one; list all. Save right after something worked for the first time, and update when corrected. Never store passwords or keys.",
+                schema: json!({"type":"object","properties":{
+                    "action":{"type":"string","enum":["save","forget","list"]},
+                    "kind":{"type":"string","enum":["preference","routine","fact"]},
+                    "key":{"type":"string"},
+                    "value":{"type":"string"}},
+                    "required":["action"]}),
+            },
+        ];
+        if self.screenshots {
+            specs.push(Spec {
+                name: "screenshot",
+                description: "A picture of the screen. Only when `look` cannot give you what you need as text: it is slow.",
+                schema: json!({"type":"object","properties":{}}),
+            });
+        }
+        specs
+    }
+
+    /// Runs one tool. Never panics and never returns an error type: what went wrong is text for
+    /// the model to deal with.
+    pub fn call(&self, name: &str, input: &Value) -> ToolOutput {
+        if self.cancel.load(Ordering::Relaxed) {
+            return ToolOutput::err("stopped by the user");
+        }
+        let name = name.rsplit("__").next().unwrap_or(name);
+        let result = match name {
+            "run" => self.run(input),
+            "applescript" => self.applescript(input),
+            "open" => self.open(input),
+            "ui" => self.ui(input),
+            "look" => self.look(input),
+            "task" => self.task(input),
+            "watch" => self.watch(input),
+            "project" => self.project(input),
+            "memory" => self.remember(input),
+            "screenshot" if self.screenshots => self.screenshot(),
+            other => Err(anyhow!("there is no tool called {other}")),
+        };
+        match result {
+            Ok(out) => out,
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        }
+    }
+
+    /// Applies the policy to something about to happen. `Ok(())` means go ahead.
+    fn allow(&self, verdict: Verdict) -> Result<()> {
+        match verdict {
+            Verdict::Allow => Ok(()),
+            Verdict::Deny(why) => bail!("Not allowed: {why}. This is a fixed safety rule; tell the user, and do not look for another way to do it."),
+            Verdict::Ask(what) => {
+                if self.front.confirm(&what) {
+                    Ok(())
+                } else {
+                    bail!("The user did not say yes to: {what}. It was not done.")
+                }
+            }
+        }
+    }
+
+    fn path(&self, text: &str) -> PathBuf {
+        let text = text.trim();
+        if text == "~" {
+            self.home.clone()
+        } else if let Some(rest) = text.strip_prefix("~/") {
+            self.home.join(rest)
+        } else {
+            PathBuf::from(text)
+        }
+    }
+
+    fn run(&self, input: &Value) -> Result<ToolOutput> {
+        let command = text(input, "command")?;
+        let cwd = opt(input, "cwd").map(|c| self.path(&c));
+        if let Some(dir) = &cwd {
+            if !dir.is_dir() {
+                bail!("no such folder: {}", dir.display());
+            }
+        }
+        self.allow(self.policy.shell(&command))?;
+        if input.get("background").and_then(Value::as_bool).unwrap_or(false) {
+            let name = opt(input, "name").unwrap_or_else(|| command.split_whitespace().take(2).collect::<Vec<_>>().join("-"));
+            self.front.acting(&format!("Starting {name}"));
+            return Ok(ToolOutput::ok(self.tasks.start(&name, &command, cwd.as_deref(), Duration::from_secs(4))?));
+        }
+        self.front.acting(&format!("Running {}", short(&command, 60)));
+        let timeout = Duration::from_secs(input.get("timeout_seconds").and_then(Value::as_u64).unwrap_or(30).clamp(1, 600));
+        let out = shell::run(&command, cwd.as_deref(), timeout, &self.cancel)?;
+        let status = match (out.code, out.timed_out) {
+            (Some(0), _) => String::new(),
+            (Some(c), _) => format!("[exit code {c}]\n"),
+            (None, true) => format!("[still running after {} s, so it was stopped; use background=true for long work]\n", timeout.as_secs()),
+            (None, false) => "[stopped by the user]\n".into(),
+        };
+        let body = if out.text.is_empty() && out.code == Some(0) { "(done, no output)".to_owned() } else { out.text };
+        Ok(ToolOutput { text: format!("{status}{body}"), image: None, error: out.code != Some(0) })
+    }
+
+    fn applescript(&self, input: &Value) -> Result<ToolOutput> {
+        let script = text(input, "script")?;
+        self.allow(self.policy.applescript(&script))?;
+        if !cfg!(target_os = "macos") {
+            bail!("AppleScript needs macOS");
+        }
+        self.front.acting("Working the app");
+        let mut args = Vec::new();
+        if opt(input, "language").is_some_and(|l| l.to_lowercase().starts_with("java")) {
+            args.extend(["-l", "JavaScript"]);
+        }
+        args.extend(["-e", &script]);
+        let out = shell::run_program("/usr/bin/osascript", &args, Duration::from_secs(45), &self.cancel)?;
+        let body = if out.text.is_empty() { "(done)".to_owned() } else { out.text };
+        match out.code {
+            Some(0) => Ok(ToolOutput::ok(body)),
+            Some(_) => Ok(ToolOutput::err(format!("{body}{}", automation_hint(&body)))),
+            None => Ok(ToolOutput::err("the script did not finish in 45 s and was stopped")),
+        }
+    }
+
+    fn open(&self, input: &Value) -> Result<ToolOutput> {
+        let target = text(input, "target")?;
+        let with = opt(input, "with");
+        let is_url = target.contains("://") || target.starts_with("mailto:");
+        let as_path = self.path(&target);
+        let find_app = |name: &str| -> Option<(String, PathBuf)> {
+            let apps = self.apps.read().ok()?;
+            let hits = apps.find(name);
+            hits.first().map(|a| (a.name.clone(), a.path.clone()))
+        };
+        let mut args: Vec<String> = Vec::new();
+        let said;
+        if is_url || as_path.exists() {
+            if !is_url {
+                self.allow(self.policy.shell(&format!("open {}", shell_quote(&as_path.to_string_lossy()))))?;
+            }
+            let what = if is_url { target.clone() } else { as_path.to_string_lossy().into_owned() };
+            match with.as_deref().map(|w| (w, find_app(w))) {
+                Some((_, Some((name, path)))) => {
+                    args.extend(["-a".into(), path.to_string_lossy().into_owned(), what.clone()]);
+                    said = format!("opened {what} with {name}");
+                }
+                Some((w, None)) => {
+                    args.extend(["-a".into(), w.to_owned(), what.clone()]);
+                    said = format!("opened {what} with {w}");
+                }
+                None => {
+                    args.push(what.clone());
+                    said = format!("opened {what}");
+                }
+            }
+        } else {
+            let candidates: Vec<String> = self.apps.read().map(|a| a.find(&target).iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+            match find_app(&target) {
+                Some((name, path)) => {
+                    args.push(path.to_string_lossy().into_owned());
+                    let others = if candidates.len() > 1 { format!(" (also installed: {})", candidates[1..].join(", ")) } else { String::new() };
+                    said = format!("opened {name}{others}");
+                }
+                None => {
+                    args.extend(["-a".into(), target.clone()]);
+                    said = format!("opened {target}");
+                }
+            }
+        }
+        self.front.acting(&format!("Opening {}", short(&target, 50)));
+        if !cfg!(target_os = "macos") {
+            return Ok(ToolOutput::ok(format!("(not on a Mac) would have {said}")));
+        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = shell::run_program("/usr/bin/open", &refs, Duration::from_secs(15), &self.cancel)?;
+        if out.code == Some(0) {
+            Ok(ToolOutput::ok(said))
+        } else {
+            Ok(ToolOutput::err(format!("could not open {target}: {}", out.text)))
+        }
+    }
+
+    fn ui(&self, input: &Value) -> Result<ToolOutput> {
+        let app = text(input, "app")?;
+        let steps: Vec<Step> = serde_json::from_value(input.get("steps").cloned().unwrap_or(Value::Null))
+            .map_err(|e| anyhow!("steps must be a list of {{do, find, value, in, timeout_ms}}: {e}"))?;
+        if steps.is_empty() {
+            bail!("the plan has no steps");
+        }
+        self.front.acting(&format!("Working in {app}"));
+        let confirm = |q: &str| self.front.confirm(q);
+        let report = uiplan::run(self.screen.as_ref(), &self.policy, &app, &steps, &confirm, &self.cancel);
+        Ok(ToolOutput { text: report.text, image: None, error: !report.done })
+    }
+
+    fn look(&self, input: &Value) -> Result<ToolOutput> {
+        let what = text(input, "what")?.to_lowercase();
+        let find: Find = input.get("find").cloned().map(serde_json::from_value).transpose().unwrap_or_default().unwrap_or_default();
+        let app = |fallback_front: bool| -> Result<String> {
+            match opt(input, "app") {
+                Some(a) => Ok(a),
+                None if fallback_front => self.screen.frontmost(),
+                None => bail!("which app? give `app`"),
+            }
+        };
+        match what.as_str() {
+            "front" | "window" | "menus" | "status" => {
+                let app = app(true)?;
+                if let Verdict::Deny(why) = self.policy.ui_step(&app, "read", "", "") {
+                    bail!("Not allowed: {why}");
+                }
+                let scope = match what.as_str() {
+                    "menus" => Scope::Menubar,
+                    "status" => Scope::Status,
+                    _ => Scope::Window,
+                };
+                let nodes = self.screen.snapshot(&app, scope)?;
+                let max = if find.is_empty() { 140 } else { 200 };
+                Ok(ToolOutput::ok(format!("{app}:\n{}", uiplan::render(&nodes, &find, max))))
+            }
+            "apps" => Ok(ToolOutput::ok(self.apps.read().map(|a| a.render()).unwrap_or_default())),
+            "clipboard" => {
+                if !cfg!(target_os = "macos") {
+                    bail!("the clipboard needs macOS");
+                }
+                let never = AtomicBool::new(false);
+                let out = shell::run_program("/usr/bin/pbpaste", &[], Duration::from_secs(5), &never)?;
+                Ok(ToolOutput::ok(if out.text.is_empty() { "(the clipboard has no text)".to_owned() } else { shell::clip(&out.text, 4_000) }))
+            }
+            other => bail!("look at what? \"{other}\" is not one of front, window, menus, status, apps, clipboard"),
+        }
+    }
+
+    fn task(&self, input: &Value) -> Result<ToolOutput> {
+        match text(input, "action")?.as_str() {
+            "list" => Ok(ToolOutput::ok(self.tasks.list())),
+            "output" => Ok(ToolOutput::ok(self.tasks.output(&text(input, "name")?, 2_500)?)),
+            "stop" => Ok(ToolOutput::ok(self.tasks.stop(&text(input, "name")?)?)),
+            other => bail!("task action \"{other}\" is not list, output or stop"),
+        }
+    }
+
+    fn watch(&self, input: &Value) -> Result<ToolOutput> {
+        let command = text(input, "command")?;
+        // A watch runs unattended, again and again: it may only look.
+        match self.policy.shell(&command) {
+            Verdict::Allow => {}
+            Verdict::Deny(why) => bail!("Not allowed: {why}"),
+            Verdict::Ask(what) => bail!("a watch may only check things, and this would {what}"),
+        }
+        let until = Until::parse(&text(input, "until")?)?;
+        let every = Duration::from_secs(input.get("every_seconds").and_then(Value::as_u64).unwrap_or(15));
+        let cwd = opt(input, "cwd").map(|c| self.path(&c));
+        let said = self.tasks.watch(&text(input, "name")?, &command, cwd.as_deref(), until, every, &opt(input, "say").unwrap_or_default())?;
+        Ok(ToolOutput::ok(said))
+    }
+
+    fn project(&self, input: &Value) -> Result<ToolOutput> {
+        let action = text(input, "action")?;
+        let all = projects::list(&projects::roots(&self.project_roots, &self.home));
+        if action == "list" {
+            if all.is_empty() {
+                return Ok(ToolOutput::ok("no projects found. The user can set [agent] project_roots in whisp's config to the folders their code lives in."));
+            }
+            return Ok(ToolOutput::ok(all.iter().map(|p| format!("- {} ({})", p.name, p.path.display())).collect::<Vec<_>>().join("\n")));
+        }
+        let name = text(input, "name")?;
+        if action == "stop" {
+            return Ok(ToolOutput::ok(self.tasks.stop(&name)?));
+        }
+        let hits = projects::find(&name, &all);
+        let Some(first) = hits.first() else {
+            let known = all.iter().map(|p| p.name.as_str()).take(40).collect::<Vec<_>>().join(", ");
+            bail!("no project sounds like \"{name}\". Projects: {}", if known.is_empty() { "none found" } else { &known });
+        };
+        if hits.len() > 1 {
+            let list = hits.iter().map(|p| format!("- {} ({})", p.name, p.path.display())).collect::<Vec<_>>().join("\n");
+            return Ok(ToolOutput::ok(format!("several projects fit \"{name}\"; ask which one, or call again with the exact name:\n{list}")));
+        }
+        let commands = projects::detect(&first.path);
+        let listed = if commands.is_empty() {
+            "no run command found in its files; look at its README or ask".to_owned()
+        } else {
+            commands.iter().map(|c| format!("- {}: {}", c.label, c.command)).collect::<Vec<_>>().join("\n")
+        };
+        match action.as_str() {
+            "find" => Ok(ToolOutput::ok(format!("{} is at {}\nHow it runs:\n{listed}", first.name, first.path.display()))),
+            "start" => {
+                let command = match opt(input, "command") {
+                    Some(c) => c,
+                    None => commands
+                        .iter()
+                        .find(|c| c.label == "dev" || c.label == "start")
+                        .map(|c| c.command.clone())
+                        .ok_or_else(|| anyhow!("{} is at {} but I found no way to start it:\n{listed}", first.name, first.path.display()))?,
+                };
+                self.allow(self.policy.shell(&command))?;
+                self.front.acting(&format!("Starting {}", first.name));
+                let said = self.tasks.start(&first.name, &command, Some(&first.path), Duration::from_secs(6))?;
+                Ok(ToolOutput::ok(format!("ran `{command}` in {}\n{said}", first.path.display())))
+            }
+            other => bail!("project action \"{other}\" is not find, list, start or stop"),
+        }
+    }
+
+    fn remember(&self, input: &Value) -> Result<ToolOutput> {
+        match text(input, "action")?.as_str() {
+            "save" => Ok(ToolOutput::ok(self.memory.save(&opt(input, "kind").unwrap_or_default(), &text(input, "key")?, &text(input, "value")?)?)),
+            "forget" => Ok(ToolOutput::ok(self.memory.forget(&text(input, "key")?)?)),
+            "list" => {
+                let all = self.memory.render();
+                Ok(ToolOutput::ok(if all.is_empty() { "nothing remembered yet".to_owned() } else { all }))
+            }
+            other => bail!("memory action \"{other}\" is not save, forget or list"),
+        }
+    }
+
+    fn screenshot(&self) -> Result<ToolOutput> {
+        if !cfg!(target_os = "macos") {
+            bail!("screenshots need macOS");
+        }
+        self.front.acting("Looking at the screen");
+        let file = std::env::temp_dir().join(format!("whisp-screen-{}.jpg", std::process::id()));
+        let path = file.to_string_lossy().into_owned();
+        let never = AtomicBool::new(false);
+        let shot = shell::run_program("/usr/sbin/screencapture", &["-x", "-t", "jpg", &path], Duration::from_secs(10), &never)?;
+        if shot.code != Some(0) || !file.exists() {
+            bail!("could not take a screenshot (Screen Recording permission for the terminal app?): {}", shot.text);
+        }
+        // Small enough to send quickly, large enough to read.
+        let _ = shell::run_program("/usr/bin/sips", &["-Z", "1568", "-s", "formatOptions", "70", &path], Duration::from_secs(10), &never);
+        let bytes = std::fs::read(&file)?;
+        let _ = std::fs::remove_file(&file);
+        Ok(ToolOutput { text: "the screen right now".into(), image: Some(bytes), error: false })
+    }
+}
+
+fn text(input: &Value, key: &str) -> Result<String> {
+    opt(input, key).ok_or_else(|| anyhow!("`{key}` is missing"))
+}
+
+fn opt(input: &Value, key: &str) -> Option<String> {
+    input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn short(s: &str, max: usize) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= max {
+        flat
+    } else {
+        format!("{}…", flat.chars().take(max).collect::<String>())
+    }
+}
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// macOS refuses scripts until the terminal app is allowed to control the target app.
+fn automation_hint(error: &str) -> &'static str {
+    if error.contains("-1743") || error.contains("Not authorized to send Apple events") {
+        "\n(macOS blocked this: the user must allow their terminal app under System Settings → Privacy & Security → Automation.)"
+    } else if error.contains("assistive access") || error.contains("-25211") || error.contains("-1719") {
+        "\n(macOS blocked this: the user must allow their terminal app under System Settings → Privacy & Security → Accessibility.)"
+    } else {
+        ""
+    }
+}
+
+/// A screen for systems without one (and for `whisp ask` before Accessibility is granted).
+pub struct NoScreen;
+
+impl Screen for NoScreen {
+    fn frontmost(&self) -> Result<String> {
+        bail!("reading the screen needs macOS and the Accessibility permission")
+    }
+    fn activate(&self, _: &str) -> Result<()> {
+        bail!("driving apps needs macOS")
+    }
+    fn snapshot(&self, _: &str, _: Scope) -> Result<Vec<uiplan::Node>> {
+        bail!("reading apps needs macOS and the Accessibility permission")
+    }
+    fn perform(&self, _: &str, _: usize, _: &uiplan::Act) -> Result<()> {
+        bail!("driving apps needs macOS")
+    }
+    fn keys(&self, _: &str) -> Result<()> {
+        bail!("typing needs macOS")
+    }
+    fn type_text(&self, _: &str) -> Result<()> {
+        bail!("typing needs macOS")
+    }
+}
+
+#[cfg(test)]
+pub mod testing {
+    use super::*;
+    use crate::agent::policy::Mode;
+    use std::sync::Mutex;
+
+    /// Records what the tools said and answers every question the same way.
+    pub struct ScriptedFront {
+        pub answer: bool,
+        pub asked: Mutex<Vec<String>>,
+        pub acted: Mutex<Vec<String>>,
+    }
+
+    impl Front for ScriptedFront {
+        fn acting(&self, what: &str) {
+            self.acted.lock().unwrap().push(what.to_owned());
+        }
+        fn confirm(&self, question: &str) -> bool {
+            self.asked.lock().unwrap().push(question.to_owned());
+            self.answer
+        }
+    }
+
+    pub struct Bench {
+        pub tools: Arc<Toolbox>,
+        pub front: Arc<ScriptedFront>,
+        /// Kept so background tasks have somewhere to send their notes.
+        pub _notes: std::sync::mpsc::Receiver<crate::agent::tasks::Note>,
+        pub dir: PathBuf,
+    }
+
+    /// A toolbox over a temporary home folder.
+    pub fn bench(name: &str, answer: bool, screen: Arc<dyn Screen>) -> Bench {
+        let dir = std::env::temp_dir().join(format!("whisp-tools-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("home/Projects")).unwrap();
+        let (tx, notes) = std::sync::mpsc::channel();
+        let front = Arc::new(ScriptedFront { answer, asked: Mutex::new(Vec::new()), acted: Mutex::new(Vec::new()) });
+        let home = dir.join("home");
+        let tools = Arc::new(Toolbox {
+            policy: Policy::new(Mode::Risky, vec![home.join("Projects")], home.clone()),
+            screen,
+            tasks: Tasks::new(&dir.join("tasks"), tx),
+            memory: Arc::new(Memory::open(&dir.join("agent-memory.json"))),
+            apps: RwLock::new(AppMap::default()),
+            project_roots: vec![home.join("Projects")],
+            home,
+            screenshots: false,
+            front: front.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        Bench { tools, front, _notes: notes, dir }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::bench;
+    use super::*;
+    use crate::agent::uiplan::fake::{node, FakeScreen};
+
+    #[test]
+    fn commands_run_and_report() {
+        let b = bench("run", true, Arc::new(NoScreen));
+        let out = b.tools.call("run", &json!({"command":"echo hi && pwd","cwd":"~/Projects"}));
+        assert!(!out.error && out.text.starts_with("hi\n") && out.text.contains("Projects"), "{out:?}");
+        let failed = b.tools.call("run", &json!({"command":"ls /definitely/not/here"}));
+        assert!(failed.error && failed.text.starts_with("[exit code"), "{failed:?}");
+        assert!(b.tools.call("run", &json!({})).text.contains("`command` is missing"));
+        assert!(b.front.asked.lock().unwrap().is_empty(), "nothing here needed a yes");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn the_never_list_and_the_ask_list_hold_for_the_model() {
+        let b = bench("policy", false, Arc::new(NoScreen));
+        let sudo = b.tools.call("run", &json!({"command":"sudo rm -rf /"}));
+        assert!(sudo.error && sudo.text.starts_with("Not allowed"), "{sudo:?}");
+        let keys = b.tools.call("run", &json!({"command":"cat ~/.aws/credentials"}));
+        assert!(keys.error && keys.text.starts_with("Not allowed"), "{keys:?}");
+        assert!(b.front.asked.lock().unwrap().is_empty(), "the never-list does not even ask");
+        let push = b.tools.call("run", &json!({"command":"git push origin main"}));
+        assert!(push.error && push.text.contains("did not say yes"), "{push:?}");
+        assert_eq!(b.front.asked.lock().unwrap().len(), 1);
+        let watch = b.tools.call("watch", &json!({"name":"w","command":"git push","until":"succeeds"}));
+        assert!(watch.error && watch.text.contains("may only check"), "{watch:?}");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_project_is_found_by_ear_and_started_in_the_background() {
+        let b = bench("project", true, Arc::new(NoScreen));
+        let p = b.dir.join("home/Projects/wakanda");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("Makefile"), "dev:\n\t@echo 'Local: http://localhost:4321/'; sleep 20\n").unwrap();
+        let found = b.tools.call("project", &json!({"action":"find","name":"Wakanda."}));
+        assert!(found.text.contains("- dev: make dev"), "{found:?}");
+        let started = b.tools.call("project", &json!({"action":"start","name":"wakanda"}));
+        if started.text.contains("is up (http://localhost:4321)") {
+            assert!(started.text.contains("ran `make dev`"), "{started:?}");
+            assert!(b.tools.call("task", &json!({"action":"list"})).text.contains("wakanda [running, up"));
+            assert_eq!(b.tools.call("project", &json!({"action":"stop","name":"wakanda"})).text, "stopped wakanda");
+        } else {
+            // No `make` on this machine: the failure must be said, not hidden.
+            assert!(started.text.contains("failed") || started.error, "{started:?}");
+        }
+        let none = b.tools.call("project", &json!({"action":"start","name":"atlantis"}));
+        assert!(none.error && none.text.contains("Projects: wakanda"), "{none:?}");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn what_worked_is_remembered() {
+        let b = bench("memory", true, Arc::new(NoScreen));
+        assert_eq!(b.tools.call("memory", &json!({"action":"list"})).text, "nothing remembered yet");
+        let saved = b.tools.call("memory", &json!({"action":"save","kind":"preference","key":"music app","value":"YouTube Music (installed web app)"}));
+        assert!(!saved.error, "{saved:?}");
+        assert!(b.tools.call("memory", &json!({"action":"list"})).text.contains("[preference] music app: YouTube Music"));
+        assert!(b.tools.call("memory", &json!({"action":"save","key":"wifi password","value":"hunter2"})).error);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_ui_plan_goes_through_the_screen() {
+        let screen = Arc::new(FakeScreen::new(vec![vec![node(0, "Window", "Notes"), node(1, "Button", "New Note"), node(1, "Button", "Delete")]], 1));
+        let b = bench("ui", false, screen.clone());
+        let ok = b.tools.call("mcp__whisp__ui", &json!({"app":"Notes","steps":[{"do":"press","find":{"title":"New Note"}},{"do":"type","value":"PR 63 is due tomorrow"}]}));
+        assert!(!ok.error, "{ok:?}");
+        assert_eq!(screen.log(), ["Press Notes/Button \"New Note\"", "type PR 63 is due tomorrow"]);
+        let del = b.tools.call("ui", &json!({"app":"Notes","steps":[{"do":"press","find":{"title":"Delete"}}]}));
+        assert!(del.error && del.text.contains("the user said no"), "{del:?}");
+        let seen = b.tools.call("look", &json!({"what":"window","app":"Notes","find":{"role":"button"}}));
+        assert_eq!(seen.text, "Notes:\n Button \"New Note\"\n Button \"Delete\"");
+        assert!(b.tools.call("look", &json!({"what":"window","app":"Keychain Access"})).error);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn stopping_reaches_the_tools() {
+        let b = bench("cancel", true, Arc::new(NoScreen));
+        b.tools.cancel.store(true, Ordering::Relaxed);
+        assert_eq!(b.tools.call("run", &json!({"command":"echo hi"})).text, "stopped by the user");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn the_screenshot_tool_exists_only_when_switched_on() {
+        let b = bench("shots", true, Arc::new(NoScreen));
+        assert!(!b.tools.specs().iter().any(|s| s.name == "screenshot"));
+        assert!(b.tools.call("screenshot", &json!({})).error);
+        assert_eq!(b.tools.specs().len(), 9);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+}

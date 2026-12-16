@@ -1,7 +1,9 @@
 //! whisp: local dictation and meeting notes for macOS. Speech is transcribed on the Mac; only
 //! text goes to your organization's model.
 
+mod agent;
 mod audio;
+mod background;
 mod config;
 mod diarize;
 mod dictionary;
@@ -114,6 +116,31 @@ enum Command {
     },
     /// Write the default config file and print its path.
     InitConfig,
+    /// Ask the agent something by typing: it acts and prints its answer (Bedrock or Claude Code).
+    Ask {
+        /// What you want, e.g. "start Wakanda" or "play some music".
+        text: Vec<String>,
+        /// Also say the answer aloud.
+        #[arg(long)]
+        say: bool,
+    },
+    /// The voice agent: `on`, `off` or `status`.
+    Agent {
+        #[arg(default_value = "status")]
+        what: String,
+    },
+    /// Read the installed apps, command-line tools and Shortcuts again (the agent's app map).
+    ProbeApps,
+    /// Run whisp in the background, without a terminal (dictation, meetings, agent).
+    Start,
+    /// Stop whisp running in the background.
+    Stop,
+    /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
+    #[command(hide = true)]
+    AgentMcp {
+        #[arg(long)]
+        socket: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -180,11 +207,12 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{}", Config::write_default()?.display());
             Ok(())
         }
-        Command::Models { action: ModelsAction::Pull { from, force } } => {
-            runtime().block_on(models::pull(&cfg.models, from.as_deref(), force))
-        }
+        Command::Models { action: ModelsAction::Pull { from, force } } => runtime().block_on(async {
+            models::pull(&cfg.models, from.as_deref(), force).await?;
+            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await
+        }),
         Command::Models { action: ModelsAction::List } => {
-            for f in models::wanted(&cfg.models) {
+            for f in models::wanted(&cfg.models).into_iter().chain(agent::wanted_models(&cfg)) {
                 let path = cfg.models.dir.join(&f.name);
                 let state = match std::fs::metadata(&path) {
                     Ok(m) => format!("{} MB", m.len() / 1_000_000),
@@ -240,6 +268,21 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Ask { text, say } => agent::ask(cfg.clone(), &text.join(" "), say, runtime()),
+        Command::Agent { what } => agent::command(&cfg, cli.config.as_deref(), &what),
+        Command::ProbeApps => {
+            let home = dirs::home_dir().unwrap_or_default();
+            let map = agent::appmap::AppMap::scan(&home);
+            std::fs::create_dir_all(agent::dir())?;
+            let file = agent::dir().join("app-map.json");
+            map.save(&file);
+            println!("{}", map.render());
+            println!("\nsaved to {}", file.display());
+            Ok(())
+        }
+        Command::Start => background::start(cli.config.as_deref()),
+        Command::Stop => background::stop(),
+        Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
@@ -324,7 +367,27 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     for p in problems {
         log::warn!("{p}");
     }
+    let shortcuts = if cfg.agent.enabled {
+        let (s, problem) = shortcuts.with_agent(&cfg.agent.hotkey);
+        if let Some(p) = problem {
+            log::warn!("{p}");
+        }
+        s
+    } else {
+        shortcuts
+    };
     let shortcuts = Arc::new(shortcuts);
+    let agent = if cfg.agent.enabled {
+        match agent::start(cfg.clone(), stt.clone(), runtime()) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                log::error!("agent off: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
@@ -351,6 +414,16 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Err(e) => log::warn!("meeting shortcut: {e:#}"),
                     },
+                    platform::Hit::Agent(k) => {
+                        if let Some(a) = &agent {
+                            a.key(k);
+                        }
+                    }
+                    platform::Hit::Escape => {
+                        if let Some(a) = &agent {
+                            a.escape();
+                        }
+                    }
                 }
             }
         })?;
@@ -382,9 +455,10 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let describe = |a: shortcut::Action| shortcuts.get(a).map(|s| s.describe()).unwrap_or_else(|| "off".into());
     log::info!(
-        "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}",
+        "ready: dictation {} (hold to talk, tap for hands-free) · meeting {}{}{}",
         describe(shortcut::Action::Dictation),
         describe(shortcut::Action::Meeting),
+        if cfg.agent.enabled { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
     Ok(Started { stt, llm, quit, shortcuts, manual })
@@ -460,6 +534,21 @@ fn doctor(cfg: &Config) -> Result<()> {
         Err(e) => println!("✗ call detection: {e:#}"),
     }
     println!("  llm: {} via profile \"{}\" (run `whisp test-llm` to check access)", cfg.llm.provider, cfg.llm.aws_profile);
+    if cfg.agent.enabled {
+        let brain = match cfg.agent.brain.as_str() {
+            "bedrock" => "Bedrock".to_owned(),
+            _ => match agent::claude_code::find_exe() {
+                Some(p) => format!("Claude Code ({})", p.display()),
+                None => "Bedrock (Claude Code not found)".to_owned(),
+            },
+        };
+        println!("✓ agent on, brain: {brain}");
+        if cfg.agent.wake_word {
+            println!("{} wake word model", ok(agent::wake::installed(&cfg.models.dir)));
+        }
+    } else {
+        println!("  agent off (`whisp agent on` to try it)");
+    }
     println!("  Input Monitoring (shortcuts) and System Audio Recording (Teams audio) are checked when used.");
     Ok(())
 }

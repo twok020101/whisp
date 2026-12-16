@@ -26,12 +26,68 @@ extern "C" {
 
 static TAP_PORT: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
+/// One hold-to-talk shortcut (dictation, the agent) and whether its key is down.
+#[derive(Default)]
+struct Held {
+    shortcut: Option<Shortcut>,
+    held: bool,
+}
+
+impl Held {
+    /// A shortcut changed in the UI starts from "not held".
+    fn sync(&mut self, now: Option<Shortcut>) {
+        if self.shortcut != now {
+            *self = Held { shortcut: now, held: false };
+        }
+    }
+
+    /// What a key event means for this shortcut: up to two changes (a chord, then a press).
+    fn on(&mut self, event_type: CGEventType, code: u16, flags: u64, repeat: bool) -> [Option<KeyEvent>; 2] {
+        let mut out = [None, None];
+        match event_type {
+            CGEventType::FlagsChanged => {
+                if let Some(Shortcut::Hold(m)) = self.shortcut {
+                    let (key, bit) = m.key_spec();
+                    if code == key {
+                        let down = flags & bit != 0;
+                        if down != self.held {
+                            self.held = down;
+                            out[0] = Some(if down { KeyEvent::Down } else { KeyEvent::Up });
+                        }
+                    } else if self.held {
+                        out[0] = Some(KeyEvent::Chord);
+                    }
+                }
+            }
+            CGEventType::KeyDown => {
+                if matches!(self.shortcut, Some(Shortcut::Hold(_))) && self.held {
+                    // Option+e and the like: the key is being used as a modifier.
+                    out[0] = Some(KeyEvent::Chord);
+                }
+                if !repeat && self.shortcut == Some(Shortcut::Combo { mods: flags & mods::ALL, key: code }) && !self.held {
+                    self.held = true;
+                    out[1] = Some(KeyEvent::Down);
+                }
+            }
+            CGEventType::KeyUp => {
+                if let Some(Shortcut::Combo { key, .. }) = self.shortcut {
+                    // Released modifiers first or the key first: either way the key's up ends it.
+                    if code == key && self.held {
+                        self.held = false;
+                        out[0] = Some(KeyEvent::Up);
+                    }
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+}
+
 #[derive(Default)]
 struct State {
-    /// The dictation shortcut the flags below belong to; a change resets them.
-    dictation: Option<Shortcut>,
-    /// The dictation key (modifier or combination) is down.
-    held: bool,
+    dictation: Held,
+    agent: Held,
     /// While recording a shortcut: a right-hand modifier pressed with nothing else yet.
     capture_mod: Option<Modifier>,
 }
@@ -56,10 +112,8 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
             let flags = event.get_flags().bits();
             let repeat = event.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-            let dictation = shortcuts.get(Action::Dictation);
-            if st.dictation != dictation {
-                *st = State { dictation, ..State::default() };
-            }
+            st.dictation.sync(shortcuts.get(Action::Dictation));
+            st.agent.sync(shortcuts.get(Action::Agent));
             let send = |hit: Hit| {
                 let _ = tx.send(hit);
             };
@@ -69,48 +123,20 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
                 return CallbackResult::Keep;
             }
 
-            match event_type {
-                CGEventType::FlagsChanged => {
-                    if let Some(Shortcut::Hold(m)) = dictation {
-                        let (key, bit) = m.key_spec();
-                        if code == key {
-                            let down = flags & bit != 0;
-                            if down != st.held {
-                                st.held = down;
-                                send(Hit::Dictation(if down { KeyEvent::Down } else { KeyEvent::Up }));
-                            }
-                        } else if st.held {
-                            send(Hit::Dictation(KeyEvent::Chord));
-                        }
-                    }
+            for k in st.dictation.on(event_type, code, flags, repeat).into_iter().flatten() {
+                send(Hit::Dictation(k));
+            }
+            for k in st.agent.on(event_type, code, flags, repeat).into_iter().flatten() {
+                send(Hit::Agent(k));
+            }
+            if matches!(event_type, CGEventType::KeyDown) && !repeat {
+                let pressed = Shortcut::Combo { mods: flags & mods::ALL, key: code };
+                if shortcuts.get(Action::Meeting) == Some(pressed) {
+                    send(Hit::Meeting);
                 }
-                CGEventType::KeyDown => {
-                    if matches!(dictation, Some(Shortcut::Hold(_))) && st.held {
-                        // Option+e and the like: the key is being used as a modifier.
-                        send(Hit::Dictation(KeyEvent::Chord));
-                    }
-                    if repeat {
-                        return CallbackResult::Keep;
-                    }
-                    let pressed = Shortcut::Combo { mods: flags & mods::ALL, key: code };
-                    if dictation == Some(pressed) && !st.held {
-                        st.held = true;
-                        send(Hit::Dictation(KeyEvent::Down));
-                    }
-                    if shortcuts.get(Action::Meeting) == Some(pressed) {
-                        send(Hit::Meeting);
-                    }
+                if code == shortcut::ESCAPE && flags & mods::ALL == 0 {
+                    send(Hit::Escape);
                 }
-                CGEventType::KeyUp => {
-                    if let Some(Shortcut::Combo { key, .. }) = dictation {
-                        // Released modifiers first or the key first: either way the key's up ends it.
-                        if code == key && st.held {
-                            st.held = false;
-                            send(Hit::Dictation(KeyEvent::Up));
-                        }
-                    }
-                }
-                _ => {}
             }
             CallbackResult::Keep
         },

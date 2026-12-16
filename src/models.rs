@@ -64,9 +64,14 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
 /// Downloads every missing model, or copies it from `from` when given (for networks that block
 /// Hugging Face: download the files elsewhere and point at the folder).
 pub async fn pull(models: &Models, from: Option<&Path>, force: bool) -> Result<()> {
+    pull_files(models, wanted(models), from, force).await
+}
+
+/// The same for a given list of models (the wake word's model is only fetched when it is on).
+pub async fn pull_files(models: &Models, files: Vec<ModelFile>, from: Option<&Path>, force: bool) -> Result<()> {
     std::fs::create_dir_all(&models.dir)
         .with_context(|| format!("creating {}", models.dir.display()))?;
-    for file in wanted(models) {
+    for file in files {
         let dest = models.dir.join(&file.name);
         if dest.exists() && !force {
             println!("✓ {} already present", file.name);

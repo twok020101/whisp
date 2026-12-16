@@ -31,6 +31,14 @@ pub enum Phase {
     Failed,
     /// A call being recorded: live captions in `text`.
     Meeting,
+    /// The agent is working out an answer.
+    Thinking,
+    /// The agent is doing something on the Mac: `text` says what.
+    Acting,
+    /// The agent is answering aloud: `text` is the answer so far.
+    Speaking,
+    /// The agent asks a yes/no question and is listening for the answer.
+    Asking,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]

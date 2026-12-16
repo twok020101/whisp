@@ -165,6 +165,10 @@ impl Ui {
             Phase::Copied => ("Copied · press ⌘V", NSColor::systemYellowColor()),
             Phase::Failed => ("Nothing pasted", NSColor::systemGrayColor()),
             Phase::Meeting => (if meeting_title.is_empty() { "Recording call" } else { meeting_title.as_str() }, NSColor::systemRedColor()),
+            Phase::Thinking => ("Thinking…", NSColor::systemBlueColor()),
+            Phase::Acting => ("Working…", NSColor::systemIndigoColor()),
+            Phase::Speaking => ("whisp", NSColor::systemTealColor()),
+            Phase::Asking => ("Yes or no?", NSColor::systemOrangeColor()),
         };
         set_color(&self.dot, &color);
         self.title.setStringValue(&NSString::from_str(title));
@@ -195,10 +199,10 @@ impl Ui {
 
         // The meter: newest on the right. While working (not listening) it breathes gently.
         let top = H - PAD - 16.0;
-        let working = matches!(s.phase, Phase::Transcribing | Phase::Cleaning);
+        let working = matches!(s.phase, Phase::Transcribing | Phase::Cleaning | Phase::Thinking | Phase::Acting | Phase::Speaking);
         let t = now.elapsed().as_secs_f64();
         let bar_color = if working { color.clone() } else { NSColor::systemPinkColor() };
-        let listening = matches!(s.phase, Phase::Listening | Phase::Meeting);
+        let listening = matches!(s.phase, Phase::Listening | Phase::Meeting | Phase::Asking);
         let show_bars = listening || working;
         for (i, bar) in self.bars.iter().enumerate() {
             bar.setHidden(!show_bars);

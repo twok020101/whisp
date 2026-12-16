@@ -65,3 +65,8 @@ pub fn teams_call_window() -> Option<bool> {
 pub fn teams_tiles() -> Option<Vec<String>> {
     None
 }
+
+/// No screen to act on outside macOS.
+pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
+    Arc::new(crate::agent::tools::NoScreen)
+}

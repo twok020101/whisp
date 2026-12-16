@@ -1302,7 +1302,7 @@ impl App {
         let inner = Self::dialog(f, area, 62, 11, &format!("New {} shortcut", action.label().to_lowercase()), ACCENT);
         let pulse = if (self.tick / 4) % 2 == 0 { "●" } else { "○" };
         let what = match action {
-            Action::Dictation => "A right-hand modifier on its own (Right ⌥, Right ⌘, fn), or a key with modifiers (⌃⌥D, F5).",
+            Action::Dictation | Action::Agent => "A right-hand modifier on its own (Right ⌥, Right ⌘, fn), or a key with modifiers (⌃⌥D, F5).",
             Action::Meeting => "A key with modifiers, like ⌃⌥M, or a function key like F6.",
         };
         let mut k = hint("Esc", "keep the old one");

@@ -95,8 +95,33 @@ impl Drop for MicRecorder {
 }
 
 fn open_mic() -> Result<(cpal::Stream, SharedBuffer)> {
+    open_input(None)
+}
+
+/// The input device whose name contains `wanted` ("built-in" finds the Mac's own microphone).
+fn named_input(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
+    let wanted = wanted.trim().to_lowercase();
+    if wanted.is_empty() || wanted == "default" {
+        return None;
+    }
+    host.input_devices().ok()?.find(|d| {
+        let name = d.name().unwrap_or_default().to_lowercase();
+        if wanted == "built-in" {
+            name.contains("built-in") || (name.contains("macbook") && name.contains("microphone"))
+        } else {
+            name.contains(&wanted)
+        }
+    })
+}
+
+/// Opens a microphone: the one named, or the system's default input when it is `None` or not
+/// found. The stream records into the buffer until it is dropped.
+pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> {
     let host = cpal::default_host();
-    let device = host.default_input_device().ok_or_else(|| anyhow!("no microphone found"))?;
+    let device = wanted
+        .and_then(|w| named_input(&host, w))
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| anyhow!("no microphone found"))?;
     let supported = device.default_input_config().context("reading microphone format")?;
     let channels = supported.channels() as usize;
     let rate = supported.sample_rate().0;

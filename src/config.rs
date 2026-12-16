@@ -16,6 +16,7 @@ pub struct Config {
     pub models: Models,
     pub llm: Llm,
     pub update: Update,
+    pub agent: Agent,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates.
     /// Known Claude models fall back to Anthropic's list prices.
     pub prices: BTreeMap<String, Price>,
@@ -35,6 +36,84 @@ pub struct Update {
 impl Default for Update {
     fn default() -> Self {
         Self { auto: "install".into(), check_hours: 24 }
+    }
+}
+
+/// The voice agent: talk to whisp and it answers aloud and does things on the Mac.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Agent {
+    /// Off until you turn it on (`whisp agent on`): it can run commands and drive apps.
+    pub enabled: bool,
+    /// Shortcut to talk to it: hold to talk, or tap for hands-free. Same spellings as dictation.
+    pub hotkey: String,
+    /// Who does the thinking. "bedrock": your organization's model. "claude-code": the Claude
+    /// Code installed and signed in on this Mac. "auto": Claude Code when it is installed,
+    /// otherwise Bedrock.
+    pub brain: String,
+    /// Bedrock model for the agent.
+    pub model: String,
+    /// Model name passed to Claude Code ("haiku", "sonnet", "opus", or a full name).
+    pub claude_code_model: String,
+    /// Let the model think before answering. Off is faster; turn on if it makes mistakes.
+    pub think: bool,
+    /// Answer aloud. Off shows the answer in the overlay and log only.
+    pub speak: bool,
+    /// macOS voice to speak with (see `say -v ?`). Empty uses the system voice.
+    pub voice: String,
+    /// Speaking rate in words per minute.
+    pub rate: u32,
+    /// Listen for the wake word, so no key is needed. Uses the Mac's own microphone and a
+    /// small local model; nothing is sent anywhere until the word is heard.
+    pub wake_word: bool,
+    /// What the wake word sounds like, as plain words.
+    pub wake_words: Vec<String>,
+    /// Microphone for the wake word: part of its name. The built-in one keeps AirPods in
+    /// music quality (an open AirPods microphone drops them to call quality).
+    pub wake_mic: String,
+    /// After it answers, keep listening this many seconds for a reply without the key or the
+    /// wake word. 0 turns it off.
+    pub follow_up_seconds: f32,
+    /// "risky" (default): ask before sending, deleting, installing, pushing and the like.
+    /// "all": ask before anything that changes something. "never": don't ask (the never-list
+    /// still applies).
+    pub confirm: String,
+    /// Let it look at the screen (a screenshot goes to the model) when reading an app as text
+    /// is not enough.
+    pub screenshots: bool,
+    /// Folders your projects live in, for "start <project>". Empty looks in the usual places.
+    pub project_roots: Vec<PathBuf>,
+    /// The only folders it may delete or overwrite files in.
+    pub write_roots: Vec<PathBuf>,
+    /// Forget the conversation (and stop Claude Code) after this many idle minutes.
+    pub idle_minutes: u32,
+    /// During a call: answer in the overlay only, never aloud, and ignore the wake word.
+    pub quiet_in_calls: bool,
+}
+
+impl Default for Agent {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hotkey: "right_command".into(),
+            brain: "auto".into(),
+            model: "global.anthropic.claude-haiku-5-5".into(),
+            claude_code_model: "haiku".into(),
+            think: false,
+            speak: true,
+            voice: String::new(),
+            rate: 200,
+            wake_word: false,
+            wake_words: vec!["wisp".into(), "whisp".into(), "hey wisp".into()],
+            wake_mic: "built-in".into(),
+            follow_up_seconds: 6.0,
+            confirm: "risky".into(),
+            screenshots: false,
+            project_roots: Vec::new(),
+            write_roots: Vec::new(),
+            idle_minutes: 10,
+            quiet_in_calls: true,
+        }
     }
 }
 
@@ -253,6 +332,11 @@ pub fn update_live(base: &std::sync::Arc<Config>, f: impl FnOnce(&mut Config)) -
     let c = std::sync::Arc::new(c);
     set_live(c.clone());
     c
+}
+
+/// The live settings, if whisp has set them.
+pub fn live() -> Option<std::sync::Arc<Config>> {
+    LIVE.read().ok().and_then(|g| g.clone())
 }
 
 pub fn set_live(cfg: std::sync::Arc<Config>) {

@@ -593,6 +593,7 @@ impl App {
                     let text = match a {
                         Action::Dictation => default.dictation.hotkey,
                         Action::Meeting => default.meeting.hotkey,
+                        Action::Agent => default.agent.hotkey,
                     };
                     self.set_shortcut(a, Shortcut::parse(&text).ok());
                 }
