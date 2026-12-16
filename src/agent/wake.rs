@@ -454,4 +454,55 @@ mod tests {
         heard.extend(s.feed(&vec![0.0; 8_000]));
         assert_eq!(heard, vec!["lovely_child".to_owned()]);
     }
+    /// Reports what the spotter hears in recordings of the wake word (set WHISP_WAKE_SAMPLES to a
+    /// folder of audio files). A tuning aid: run with `--nocapture --ignored` and read the lines.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore]
+    fn wake_samples_report() {
+        let (Some(models), Some(dir)) = (test_models(), std::env::var_os("WHISP_WAKE_SAMPLES")) else { return };
+        let words: Vec<String> = crate::config::Agent::default().wake_words;
+        let mut files: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).collect();
+        files.sort();
+        for f in files {
+            let Ok(speech) = crate::audio::decode_file(&f) else { continue };
+            // A second of quiet room first, as a real microphone has, so the gate learns the floor.
+            let mut seed = 1u32;
+            let mut audio: Vec<f32> = (0..16_000)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (seed >> 8) as f32 / (1u32 << 24) as f32 * 0.002 - 0.001
+                })
+                .collect();
+            audio.extend(speech);
+            audio.extend(vec![0.0f32; 8_000]);
+            let mut s = Spotter::new(&models, &words).unwrap();
+            let mut gate = Gate::default();
+            let mut open = false;
+            let started = std::time::Instant::now();
+            let mut hits = Vec::new();
+            let chunks: Vec<&[f32]> = audio.chunks(1_600).collect();
+            for (i, chunk) in chunks.iter().enumerate() {
+                let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+                if !gate.frame(rms) {
+                    if open {
+                        s.clear();
+                    }
+                    open = false;
+                    continue;
+                }
+                if !open && i > 0 {
+                    // The lead-in the listener keeps, so the word's start is whole.
+                    let at = i * 1_600;
+                    s.feed(&audio[at.saturating_sub((LEAD_IN * 16_000.0) as usize)..at]);
+                }
+                open = true;
+                if let Some(w) = s.feed(chunk) {
+                    hits.push(format!("{w}@{:.1}s", i as f32 / 10.0 - 1.0));
+                }
+            }
+            println!("WAKE {}: {} ({} ms for {:.1} s)", f.file_name().unwrap().to_string_lossy(), hits.join(" "),
+                started.elapsed().as_millis(), audio.len() as f32 / 16_000.0);
+        }
+    }
 }
