@@ -1011,6 +1011,16 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
                 Mode::Never => "never (the never-list still holds)",
                 Mode::Risky => "before sending, deleting, installing, pushing and the like",
             });
+            let front = crate::platform::screen().frontmost().unwrap_or_else(|e| format!("unknown ({e})"));
+            println!(
+                "apps       {} is in front; {}",
+                front,
+                if crate::platform::accessibility_trusted(false) {
+                    "it may read and press apps"
+                } else {
+                    "it may NOT read or press apps yet: allow your terminal under System Settings → Privacy & Security → Accessibility"
+                }
+            );
             println!("remembers  {}", dir().join("agent-memory.json").display());
             Ok(())
         }

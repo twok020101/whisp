@@ -61,7 +61,7 @@ impl Screen for MacScreen {
             bail!("no app is in front");
         }
         let info = run("lsappinfo", &["info", "-only", "name", asn])?;
-        quoted_value(&info).ok_or_else(|| anyhow!("could not tell which app is in front"))
+        info_name(&info).ok_or_else(|| anyhow!("could not tell which app is in front"))
     }
 
     fn activate(&self, app: &str) -> Result<()> {
@@ -339,14 +339,8 @@ fn same_app(a: &str, b: &str) -> bool {
 /// The process of a running app, by the name it shows ("Safari", "YouTube Music").
 fn pid_of(app: &str) -> Result<i32> {
     let name = app.trim().trim_end_matches(".app");
-    if let Ok(info) = run("lsappinfo", &["info", "-only", "pid", name]) {
-        if let Some(pid) = quoted_value(&info).or_else(|| info.split('=').nth(1).map(|s| s.trim().to_string())) {
-            if let Ok(pid) = pid.trim().parse::<i32>() {
-                if pid > 0 {
-                    return Ok(pid);
-                }
-            }
-        }
+    if let Some(pid) = run("lsappinfo", &["info", "-only", "pid", name]).ok().as_deref().and_then(info_pid) {
+        return Ok(pid);
     }
     // Chrome app windows and helpers: match the bundle in the executable's path.
     let ps = run("ps", &["-axo", "pid=,comm="])?;
@@ -361,11 +355,34 @@ fn pid_in_ps(ps: &str, name: &str) -> Option<i32> {
     })
 }
 
-/// The value of `"key"="value"` as lsappinfo prints it.
-fn quoted_value(line: &str) -> Option<String> {
-    let (_, rest) = line.trim().split_once('=')?;
-    let v = rest.trim().trim_matches('"').to_string();
-    (!v.is_empty() && v != "[ NULL ]").then_some(v)
+/// The app's name in what `lsappinfo info` prints. Older systems answer `"LSDisplayName"="Notes"`;
+/// macOS 27 prints the whole block, which starts `"Notes" ASN:0x0-0x1:`.
+fn info_name(info: &str) -> Option<String> {
+    const KEY: &str = "\"LSDisplayName\"=";
+    if let Some(at) = info.find(KEY) {
+        let v = info[at + KEY.len()..].lines().next()?.trim().trim_matches('"');
+        return (!v.is_empty() && !v.contains("NULL")).then(|| v.to_string());
+    }
+    let first = info.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let rest = first.strip_prefix('"')?;
+    let name = &rest[..rest.find('"')?];
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// The process id in what `lsappinfo info` prints: `"pid"=812` or, in the block, `pid = 812`.
+fn info_pid(info: &str) -> Option<i32> {
+    let mut rest = info;
+    while let Some(at) = rest.find("pid") {
+        rest = &rest[at + 3..];
+        let after = rest.trim_start_matches('"').trim_start();
+        if let Some(number) = after.strip_prefix('=') {
+            let digits: String = number.trim_start().chars().take_while(char::is_ascii_digit).collect();
+            if let Some(pid) = digits.parse::<i32>().ok().filter(|p| *p > 0) {
+                return Some(pid);
+            }
+        }
+    }
+    None
 }
 
 /// UTF-16 pieces of at most `max` units that never split a character.
@@ -390,11 +407,24 @@ fn utf16_chunks(text: &str, max: usize) -> Vec<Vec<u16>> {
 mod tests {
     use super::*;
 
+    /// As printed on macOS 27.0.1 (the fields are empty for a caller without the permission).
+    const BLOCK: &str = "\"YouTube Music\" ASN:0x0-0xb24723c: (in front) \n    bundleID=[ NULL ]\n    bundle path=[ NULL ]\n    executable path=[ NULL ]\n    pid = 15421 !cgsConnection !signalled type=[ NULL ]  flavor=[ NULL ]  Version=[ NULL ]  Arch=!!none \n";
+
     #[test]
-    fn lsappinfo_values() {
-        assert_eq!(quoted_value("\"LSDisplayName\"=\"YouTube Music\"\n").as_deref(), Some("YouTube Music"));
-        assert_eq!(quoted_value("\"pid\"=812").as_deref(), Some("812"));
-        assert_eq!(quoted_value(""), None);
+    fn lsappinfo_names_in_both_spellings() {
+        assert_eq!(info_name("\"LSDisplayName\"=\"YouTube Music\"\n").as_deref(), Some("YouTube Music"));
+        assert_eq!(info_name(BLOCK).as_deref(), Some("YouTube Music"));
+        assert_eq!(info_name("[ NULL ]  [ NULL ] \n    bundleID=[ NULL ]\n"), None);
+        assert_eq!(info_name(""), None);
+    }
+
+    #[test]
+    fn lsappinfo_pids_in_both_spellings() {
+        assert_eq!(info_pid("\"pid\"=812\n"), Some(812));
+        assert_eq!(info_pid(BLOCK), Some(15421));
+        assert_eq!(info_pid("[ NULL ]  [ NULL ] \n    bundleID=[ NULL ]\n    pid = 633 !cgsConnection"), Some(633));
+        assert_eq!(info_pid(""), None, "an app that is not running prints nothing");
+        assert_eq!(info_pid("bundle path=[ NULL ]"), None);
     }
 
     #[test]
