@@ -17,6 +17,7 @@ mod mention;
 mod models;
 mod overlay;
 mod platform;
+mod roster;
 mod shortcut;
 #[cfg(test)]
 mod snapshot;

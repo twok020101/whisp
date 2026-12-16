@@ -61,3 +61,7 @@ pub fn show_alert(_title: &str, _body: &str) {}
 pub fn teams_call_window() -> Option<bool> {
     None
 }
+
+pub fn teams_tiles() -> Option<Vec<String>> {
+    None
+}

@@ -107,10 +107,10 @@ be to count as background. `only_my_voice = false` turns it all off.
 - **Two tracks:** your microphone, and a CoreAudio *process tap* that records what the Mac plays
   (everything except whisp, as OpenWhispr does, since the process that plays a call's audio is not
   always the one holding the microphone). It works with speakers and AirPods alike. Lines from the
-  microphone are you; lines from the call are `Others`. The tap needs your terminal app under
-  System Settings → Privacy & Security → Screen & System Audio Recording ("System Audio Recording
-  Only"); without it the call is silent and whisp says so after three minutes. Mic lines that just
-  repeat what Teams played through your speakers are dropped.
+  microphone are you; lines from the call are `Others` until a name is found (below). The tap needs
+  your terminal app under System Settings → Privacy & Security → Screen & System Audio Recording
+  ("System Audio Recording Only"); without it the call is silent and whisp says so after three
+  minutes. Mic lines that just repeat what Teams played through your speakers are dropped.
 - **Languages:** each chunk is detected separately, so English and Hindi calls both work. Notes are
   written in English.
 - **Live captions:** while a call is recorded, a small floating panel shows the last line said and
@@ -124,11 +124,30 @@ be to count as background. `only_my_voice = false` turns it all off.
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved.
 
-### Names of the other people (next step)
+### Names of the other people
 
-Today everyone on the Teams side is `Others`. To put names on them we need to see what the Teams
-window exposes to Accessibility (live captions carry speaker names; the participant tiles show who
-is speaking). During a call, with captions on, run:
+During a Teams call whisp reads the participant tiles every 3 seconds through Accessibility: who
+is in the call and who is muted (Teams writes both for VoiceOver). Nothing else is read, and
+nothing is stored but the names in your notes.
+
+- **You, muted:** while Teams shows you muted, your microphone is the office, not you on the call,
+  so those lines are left out.
+- **One other person unmuted:** whatever the call says then is theirs, and the line gets their
+  name as it is said. Teams shows names like `priya sharma (Product, ACME)`; whisp writes `Priya
+  Sharma`.
+- **Two or more unmuted:** mute state alone can't tell them apart, so whisp doesn't guess from it.
+  When the call ends, the voice step splits the call audio by voice, and each voice gets a name
+  from (in this order) a voiceprint from an earlier call, provided that person was unmuted while
+  the voice spoke; moments when that person was the only one unmuted; or being the one person left
+  once everyone else's voice is named. A voice with nothing to go on stays `Speaker 1`, `Speaker
+  2`. Where two people talk over each other, the line goes to whoever spoke most of it.
+- **Learning:** a voice heard for at least 10 seconds while only one person was unmuted is
+  remembered under that name (numbers only, in `voices.json`), so the next call can name them even
+  when several people are unmuted.
+- If Teams can't be read for more than 10 seconds (minimised, busy), whisp assumes nothing about
+  that stretch.
+
+To see what your Teams window exposes, run this during a call:
 
 ```sh
 whisp probe-teams --seconds 120
@@ -136,7 +155,7 @@ whisp probe-teams --seconds 120
 
 It writes `~/Library/Application Support/whisp/probe/probe-teams-<time>.jsonl` and prints a short
 summary of anything that looks like captions or speaking indicators. The file stays on your Mac;
-it can contain meeting text, so check it before sharing any part of it.
+it can contain names and meeting text, so check it before sharing any part of it.
 
 ## Terminal UI
 

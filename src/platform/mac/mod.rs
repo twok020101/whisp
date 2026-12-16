@@ -12,7 +12,7 @@ pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;
 pub use tap::AppAudioTap;
-pub use teams::teams_call_window;
+pub use teams::{teams_call_window, teams_tiles};
 
 /// Plays one of the system sounds without waiting for it.
 pub fn play_sound(name: &str) {
