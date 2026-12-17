@@ -237,7 +237,18 @@ final class AppModel: ObservableObject {
         engine.call("meetings", as: [MeetingInfo].self) { if case .success(let m) = $0 { self.meetings = m } }
     }
     func refreshPermissions() {
-        engine.call("permissions", as: [Permission].self) { if case .success(let p) = $0 { self.permissions = p } }
+        engine.call("permissions", as: [Permission].self) {
+            guard case .success(let p) = $0 else { return }
+            // The keyboard listener is set up when the engine starts, so a permission allowed
+            // since then only takes effect after a restart.
+            let needsRestart = ["Input Monitoring", "Accessibility"].contains { name in
+                let was = self.permissions.first { $0.name == name }?.allowed
+                let now = p.first { $0.name == name }?.allowed
+                return !self.permissions.isEmpty && was != true && now == true
+            }
+            self.permissions = p
+            if needsRestart { self.engine.restart() }
+        }
     }
     func refreshModels() {
         engine.call("models", as: [ModelFile].self) { if case .success(let m) = $0 { self.models = m } }

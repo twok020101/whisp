@@ -731,7 +731,15 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         })?;
     }
     let quit = ctrl_c()?;
+    // Started by Whisp.app: go when the app goes, even if it was killed without a word. An
+    // engine left behind would lose the app as its "responsible" process, and macOS would then
+    // judge Input Monitoring and the rest by the engine alone, which nobody can allow.
+    let app_parent = std::env::var_os("WHISP_APP").map(|_| std::os::unix::process::parent_id());
     while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
+        if app_parent.is_some_and(|p| std::os::unix::process::parent_id() != p) {
+            log::info!("Whisp.app has gone; stopping");
+            break;
+        }
         if STARTED.lock().ok().and_then(|g| g.as_ref().map(|b| b.quit.load(Ordering::Relaxed))).unwrap_or(false) {
             break;
         }
