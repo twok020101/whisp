@@ -120,6 +120,13 @@ struct SettingsView: View {
                     .menuStyle(.borderlessButton).fixedSize()
                     .onAppear { if m.llmModels.isEmpty { m.refreshLLMModels() } }
                 }
+                Row("See the screen", "When an app can't be read as text, a screenshot goes to your model (Bedrock or Claude Code). Needs Screen Recording for Whisp.") {
+                    Toggle("", isOn: Binding(get: { (m.setting("agent", "screenshots") as? Bool) ?? false }, set: { on in
+                        // Puts Whisp in the Screen Recording list (and asks once), so the agent's screenshots work.
+                        if on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+                        m.setAgentSetting("screenshots", on)
+                    })).labelsHidden()
+                }
                 Row("Thinking", "Slower, more careful. Off is faster.") {
                     Toggle("", isOn: Binding(get: { (m.setting("agent", "think") as? Bool) ?? false }, set: { m.setAgentSetting("think", $0) })).labelsHidden()
                 }

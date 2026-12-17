@@ -491,7 +491,11 @@ impl Toolbox {
         let never = AtomicBool::new(false);
         let shot = shell::run_program("/usr/sbin/screencapture", &["-x", "-t", "jpg", &path], Duration::from_secs(10), &never)?;
         if shot.code != Some(0) || !file.exists() {
-            bail!("could not take a screenshot (Screen Recording permission for the terminal app?): {}", shot.text);
+            bail!(
+                "could not take a screenshot: allow {} under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen it ({})",
+                crate::permissions::host_app(),
+                shot.text
+            );
         }
         // Small enough to send quickly, large enough to read.
         let _ = shell::run_program("/usr/bin/sips", &["-Z", "1568", "-s", "formatOptions", "70", &path], Duration::from_secs(10), &never);
