@@ -391,7 +391,14 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Models { action: ModelsAction::Pull { from, force } } => runtime().block_on(async {
             models::pull(&cfg.models, from.as_deref(), force).await?;
-            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await
+            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await?;
+            // The agent's natural voice is one of the downloads too (Apple silicon, agent on).
+            if voice::wanted(&cfg.agent) && !voice::ready() {
+                println!("Natural voice for the agent (about 1 GB, once):");
+                voice::fetch(&|line| println!("  {line}")).await?;
+                println!("  Natural voice: ready");
+            }
+            Ok(())
         }),
         Command::Models { action: ModelsAction::List } => {
             for f in models::wanted(&cfg.models).into_iter().chain(agent::wanted_models(&cfg)) {
@@ -401,6 +408,10 @@ fn real_main(cli: Cli) -> Result<()> {
                     Err(_) => "missing".into(),
                 };
                 println!("{:<36} {state:>10}  {}", f.name, path.display());
+            }
+            if voice::wanted(&cfg.agent) {
+                let state = if voice::ready() { "ready".to_owned() } else { voice::downloading().map_or("missing".into(), |_| "downloading".into()) };
+                println!("{:<36} {state:>10}  {}", "natural voice (agent)", voice::model_dir().display());
             }
             Ok(())
         }
@@ -917,8 +928,10 @@ fn voice_command(action: VoiceAction) -> Result<()> {
                 println!("  The natural voice needs a Mac with Apple silicon; the macOS voice is used here.");
             } else if voice::ready() {
                 println!("  Natural voice: ready ({})", voice::model_dir().display());
+            } else if let Some(line) = voice::downloading() {
+                println!("  Natural voice: {line}");
             } else {
-                println!("  Natural voice: not downloaded yet. `whisp voice download`, or it downloads itself when the agent starts.");
+                println!("  Natural voice: not downloaded yet. It downloads itself when the agent starts (or now: `whisp voice download`).");
             }
             Ok(())
         }

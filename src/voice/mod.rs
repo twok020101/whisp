@@ -19,6 +19,7 @@ mod t3;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 /// Whether this build can run the natural voice at all.
 pub const fn supported() -> bool {
@@ -47,18 +48,85 @@ pub async fn fetch(progress: &(dyn Fn(&str) + Sync)) -> anyhow::Result<()> {
     download::fetch(&model_dir(), progress).await
 }
 
-static FETCHING: AtomicBool = AtomicBool::new(false);
+/// Whether whisp should have the natural voice on this Mac: Apple silicon, the agent on and its
+/// voice not set to the macOS one.
+pub fn wanted(cfg: &crate::config::Agent) -> bool {
+    supported() && cfg.enabled && cfg.voice_engine != "system"
+}
 
-/// Starts fetching in the background (once per run) if anything is missing.
+static FETCHING: AtomicBool = AtomicBool::new(false);
+static LINE: Mutex<Option<String>> = Mutex::new(None);
+type Sink = Box<dyn Fn(Progress) + Send + Sync>;
+static SINK: OnceLock<Sink> = OnceLock::new();
+
+/// A step of the background download, for whoever shows it (Whisp.app).
+pub enum Progress<'a> {
+    Line(&'a str),
+    Finished,
+    Failed(&'a str),
+}
+
+/// Where the background download reports its steps (set once, by the app's engine).
+pub fn on_progress(sink: impl Fn(Progress) + Send + Sync + 'static) {
+    let _ = SINK.set(Box::new(sink));
+}
+
+/// Written while any whisp downloads the voice, so another whisp (the terminal while the app's
+/// engine downloads) can say how far it is.
+fn progress_file() -> PathBuf {
+    crate::config::data_dir().join("voice").join("downloading.txt")
+}
+
+/// What the download is doing now, if one is running in this or another whisp.
+pub fn downloading() -> Option<String> {
+    if let Some(line) = LINE.lock().ok().and_then(|l| l.clone()) {
+        return Some(line);
+    }
+    let path = progress_file();
+    // A file not touched for two minutes was left by a whisp that stopped mid-download.
+    let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() < 120);
+    fresh.then(|| std::fs::read_to_string(&path).ok()).flatten().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn report(step: Progress) {
+    match &step {
+        Progress::Line(line) => {
+            log::info!("natural voice: {line}");
+            if let Ok(mut l) = LINE.lock() {
+                *l = Some((*line).to_owned());
+            }
+            let _ = std::fs::create_dir_all(progress_file().parent().unwrap_or(std::path::Path::new(".")));
+            let _ = std::fs::write(progress_file(), line);
+        }
+        Progress::Finished | Progress::Failed(_) => {
+            if let Ok(mut l) = LINE.lock() {
+                *l = None;
+            }
+            let _ = std::fs::remove_file(progress_file());
+        }
+    }
+    if let Some(sink) = SINK.get() {
+        sink(step);
+    }
+}
+
+/// Starts fetching in the background (once at a time) if anything is missing.
 pub fn fetch_in_background() {
     if !supported() || ready() || FETCHING.swap(true, Ordering::SeqCst) {
         return;
     }
     crate::runtime().spawn(async {
-        log::info!("natural voice: downloading (the macOS voice speaks until it is ready)");
-        match fetch(&|line| log::info!("natural voice: {line}")).await {
-            Ok(()) => log::info!("natural voice: ready"),
-            Err(e) => log::warn!("natural voice: download failed: {e:#}"),
+        report(Progress::Line("starting the download (about 1 GB, once); the macOS voice speaks until it is ready"));
+        match fetch(&|line| report(Progress::Line(line))).await {
+            Ok(()) => {
+                log::info!("natural voice: ready");
+                report(Progress::Finished);
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                log::warn!("natural voice: download failed: {e}");
+                report(Progress::Failed(&e));
+            }
         }
         FETCHING.store(false, Ordering::SeqCst);
     });

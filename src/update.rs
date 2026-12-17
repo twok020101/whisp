@@ -271,6 +271,9 @@ pub async fn command(check_only: bool) -> Result<()> {
     }
     println!("{}", install(latest).await?);
     println!("Restart whisp to use it.");
+    if crate::config::live().is_some_and(|c| crate::voice::wanted(&c.agent)) && !crate::voice::ready() {
+        println!("The agent's natural voice (about 1 GB) downloads by itself when whisp starts; `whisp voice status` shows how far it is.");
+    }
     Ok(())
 }
 
