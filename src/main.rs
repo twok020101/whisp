@@ -168,8 +168,12 @@ enum Command {
     ProbeApps,
     /// Show an app the way the agent reads it: its window as text, element by element.
     Look {
-        /// The app's name, e.g. "Notes" or "GlobalProtect".
+        /// The app's name, e.g. "Notes" or "GlobalProtect". Not needed with --all.
+        #[arg(required_unless_present = "all", default_value = "")]
         app: String,
+        /// Check every app that is open: how much of each the agent can read as text.
+        #[arg(long)]
+        all: bool,
         /// Its menus (File, Edit…) instead of its windows.
         #[arg(long)]
         menus: bool,
@@ -346,6 +350,35 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// `whisp look --all`: every open app, and whether the agent can read it as text or needs a
+/// screenshot. Says nothing of what the windows hold.
+fn look_all() -> Result<()> {
+    use agent::uiplan::{read, Find, Scope};
+    let apps = agent::open_apps();
+    if apps.is_empty() {
+        println!("Could not tell which apps are open.");
+        return Ok(());
+    }
+    println!("{:<28} {:>8} {:>7} {:>6}  verdict", "app", "elements", "lines", "ms");
+    for app in apps {
+        let started = std::time::Instant::now();
+        match platform::screen().snapshot(&app, Scope::Window) {
+            Ok(nodes) => {
+                let text = read(&nodes, &Find::default(), usize::MAX);
+                let lines = if nodes.is_empty() { 0 } else { text.lines().count() };
+                let verdict = match lines {
+                    0 => "no window open, or nothing exposed: screenshot",
+                    1..=5 => "draws its content: the agent needs a screenshot",
+                    _ => "reads as text",
+                };
+                println!("{app:<28} {:>8} {lines:>7} {:>6}  {verdict}", nodes.len(), started.elapsed().as_millis());
+            }
+            Err(e) => println!("{app:<28} {:>8} {:>7} {:>6}  could not read: {e}", "-", "-", started.elapsed().as_millis()),
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
@@ -479,8 +512,11 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\nsaved to {}", file.display());
             Ok(())
         }
-        Command::Look { app, menus, status, find, read } => {
+        Command::Look { app, menus, status, find, read, all } => {
             use agent::uiplan::{render, Find, Scope};
+            if all {
+                return look_all();
+            }
             let scope = if status {
                 Scope::Status
             } else if menus {

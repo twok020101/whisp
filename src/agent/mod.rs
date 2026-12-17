@@ -275,7 +275,7 @@ fn overlay_on() -> bool {
 /// words ("*sad*", "[Music]", "Uh...") come back as nothing.
 /// The apps with a window or a Dock icon right now: what the user is actually working in, which
 /// says more about "my email" than what happens to be installed.
-fn open_apps() -> Vec<String> {
+pub fn open_apps() -> Vec<String> {
     if !cfg!(target_os = "macos") {
         return Vec::new();
     }

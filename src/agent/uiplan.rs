@@ -398,6 +398,10 @@ pub fn render(nodes: &[Node], only: &Find, max: usize) -> String {
         if !n.ident.is_empty() {
             line.push_str(&format!(" #{}", clip(&n.ident, 40)));
         }
+        // Some apps wrap one control in dozens of copies of itself (Outlook's search field).
+        if out.last().is_some_and(|last: &String| last.trim_start() == line.trim_start()) {
+            continue;
+        }
         out.push(line);
     }
     if skipped > 0 {
@@ -774,6 +778,16 @@ mod tests {
         let stop = AtomicBool::new(true);
         let report = run(&screen, &policy(), "X", &plan, &yes, &stop);
         assert!(!report.done && report.text.contains("stopped by the user"));
+    }
+
+    #[test]
+    fn a_control_wrapped_in_copies_of_itself_is_listed_once() {
+        let mut nodes = vec![node(0, "Window", "Inbox")];
+        for depth in 1..40 {
+            nodes.push(node(depth, "TextField", "Search"));
+        }
+        nodes.push(node(1, "Button", "New Mail"));
+        assert_eq!(render(&nodes, &Find::default(), 10), "Window \"Inbox\"\n TextField \"Search\"\n Button \"New Mail\"");
     }
 
     #[test]

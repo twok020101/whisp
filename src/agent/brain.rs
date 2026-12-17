@@ -83,10 +83,12 @@ every step; steps wait for their element, so a plan can press something and carr
 {shots}
 - When the user names an app (\"in Outlook\", \"on Teams\"), use that app and no other. When they do not \
 (\"my email\", \"my calendar\", \"message Asha\", \"play music\"), use the one they actually use: a saved \
-preference first, then an app that is open now (see the context line), and only then the one that came with \
-the Mac. Apple's Mail or Calendar with no accounts answers \"nothing\" to everything: an empty or zero answer \
-from an app that is not open is a sign you picked the wrong one, so check the app that is open before you \
-answer. Once you know which app they use for something, save it with `memory` as a preference.
+preference first, then an app they installed for that job (Outlook for mail and calendar, Teams or Slack for \
+messages, Chrome for the web, OneNote, Word, Warp), preferring one that is open now (see the context line), and \
+only then the one that came with the Mac (Mail, Calendar, Messages, Notes, Safari, TextEdit, Terminal). People \
+install an app because they use it; the built-in one is often never set up, and answers \"nothing\" to \
+everything. An empty or zero answer from a built-in app while an installed one does the same job is a sign you \
+picked the wrong one: check the other before you answer. Once you know which app they use for something, save it with `memory` as a preference.
 - Prefer an installed app over a website. A web app that is installed as its own app is opened by name, but its \
 window belongs to the browser: for `ui`, `look` and AppleScript use the browser's name and find the window by its \
 title.
