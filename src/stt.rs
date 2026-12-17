@@ -60,6 +60,8 @@ pub struct Transcriber {
     state: Mutex<Option<Loaded>>,
     /// Set by `unload` on the way out: the model is not loaded again after that.
     closed: std::sync::atomic::AtomicBool,
+    /// The last language "auto" was sure of, for clips too short to tell.
+    recent: Mutex<Option<(&'static str, Instant)>>,
 }
 
 struct Loaded {
@@ -71,7 +73,7 @@ impl Transcriber {
     pub fn new(model: PathBuf, vad_model: PathBuf, unload_after_minutes: u32) -> Self {
         let idle_unload = (unload_after_minutes > 0)
             .then(|| Duration::from_secs(u64::from(unload_after_minutes) * 60));
-        Self { model, vad_model, idle_unload, state: Mutex::new(None), closed: Default::default() }
+        Self { model, vad_model, idle_unload, state: Mutex::new(None), closed: Default::default(), recent: Mutex::new(None) }
     }
 
     /// Loads the model now, so the first dictation does not wait for it.
@@ -137,8 +139,12 @@ impl Transcriber {
         let mut state =
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        let auto = opts.language == "auto";
-        params.set_language(Some(if auto { "auto" } else { opts.language }));
+        let lang: String = if opts.language == "auto" {
+            self.pick_language(&mut state, samples).to_owned()
+        } else {
+            opts.language.to_owned()
+        };
+        params.set_language(Some(&lang));
         params.set_detect_language(false);
         params.set_translate(false);
         params.set_no_context(true);
@@ -148,7 +154,7 @@ impl Transcriber {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_n_threads(threads());
-        let prompt = initial_prompt(opts.words);
+        let prompt = initial_prompt(&lang, opts.words);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -165,12 +171,6 @@ impl Transcriber {
         }
 
         state.full(params, samples).map_err(|e| anyhow!("transcribing: {e}"))?;
-        let lang = if auto {
-            whisper_rs::get_lang_str(state.full_lang_id_from_state()).unwrap_or("auto").to_owned()
-        } else {
-            opts.language.to_owned()
-        };
-
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
@@ -197,13 +197,92 @@ fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| n.get().min(8) as i32).unwrap_or(4)
 }
 
+/// How long a clip's speech must be, and how far ahead one language must be, for "auto" to trust
+/// its pick. "हाँ ये ठीक है" alone (one second) came out as Chinese, then as English.
+const SURE_SECONDS: f32 = 2.0;
+const SURE_SHARE: f32 = 0.75;
+/// How long a sure pick stands in for clips too short to tell.
+const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
+
+/// English or Hindi: whichever Whisper finds likelier, counting Urdu as Hindi. Returns the pick
+/// and whether it is sure.
+fn choose(en: f32, hindi: f32, speech_seconds: f32) -> (&'static str, bool) {
+    let lang = if hindi > en { "hi" } else { "en" };
+    let total = en + hindi;
+    let share = if total > 0.0 { en.max(hindi) / total } else { 0.0 };
+    (lang, speech_seconds >= SURE_SECONDS && share >= SURE_SHARE)
+}
+
+/// A clip too short or too mixed to tell takes the last sure pick, if it is recent.
+fn settle(pick: (&'static str, bool), recent: Option<(&'static str, Instant)>) -> &'static str {
+    match (pick, recent) {
+        ((lang, true), _) => lang,
+        ((_, false), Some((last, at))) if at.elapsed() < RECENT_FOR => last,
+        ((lang, false), _) => lang,
+    }
+}
+
+impl Transcriber {
+    /// The languages "auto" chooses between: calls at the office are in English or Hindi.
+    ///
+    /// Whisper's own detection picks from about 100 languages and often hears Hindi as Urdu
+    /// (spoken they are nearly the same language, written in different scripts), which writes
+    /// Hindi in Urdu script, and short clips come out as anything. So whisp asks Whisper how likely
+    /// each language is, counts Urdu as Hindi, and lets a short clip follow the last sure pick.
+    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32]) -> &'static str {
+        let speech = speech_only(samples);
+        let seconds = speech.len() as f32 / WHISPER_RATE as f32;
+        let probs = state
+            .pcm_to_mel(&speech, threads() as usize)
+            .and_then(|_| state.lang_detect(0, threads() as usize))
+            .map(|(_, p)| p);
+        let p = match probs {
+            Ok(p) => p,
+            Err(e) => {
+                log::warn!("language detection failed ({e}); using English");
+                return "en";
+            }
+        };
+        let at = |code: &str| whisper_rs::get_lang_id(code).and_then(|i| p.get(i as usize)).copied().unwrap_or(0.0);
+        let pick = choose(at("en"), at("hi") + at("ur"), seconds);
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let lang = settle(pick, *recent);
+        if pick.1 {
+            *recent = Some((pick.0, Instant::now()));
+        }
+        log::debug!("language: en {:.2}, hi {:.2}, ur {:.2}, {seconds:.1}s -> {lang}", at("en"), at("hi"), at("ur"));
+        lang
+    }
+}
+
+/// The audible parts of a clip, up to the 30 s Whisper looks at, so a chunk that starts with
+/// silence or someone else's murmur is judged on its speech.
+fn speech_only(samples: &[f32]) -> Vec<f32> {
+    let max = 30 * WHISPER_RATE as usize;
+    let mut out = Vec::new();
+    for r in crate::focus::audible(samples) {
+        out.extend_from_slice(&samples[r]);
+        if out.len() >= max {
+            out.truncate(max);
+            break;
+        }
+    }
+    if out.len() < WHISPER_RATE as usize { samples.to_vec() } else { out }
+}
+
+/// Text Whisper reads as if it came just before the audio. For Hindi it shows the way people
+/// mix English into Hindi at work (Hinglish): Hindi in Devanagari, English words in English, so
+/// "meeting" stays "meeting" instead of "मीटिंग".
+const HINGLISH_STYLE: &str = "हाँ, तो आज की meeting में हम project का status और next steps discuss करेंगे।";
+
 /// Whisper treats the prompt as preceding text, so a short list of terms biases spelling.
-fn initial_prompt(words: &[String]) -> String {
+fn initial_prompt(lang: &str, words: &[String]) -> String {
     let words: Vec<&str> = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
-    if words.is_empty() {
-        String::new()
-    } else {
-        format!("Glossary: {}.", words.join(", "))
+    let glossary = if words.is_empty() { String::new() } else { format!("Glossary: {}.", words.join(", ")) };
+    match (lang, glossary.is_empty()) {
+        ("hi", true) => HINGLISH_STYLE.to_owned(),
+        ("hi", false) => format!("{HINGLISH_STYLE} {glossary}"),
+        _ => glossary,
     }
 }
 
@@ -220,7 +299,8 @@ fn is_hallucination(text: &str) -> bool {
         "bye",
     ];
     // Whisper sometimes repeats its prompt ("Glossary: …") over silence.
-    t.is_empty() || KNOWN.contains(&t.as_str()) || t.starts_with("glossary") || text.starts_with('[') && text.ends_with(']')
+    let style = HINGLISH_STYLE.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    t.is_empty() || KNOWN.contains(&t.as_str()) || t.starts_with("glossary") || t.starts_with(&style) || text.starts_with('[') && text.ends_with(']')
         || text.starts_with('(') && text.ends_with(')')
 }
 
@@ -256,11 +336,49 @@ mod tests {
 
     #[test]
     fn prompt_lists_words() {
-        assert_eq!(initial_prompt(&[]), "");
+        assert_eq!(initial_prompt("en", &[]), "");
         assert_eq!(
-            initial_prompt(&["Bedrock".into(), " Kshitij ".into()]),
+            initial_prompt("en", &["Bedrock".into(), " Kshitij ".into()]),
             "Glossary: Bedrock, Kshitij."
         );
+    }
+
+    #[test]
+    fn hindi_prompt_shows_hinglish() {
+        assert_eq!(initial_prompt("hi", &[]), HINGLISH_STYLE);
+        let p = initial_prompt("hi", &["Bedrock".into()]);
+        assert!(p.starts_with(HINGLISH_STYLE) && p.ends_with("Glossary: Bedrock."));
+        assert!(is_hallucination(HINGLISH_STYLE), "its own prompt read back");
+    }
+
+    #[test]
+    fn urdu_counts_as_hindi() {
+        // Whisper's own pick here would be Urdu (0.45) and write Hindi in Urdu script.
+        assert_eq!(choose(0.10, 0.40 + 0.45, 5.0), ("hi", true));
+        assert_eq!(choose(0.90, 0.05 + 0.03, 5.0), ("en", true));
+        assert_eq!(choose(0.90, 0.05, 1.0), ("en", false), "too short to be sure");
+        assert_eq!(choose(0.45, 0.40, 5.0), ("en", false), "too close to be sure");
+    }
+
+    #[test]
+    fn short_clips_follow_the_last_sure_pick() {
+        let now = Instant::now();
+        assert_eq!(settle(("en", false), Some(("hi", now))), "hi");
+        assert_eq!(settle(("en", true), Some(("hi", now))), "en", "a sure pick stands");
+        assert_eq!(settle(("en", false), None), "en");
+        if let Some(old) = now.checked_sub(RECENT_FOR + Duration::from_secs(1)) {
+            assert_eq!(settle(("en", false), Some(("hi", old))), "en", "too long ago");
+        }
+    }
+
+    #[test]
+    fn silence_is_left_out_of_the_language_check() {
+        let rate = WHISPER_RATE as usize;
+        let mut clip = vec![0.0; 5 * rate];
+        clip.extend((0..3 * rate).map(|i| (i as f32 * 0.05).sin() * 0.2));
+        let speech = speech_only(&clip);
+        assert!(speech.len() < 4 * rate && speech.len() > 2 * rate, "{}", speech.len());
+        assert_eq!(speech_only(&vec![0.0; rate / 2]).len(), rate / 2, "too little: the whole clip");
     }
 
     #[test]

@@ -120,8 +120,10 @@ be to count as background. `only_my_voice = false` turns it all off.
   your terminal app under System Settings → Privacy & Security → Screen & System Audio Recording
   ("System Audio Recording Only"); without it the call is silent and whisp says so after three
   minutes. Mic lines that just repeat what Teams played through your speakers are dropped.
-- **Languages:** each chunk is detected separately, so English and Hindi calls both work. Notes are
-  written in English.
+- **Languages:** each chunk is checked for English or Hindi (Whisper's Urdu counts as Hindi, so
+  Hindi is written in Devanagari, never Urdu script). Hinglish keeps its English words in English
+  ("कल की meeting में…"). A clip too short to tell follows the last language whisp was sure of.
+  Notes are written in English.
 - **Live captions:** while a call is recorded, a small floating panel shows the last line said and
   the words being said now, with who said them (about every 1.5 s; the careful pass follows every
   15 s). The Now screen shows the same. whisp asks macOS to keep the panel out of screen shares;
