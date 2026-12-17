@@ -70,8 +70,15 @@ struct MenuBarLabel: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Image(systemName: m.meeting != nil ? "record.circle" : (m.dictating ? "waveform" : "xmark"))
-            .symbolRenderingMode(.hierarchical)
+        Group {
+            if m.meeting != nil {
+                Image(systemName: "record.circle").symbolRenderingMode(.hierarchical)
+            } else if m.dictating {
+                Image(systemName: "waveform")
+            } else {
+                Image(nsImage: MarkShape.menuBarImage())
+            }
+        }
             .onAppear {
                 m.openWindow = { openWindow(id: "main"); NSApp.activate(ignoringOtherApps: true) }
             }

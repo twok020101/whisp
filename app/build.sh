@@ -21,7 +21,9 @@ swiftc -O -parse-as-library -swift-version 5 \
     -o "$app/Contents/MacOS/Whisp" Sources/*.swift
 cp "$engine" "$app/Contents/Helpers/whisp"
 chmod 755 "$app/Contents/Helpers/whisp"
-if [ -f Resources/AppIcon.icns ]; then cp Resources/AppIcon.icns "$app/Contents/Resources/"; fi
+icons="$(mktemp -d)"
+swift tools/icon.swift "$icons/AppIcon.iconset" && iconutil -c icns "$icons/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+rm -rf "$icons"
 identity="${WHISP_SIGN_IDENTITY:--}"
 keychain=()
 if [ -n "${WHISP_SIGN_KEYCHAIN:-}" ]; then keychain=(--keychain "$WHISP_SIGN_KEYCHAIN"); fi

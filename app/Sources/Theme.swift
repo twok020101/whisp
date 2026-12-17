@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 
 /// The Night look: every color and size here comes from the approved design's tokens.
 enum Night {
@@ -53,19 +54,49 @@ extension Color {
 }
 
 /// The whisp mark: the thin ✕ of the wordmark.
+/// The whisp mark: four rounded bars, a voice caught mid-word.
+enum MarkShape {
+    /// Bar heights as a share of the box, left to right.
+    static let bars: [CGFloat] = [0.34, 0.78, 0.56, 0.26]
+
+    static func path(in r: CGRect) -> Path {
+        var p = Path()
+        let n = CGFloat(bars.count)
+        let w = r.width / (n * 2 - 1)
+        for (i, h) in bars.enumerated() {
+            let bh = max(w, r.height * h)
+            let x = r.minX + CGFloat(i) * w * 2
+            p.addRoundedRect(in: CGRect(x: x, y: r.midY - bh / 2, width: w, height: bh), cornerSize: CGSize(width: w / 2, height: w / 2))
+        }
+        return p
+    }
+
+    /// The menu bar's template image (macOS tints it for light and dark bars).
+    static func menuBarImage() -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: true) { rect in
+            let r = rect.insetBy(dx: 2.5, dy: 2)
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.addPath(path(in: r).cgPath)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.fillPath()
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+}
+
 struct Mark: View {
     var size: CGFloat = 14
     var color: Color = Night.head
     var body: some View {
-        Canvas { ctx, s in
-            var p = Path()
-            let i = s.width * 0.2
-            p.move(to: CGPoint(x: i, y: i)); p.addLine(to: CGPoint(x: s.width - i, y: s.height - i))
-            p.move(to: CGPoint(x: s.width - i, y: i)); p.addLine(to: CGPoint(x: i, y: s.height - i))
-            ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: max(1.4, s.width * 0.12), lineCap: .round))
-        }
-        .frame(width: size, height: size)
+        MarkShapeView().fill(color).frame(width: size, height: size)
     }
+}
+
+private struct MarkShapeView: Shape {
+    func path(in rect: CGRect) -> Path { MarkShape.path(in: rect.insetBy(dx: rect.width * 0.08, dy: rect.height * 0.08)) }
 }
 
 struct PrimaryButton: ButtonStyle {
