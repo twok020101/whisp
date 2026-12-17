@@ -175,10 +175,19 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
     let phrase = |list: &[&str]| list.iter().any(|p| t.contains(p));
-    let no = has(&["no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nahi", "mat", "never"]) || phrase(&["not now", "hold on"]);
-    let yes = has(&["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "haan", "ha", "correct", "confirm", "absolutely", "please"])
-        || phrase(&["go ahead", "do it", "send it", "sounds good", "that's right", "of course", "kar do"]);
-    match (yes, no) {
+    let no = has(&["no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nahi", "nahin", "mat", "never", "abort", "ruko", "hold"])
+        || phrase(&["not now", "hold on", "not yet"]);
+    // The action's own verb is a yes too ("Send it?" "Send."), as are the usual Hindi ones,
+    // spelled the ways Whisper writes them in English.
+    let yes = has(&[
+        "yes", "yeah", "yep", "yup", "yah", "ya", "sure", "ok", "okay", "alright", "fine", "correct", "confirm",
+        "confirmed", "absolutely", "please", "send", "post", "submit", "proceed", "continue", "go", "done", "haan",
+        "han", "ha", "haanji", "ji", "theek", "thik", "chalo", "bhej", "bhejo", "bhejdo",
+    ]) || phrase(&["go ahead", "do it", "send it", "sounds good", "that's right", "of course", "kar do"]);
+    // A question back ("what do I send?") is not an answer.
+    let asks = t.contains('?')
+        || words.first().is_some_and(|w| ["what", "which", "who", "where", "why", "how", "is", "are", "can", "could", "did", "does"].contains(w));
+    match (yes && !asks, no) {
         (true, false) => Some(true),
         (_, true) => Some(false),
         _ => None,
@@ -257,6 +266,41 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
         log::info!("agent: not a request, only \"{text}\"");
     }
     Ok(kept)
+}
+
+/// A spoken answer to a yes/no question. Short answers ("Send.") are where Whisper slips most,
+/// so it is told the likely words, and kept to English when the language is automatic (a lone
+/// word can otherwise come back in another script). Only the user's voice counts: a "yes" from
+/// the call or the room must never confirm a send. When the voice filter left nothing, the
+/// whole recording goes in the log so a missed answer can be traced.
+fn hear_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
+    let mine = crate::dictation::my_voice(cfg, audio);
+    if mine.is_empty() {
+        let all = transcribe_answer(cfg, stt, audio).unwrap_or_default();
+        log::info!("agent: no answer in your voice (whole recording: \"{all}\")");
+        return Ok(String::new());
+    }
+    transcribe_answer(cfg, stt, &mine)
+}
+
+fn transcribe_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
+    if audio.is_empty() {
+        return Ok(String::new());
+    }
+    let mut words: Vec<String> = ["Yes.", "No.", "Send it.", "Go ahead.", "Cancel.", "Haan."].iter().map(|w| (*w).to_owned()).collect();
+    words.extend(dictionary::dictation_vocabulary(cfg));
+    let language = answer_language(&cfg.dictation.language);
+    let opts = Options { language, words: &words, vad: false };
+    let pieces = stt.transcribe(audio, &opts)?;
+    Ok(without_noise(stt::join_text(&pieces).trim()))
+}
+
+/// The language yes/no answers are heard in: English unless one was chosen.
+fn answer_language(dictation: &str) -> &str {
+    match dictation.trim() {
+        "" | "auto" => "en",
+        other => other,
+    }
 }
 
 /// The request in a recording the wake word started, or `None` when the name isn't in it after
@@ -515,7 +559,10 @@ impl Front for VoiceFront {
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let heard = record_answer(ANSWER_S, &self.cancel).and_then(|a| hear(&self.cfg, &self.stt, &a));
+            let heard = record_answer(ANSWER_S, &self.cancel).and_then(|a| hear_answer(&self.cfg, &self.stt, &a));
+            if let Ok(text) = &heard {
+                log::info!("agent: the answer was \"{text}\"");
+            }
             match heard.as_deref().map(yes_or_no) {
                 Ok(Some(answer)) => {
                     log::info!("agent heard {}", if answer { "yes" } else { "no" });
@@ -1846,5 +1893,16 @@ mod tests {
         assert_eq!(yes_or_no("Not now"), Some(false));
         assert_eq!(yes_or_no("what was the question"), None);
         assert_eq!(yes_or_no(""), None);
+        // The action's own word, as people answer "Send it?".
+        assert_eq!(yes_or_no("Send."), Some(true));
+        assert_eq!(yes_or_no("Yeah send"), Some(true));
+        assert_eq!(yes_or_no("Go."), Some(true));
+        assert_eq!(yes_or_no("Haan ji, bhej do"), Some(true));
+        assert_eq!(yes_or_no("Don't send"), Some(false));
+        assert_eq!(yes_or_no("No, don't send it yet"), Some(false));
+        assert_eq!(yes_or_no("What do I send?"), None);
+        assert_eq!(yes_or_no("where does it go"), None);
+        assert_eq!(answer_language("auto"), "en");
+        assert_eq!(answer_language("hi"), "hi");
     }
 }
