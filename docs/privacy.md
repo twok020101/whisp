@@ -34,6 +34,7 @@ to disk.
 |---|---|---|
 | `huggingface.co` | Downloads the speech models (Whisper, voice activity), the wake-word model and the natural voice, the first time each is needed | Copy the files in with `whisp models pull --from <folder>` |
 | `github.com` (and the hosts its downloads redirect to) | Downloads the speaker models, the GPU library for the natural voice, and updates for a copy that was not installed through npm | Same as above; `[update] auto = "off"` |
+| `raw.githubusercontent.com` | Once a day, LiteLLM's public model price list (the one `ccusage` reads), for the cost estimates | `[update] auto = "off"`; the price list built into whisp is used |
 | `registry.npmjs.org` | Once a day, asks which version is the latest. A newer one is installed through `npm` | `[update] auto = "off"` |
 
 These requests carry no identifier and nothing about you or your use of whisp.

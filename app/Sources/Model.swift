@@ -76,6 +76,8 @@ struct LLMModel: Codable, Hashable, Identifiable {
     var name: String
     var provider: String
     var kind: String
+    /// USD per million tokens [input, output], when known.
+    var price: [Double]? = nil
 }
 
 struct VoiceState: Codable {
@@ -373,6 +375,24 @@ final class AppModel: ObservableObject {
                 self.refreshConfig()
                 if restart { self.needsRestart = true }
             }
+        }
+    }
+
+    /// Takes a setting out of the file, so its default applies again.
+    func unset(_ section: String, _ key: String) {
+        engine.request("unset", ["section": section, "key": key]) { r in
+            self.report(r)
+            if case .success = r { self.refreshConfig() }
+        }
+    }
+
+    /// The model for cleanup or notes, applied at once (the engine starts again with it).
+    func setTextModel(_ key: String, _ id: String) {
+        engine.request("set", ["section": "llm", "key": key, "value": id]) { r in
+            self.report(r)
+            guard case .success = r else { return }
+            self.refreshConfig()
+            self.restartEngine()
         }
     }
 

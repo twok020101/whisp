@@ -17,8 +17,8 @@ pub struct Config {
     pub llm: Llm,
     pub update: Update,
     pub agent: Agent,
-    /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates.
-    /// Known Claude models fall back to Anthropic's list prices.
+    /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates. Models
+    /// without an entry here are priced from LiteLLM's list, the way `ccusage` does.
     pub prices: BTreeMap<String, Price>,
 }
 
@@ -446,6 +446,18 @@ pub fn save_setting_item(path: Option<&Path>, section: &str, key: &str, value: t
     Ok(path)
 }
 
+/// Removes one setting of a section from the config file, keeping everything else as written.
+pub fn remove_setting(path: Option<&Path>, section: &str, key: &str) -> Result<PathBuf> {
+    let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
+    if let Some(t) = doc.get_mut(section).and_then(|s| s.as_table_like_mut()) {
+        t.remove(key);
+    }
+    std::fs::write(&path, doc.to_string())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +506,52 @@ mod tests {
         assert_eq!(c.meeting.my_name, "K");
         assert_eq!(c.dictation.hotkey, "fn");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_price_can_be_added_and_removed() {
+        let dir = std::env::temp_dir().join(format!("whisp-cfg-prices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(&p, "[meeting]\nmy_name = \"K\"\n").unwrap();
+        let mut t = toml_edit::InlineTable::new();
+        t.insert("input", 1.5.into());
+        t.insert("output", 7.into());
+        save_setting_item(Some(&p), "prices", "terra", toml_edit::Item::Value(t.into())).unwrap();
+        let c = Config::load(Some(&p)).unwrap();
+        assert_eq!(c.prices["terra"].output, 7.0);
+        remove_setting(Some(&p), "prices", "terra").unwrap();
+        let c = Config::load(Some(&p)).unwrap();
+        assert!(c.prices.is_empty());
+        assert_eq!(c.meeting.my_name, "K");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Every setting in the file can be changed in Whisp.app's Settings (or Dictionary).
+    #[test]
+    fn every_setting_is_in_the_app() {
+        let app = [
+            include_str!("../app/Sources/Settings.swift"),
+            include_str!("../app/Sources/Screens.swift"),
+            include_str!("../app/Sources/SettingsControls.swift"),
+        ]
+        .concat();
+        let v = serde_json::to_value(Config::default()).unwrap();
+        // Set through their own requests: the Agent switch (`agent`) and the model choosers (`agent_model`).
+        let own = ["agent.enabled", "agent.model"];
+        let mut missing = Vec::new();
+        for (section, keys) in v.as_object().unwrap() {
+            let Some(keys) = keys.as_object() else { continue };
+            if keys.is_empty() {
+                assert!(app.contains(&format!("\"{section}\"")), "[{section}] is not in the app");
+            }
+            for key in keys.keys() {
+                if !app.contains(&format!("\"{key}\"")) && !own.contains(&format!("{section}.{key}").as_str()) {
+                    missing.push(format!("{section}.{key}"));
+                }
+            }
+        }
+        assert!(missing.is_empty(), "not in Whisp.app's Settings: {missing:?}");
     }
 
     #[test]
