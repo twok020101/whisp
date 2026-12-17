@@ -395,7 +395,7 @@ fn real_main(cli: Cli) -> Result<()> {
             // The agent's natural voice is one of the downloads too (Apple silicon, agent on).
             if voice::wanted(&cfg.agent) && !voice::ready() {
                 println!("Natural voice for the agent (about 1 GB, once):");
-                voice::fetch(&|line| println!("  {line}")).await?;
+                voice::fetch_here(&|line| println!("  {line}")).await?;
                 println!("  Natural voice: ready");
             }
             Ok(())
@@ -935,7 +935,7 @@ fn voice_command(action: VoiceAction) -> Result<()> {
             }
             Ok(())
         }
-        VoiceAction::Download => runtime().block_on(voice::fetch(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
+        VoiceAction::Download => runtime().block_on(voice::fetch_here(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
         VoiceAction::Say { text, out } => say_natural(&text.join(" "), out.as_deref()),
     }
 }

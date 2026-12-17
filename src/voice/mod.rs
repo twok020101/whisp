@@ -110,6 +110,38 @@ fn report(step: Progress) {
     }
 }
 
+/// Fetches the voice in the foreground (the terminal), printing each step. If another whisp
+/// (Whisp.app's engine) is already downloading it, follows that download instead of starting
+/// a second one over the same files.
+pub async fn fetch_here(print: &(dyn Fn(&str) + Sync)) -> anyhow::Result<()> {
+    if !FETCHING.load(Ordering::SeqCst) {
+        if let Some(mut last) = downloading() {
+            print(&format!("already downloading in another whisp: {last}"));
+            while let Some(line) = downloading() {
+                if line != last {
+                    print(&line);
+                    last = line;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            if ready() {
+                return Ok(());
+            }
+            anyhow::bail!("the other whisp stopped before the voice was ready; run this again");
+        }
+    }
+    FETCHING.store(true, Ordering::SeqCst);
+    let result = fetch(&|line| {
+        print(line);
+        let _ = std::fs::create_dir_all(progress_file().parent().unwrap_or(std::path::Path::new(".")));
+        let _ = std::fs::write(progress_file(), line);
+    })
+    .await;
+    let _ = std::fs::remove_file(progress_file());
+    FETCHING.store(false, Ordering::SeqCst);
+    result
+}
+
 /// Starts fetching in the background (once at a time) if anything is missing.
 pub fn fetch_in_background() {
     if !supported() || ready() || FETCHING.swap(true, Ordering::SeqCst) {
