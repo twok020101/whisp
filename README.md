@@ -148,13 +148,20 @@ nothing is stored but the names in your notes.
   Sharma`.
 - **Two or more unmuted:** mute state alone can't tell them apart, so whisp doesn't guess from it.
   When the call ends, the voice step splits the call audio by voice, and each voice gets a name
-  from (in this order) a voiceprint from an earlier call, provided that person was unmuted while
+  from (in this order) the names Teams' live captions gave its lines (at least 15 seconds, 80% of
+  them one person's); a voiceprint from an earlier call, provided that person was unmuted while
   the voice spoke; moments when that person was the only one unmuted; or being the one person left
   once everyone else's voice is named. A voice with nothing to go on stays `Speaker 1`, `Speaker
   2`. Where two people talk over each other, the line goes to whoever spoke most of it.
-- **Learning:** a voice heard for at least 10 seconds while only one person was unmuted is
-  remembered under that name (numbers only, in `voices.json`), so the next call can name them even
-  when several people are unmuted.
+- **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
+  named by the captions as above, is remembered under that name (numbers only, in `voices.json`),
+  so the next call can name them even when several people are unmuted or captions are off. Each
+  call blends into what is known, so the voiceprint gets surer over time.
+- **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
+  "QA", "S3") are counted in `people.json`. When they are on a later call, their name and the
+  terms they used in at least two calls are given to Whisper as hints (40 at most), so they are
+  spelled right. Only term counts are kept, never sentences, and only on your Mac. Forgetting a
+  voice in Settings forgets their terms too.
 - If Teams can't be read for more than 10 seconds (minimised, busy), whisp assumes nothing about
   that stretch.
 
