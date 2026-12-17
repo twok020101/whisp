@@ -243,7 +243,8 @@ taught it (it remembers "play music means YouTube Music"). It acts through:
 - **Apps, by name:** it reads a window as text through Accessibility ("button Connect", "text field
   Search") and sends one plan with all the steps, which whisp runs without going back to the model
   between clicks. Scriptable apps (Notes, Mail, Outlook, Music…) go through AppleScript.
-- **Screenshots** only if you allow them (`screenshots = true`); they are off by default.
+- **Screenshots** when reading the screen as text is not enough. They go to the agent's brain
+  (Bedrock or Claude Code) and are never saved. On by default; `screenshots = false` turns them off.
 
 **Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
 answer yes or no) before sending, deleting, installing, pushing, paying and the like. It never runs
@@ -363,7 +364,7 @@ wake_words = ["wisp", "whisp", "hey wisp"]
 wake_mic = "built-in"
 follow_up_seconds = 6.0      # keep listening for a reply after it answers
 confirm = "risky"            # "all" asks before any change; "never" never asks
-screenshots = false
+screenshots = true           # look at the screen when text isn't enough
 project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this

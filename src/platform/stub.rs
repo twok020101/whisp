@@ -33,6 +33,10 @@ pub fn ask_system_audio() -> bool {
     false
 }
 
+pub fn screen_recording_allowed(_ask: bool) -> bool {
+    false
+}
+
 pub fn teams_sharing() -> bool {
     false
 }

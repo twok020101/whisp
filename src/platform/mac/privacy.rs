@@ -117,3 +117,20 @@ pub fn ask_system_audio() -> bool {
     unsafe { request(&*service, std::ptr::null(), &done) };
     true
 }
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+}
+
+/// Screen Recording (the agent's screenshots). With `ask`, shows macOS's prompt the first time
+/// and puts the app in the list.
+pub fn screen_recording_allowed(ask: bool) -> bool {
+    unsafe {
+        if CGPreflightScreenCaptureAccess() {
+            return true;
+        }
+        ask && CGRequestScreenCaptureAccess()
+    }
+}

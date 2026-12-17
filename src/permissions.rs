@@ -57,6 +57,21 @@ pub fn current() -> Vec<Permission> {
             allowed: platform::system_audio_allowed(),
         },
     ];
+    // The agent looks at the screen when reading it as text is not enough.
+    let looks = |c: &crate::config::Config| c.agent.enabled && c.agent.screenshots;
+    let screenshots = match crate::config::live() {
+        Some(c) => looks(&c),
+        None => crate::config::Config::load(None).is_ok_and(|c| looks(&c)),
+    };
+    if screenshots {
+        list.push(Permission {
+            name: "Screen Recording",
+            why: "the agent looking at the screen",
+            // The top list of "Screen & System Audio Recording".
+            pane: "Privacy_ScreenCapture",
+            allowed: Some(platform::screen_recording_allowed(false)),
+        });
+    }
     // In Whisp.app the agent opens projects and files anywhere in the home folder, and macOS
     // would otherwise ask once per folder (Desktop, Documents, Downloads…). One Full Disk Access
     // covers them all. macOS has no prompt for it, so it is always "open Settings".
@@ -88,10 +103,14 @@ pub fn missing_help() -> Option<String> {
         return None;
     }
     let list = missing.iter().map(|p| format!("{} ({})", p.name, p.why)).collect::<Vec<_>>().join(", ");
-    let audio = if missing.iter().any(|p| p.name == "System Audio Recording") {
-        " (System Audio Recording is under Screen & System Audio Recording → \"System Audio Recording Only\")"
-    } else {
-        ""
+    let audio = match (
+        missing.iter().any(|p| p.name == "System Audio Recording"),
+        missing.iter().any(|p| p.name == "Screen Recording"),
+    ) {
+        (true, true) => " (both are under Screen & System Audio Recording: Screen Recording in the top list, System Audio Recording under \"System Audio Recording Only\")",
+        (true, false) => " (System Audio Recording is under Screen & System Audio Recording → \"System Audio Recording Only\")",
+        (false, true) => " (Screen Recording is the top list of Screen & System Audio Recording)",
+        (false, false) => "",
     };
     Some(format!(
         "macOS still needs {app} allowed for {list}. Turn {app} on in each under System Settings → \
@@ -130,6 +149,9 @@ pub fn ask_on_start() {
     }
     if unasked("Accessibility") {
         platform::accessibility_trusted(true);
+    }
+    if unasked("Screen Recording") {
+        platform::screen_recording_allowed(true);
     }
     if platform::mic_allowed().is_none() {
         // Opening the microphone is what asks for it; wait for the answer before the next.
