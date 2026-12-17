@@ -223,11 +223,15 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     }
 }
 
-/// Records until a pause after speech, or until `limit` seconds, from the default microphone.
-fn record_answer(limit: f32, cancel: &AtomicBool) -> Result<Vec<f32>> {
-    let rec = MicRecorder::start()?;
+/// Records from an open microphone until a pause after speech, or until `limit` seconds. Only
+/// what comes after this call counts (the microphone was opened before the question, so a
+/// headset has switched over by now; the question itself is left out).
+fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool) -> Vec<f32> {
+    // A moment for the end of the question to fade from the room.
+    std::thread::sleep(Duration::from_millis(120));
+    let from = rec.buffer.len();
     let mut pause = Pause::new(None);
-    let mut read = 0;
+    let mut read = from;
     let mut levels = Vec::new();
     let started = Instant::now();
     loop {
@@ -250,7 +254,7 @@ fn record_answer(limit: f32, cancel: &AtomicBool) -> Result<Vec<f32>> {
             break;
         }
     }
-    Ok(rec.finish())
+    rec.take_from(from)
 }
 
 fn push_level(levels: &mut Vec<f32>, level: f32) {
@@ -588,6 +592,15 @@ impl Front for VoiceFront {
         while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(40));
         }
+        // The microphone opens before the question, so a headset (AirPods) has switched over
+        // by the time the answer comes; opened after, it would cut off a quick "Send."
+        let rec = match MicRecorder::start_ready() {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("agent: could not hear the answer: {e:#}");
+                return false;
+            }
+        };
         if !self.quiet.load(Ordering::Relaxed) {
             self.speaker.say(question);
             while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
@@ -598,7 +611,7 @@ impl Front for VoiceFront {
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let heard = record_answer(ANSWER_S, &self.cancel).and_then(|a| hear_answer(&self.cfg, &self.stt, &a));
+            let heard = hear_answer(&self.cfg, &self.stt, &record_answer(&rec, ANSWER_S, &self.cancel));
             if let Ok(text) = &heard {
                 log::info!("agent: the answer was \"{text}\"");
             }
@@ -1361,7 +1374,8 @@ impl Session {
     fn start_recording(&mut self, kind: Kind, capture: Option<wake::Capture>) {
         let source = match capture {
             Some(c) => Source::Wake(c),
-            None => match MicRecorder::start() {
+            // Listening starts (and Tink plays) once the microphone really hears.
+            None => match MicRecorder::start_ready() {
                 Ok(r) => Source::Mic(r),
                 Err(e) => {
                     log::error!("microphone: {e:#}");

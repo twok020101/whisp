@@ -10,6 +10,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 pub const WHISPER_RATE: u32 = 16_000;
 
+/// The longest a microphone is waited for before listening anyway.
+const MIC_READY_MAX: std::time::Duration = std::time::Duration::from_millis(1_500);
+
 /// Mono samples at a known rate, shared between a capture callback and its reader.
 #[derive(Clone)]
 pub struct SharedBuffer {
@@ -78,6 +81,48 @@ impl MicRecorder {
         Ok(Self { buffer, stop: Some(stop_tx), thread: Some(thread) })
     }
 
+    /// Opens the default microphone and waits until it really hears (see `wait_live`), so
+    /// nothing said after a cue is lost. AirPods take about a second; the Mac's own microphone
+    /// is ready at once. As in OpenWhispr, whichever microphone is the system's default is used.
+    pub fn start_ready() -> Result<Self> {
+        let rec = Self::start()?;
+        // The Mac's own microphone is live at once; one that only gives zeros (no permission)
+        // should not hold the cue up for long.
+        let max = if input_name(None).is_some_and(|n| is_built_in(&n)) { std::time::Duration::from_millis(300) } else { MIC_READY_MAX };
+        match rec.wait_live(max) {
+            Some(t) if t > std::time::Duration::from_millis(150) => log::info!("microphone ready after {} ms", t.as_millis()),
+            Some(_) => {}
+            None => log::warn!("microphone still silent after {} ms", max.as_millis()),
+        }
+        Ok(rec)
+    }
+
+    /// Waits until the microphone delivers real sound, up to `max`. A Bluetooth headset
+    /// (AirPods) switches to its call profile when its microphone opens: for half a second or
+    /// more it sends nothing, or silence made of zeros, and whatever was said then is lost. The
+    /// Mac's own microphone is live at once. Returns how long it took, or `None` if it never
+    /// went live in time.
+    pub fn wait_live(&self, max: std::time::Duration) -> Option<std::time::Duration> {
+        let started = std::time::Instant::now();
+        let mut read = 0;
+        loop {
+            let fresh = self.buffer.copy_from(read);
+            read += fresh.len();
+            if fresh.iter().any(|s| s.abs() > 1e-6) {
+                return Some(started.elapsed());
+            }
+            if started.elapsed() >= max {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// What was captured from sample `from` on, at 16 kHz, leaving the microphone open.
+    pub fn take_from(&self, from: usize) -> Vec<f32> {
+        resample(&self.buffer.copy_from(from), self.buffer.rate, WHISPER_RATE)
+    }
+
     /// Stops recording and returns what was captured, at 16 kHz.
     pub fn finish(mut self) -> Vec<f32> {
         self.shutdown();
@@ -98,6 +143,22 @@ impl Drop for MicRecorder {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+/// Whether a microphone is the computer's own, by its name (as OpenWhispr's
+/// `isBuiltInMicrophone`). Anything else (AirPods, a USB or Bluetooth headset, an iPhone) may
+/// take a moment to start.
+pub fn is_built_in(name: &str) -> bool {
+    let name = name.to_lowercase();
+    if ["built-in", "internal", "macbook", "integrated"].iter().any(|w| name.contains(w)) {
+        return true;
+    }
+    if name.contains("microphone") {
+        let rest = name.replace("microphone", " ");
+        let external = ["bluetooth", "airpods", "wireless", "usb", "external", "headset", "headphone", "phone", "buds", "beats", "webcam", "camera"];
+        return !external.iter().any(|w| rest.contains(w));
+    }
+    false
 }
 
 /// Whether sound goes to headphones (so the microphone does not hear whisp talking).
@@ -313,6 +374,18 @@ pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn built_in_microphones_by_name() {
+        assert!(is_built_in("MacBook Air Microphone"));
+        assert!(is_built_in("MacBook Pro Microphone"));
+        assert!(is_built_in("Built-in Microphone"));
+        assert!(!is_built_in("Asha's AirPods Pro"));
+        assert!(!is_built_in("AirPods Microphone"));
+        assert!(!is_built_in("iPhone Microphone"));
+        assert!(!is_built_in("USB Audio Device"));
+        assert!(!is_built_in("Jabra Evolve Headset"));
+    }
 
     #[test]
     fn resample_halves_length() {

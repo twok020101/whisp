@@ -147,7 +147,8 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             llm.warm(); // Claude Code starts while you speak
         }
         match action {
-            Some(Action::Start) => match MicRecorder::start() {
+            // Tink plays once the microphone really hears (AirPods take a moment to switch).
+            Some(Action::Start) => match MicRecorder::start_ready() {
                 Ok(r) => {
                     recording_id += 1;
                     let live_cfg = crate::config::live_or(&cfg);
