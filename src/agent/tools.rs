@@ -515,6 +515,13 @@ impl Toolbox {
                 if known.is_empty() { "none found" } else { &known }
             );
         };
+        if hits.len() > 1 && action == "ask" {
+            // A question about "Wakanda" is about all of it: the back end and the front end are
+            // read together.
+            let question = text(input, "question")?;
+            self.front.acting(&format!("Reading {}'s code", name));
+            return self.ask_code(&hits[0], &hits[1..], &question);
+        }
         if hits.len() > 1 {
             let list = hits.iter().map(|p| format!("- {} ({})", p.name, p.path.display())).collect::<Vec<_>>().join("\n");
             return Ok(ToolOutput::ok(format!("several projects fit \"{name}\"; ask which one, or call again with the exact name:\n{list}")));
@@ -555,7 +562,7 @@ impl Toolbox {
             "ask" => {
                 let question = text(input, "question")?;
                 self.front.acting(&format!("Reading {}'s code", first.name));
-                self.ask_code(first, &question)
+                self.ask_code(first, &[], &question)
             }
             other => bail!("project action \"{other}\" is not find, list, start, stop, ask or claude"),
         }
@@ -563,12 +570,13 @@ impl Toolbox {
 
     /// Hands a question about a project's code to Claude Code, which reads the code (and only
     /// reads) in the background. The answer comes back as a note when it is done.
-    fn ask_code(&self, project: &projects::Project, question: &str) -> Result<ToolOutput> {
+    fn ask_code(&self, project: &projects::Project, also: &[projects::Project], question: &str) -> Result<ToolOutput> {
         let Some(claude) = super::claude_code::find_exe() else {
             return Ok(ToolOutput::ok(format!(
-                "Claude Code is not installed on this Mac, so read the code yourself: {} is at {}. Use `run` there with read-only commands (rg -n -i '<word>' to find where it is, sed -n '<from>,<to>p' <file> to read), follow the flow through a handful of files, then answer in plain sentences. Say what you could not confirm.",
+                "Claude Code is not installed on this Mac, so read the code yourself: {} is at {}{}. Use `run` there with read-only commands (rg -n -i '<word>' to find where it is, sed -n '<from>,<to>p' <file> to read), follow the flow through a handful of files, then answer in plain sentences. Say what you could not confirm.",
                 project.name,
-                project.path.display()
+                project.path.display(),
+                also.iter().map(|p| format!(", and {} at {}", p.name, p.path.display())).collect::<String>()
             )));
         };
         let folder = self.tasks.dir().join("answers");
@@ -593,12 +601,14 @@ impl Toolbox {
         if alone {
             std::fs::write(&session_file, resume.as_deref().unwrap_or(&fresh))?;
         }
-        let command = ask_command(&claude, question, resume.as_deref(), &fresh, &file, &session_file);
-        let asked = Asked { question: question.to_owned(), about: format!("{}'s code", project.name), file };
+        let more: Vec<&std::path::Path> = also.iter().map(|p| p.path.as_path()).collect();
+        let command = ask_command(&claude, question, &more, resume.as_deref(), &fresh, &file, &session_file);
+        let names = std::iter::once(project).chain(also).map(|p| p.name.as_str()).collect::<Vec<_>>().join(" and ");
+        let asked = Asked { question: question.to_owned(), about: format!("the code of {names}"), file };
         let said = self.tasks.ask(&task, &command, &project.path, asked)?;
         Ok(ToolOutput::ok(format!(
-            "Reading through {}'s code for that now ({said}). It takes a minute or two; the answer comes to you when it is ready and you tell the user then. Until then say only that you are looking into it, in a few words. Do not guess the answer.",
-            project.name
+            "Reading through the code of {} for that now ({said}). It takes a minute or two; the answer comes to you when it is ready and you tell the user then. Until then say only that you are looking into it, in a few words. Do not guess the answer.",
+            names
         )))
     }
 
@@ -711,17 +721,22 @@ fn new_uuid() -> Result<String> {
 }
 
 /// What Claude Code is told about answering a spoken question from the code.
-const ASK_RULES: &str = "A developer asked this by voice and will hear your answer read aloud. Find the answer by reading this project's code: do not guess, and do not change anything. Search first, read only the files that matter, and stop as soon as you can answer with confidence; aim to finish within two minutes. Reply in exactly two parts. First a line `SHORT:` and then the answer as you would say it to a colleague: under 150 words, plain sentences, the flow in the order it happens, no file paths, no code, no lists, no markdown. Then a line `DETAIL:` and then the same flow step by step in markdown with file paths and line numbers, the rules and numbers that apply (rates, limits, conditions) quoted from the code, and plainly what you could not confirm.";
+const ASK_RULES: &str = "A developer asked this by voice and will hear your answer read aloud. Find the answer by reading this project's code (and the other folders you were given, which belong to it, such as its front end): do not guess, and do not change anything. Search first, read only the files that matter, and stop as soon as you can answer with confidence; aim to finish within two minutes. Reply in exactly two parts. First a line `SHORT:` and then the answer as you would say it to a colleague: under 150 words, plain sentences, the flow in the order it happens, no file paths, no code, no lists, no markdown. Then a line `DETAIL:` and then the same flow step by step in markdown with file paths and line numbers, the rules and numbers that apply (rates, limits, conditions) quoted from the code, and plainly what you could not confirm.";
 
 /// The tools Claude Code gets for a question: it may look, never touch.
 const ASK_TOOLS: &str = "Read,Grep,Glob";
 
 /// The shell line that has Claude Code answer `question` into `out`, going on in the conversation
 /// `resume` when there is one and starting `fresh` when not (or when that conversation is gone).
-fn ask_command(claude: &std::path::Path, question: &str, resume: Option<&str>, fresh: &str, out: &std::path::Path, session_file: &std::path::Path) -> String {
+fn ask_command(claude: &std::path::Path, question: &str, also: &[&std::path::Path], resume: Option<&str>, fresh: &str, out: &std::path::Path, session_file: &std::path::Path) -> String {
     let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let dirs = if also.is_empty() {
+        String::new()
+    } else {
+        format!(" --add-dir {}", also.iter().map(|d| sh_quote(&d.to_string_lossy())).collect::<Vec<_>>().join(" "))
+    };
     let base = format!(
-        "{} -p {} --append-system-prompt {} --output-format text --tools {ASK_TOOLS} --allowedTools {ASK_TOOLS} --strict-mcp-config",
+        "{} -p {}{dirs} --append-system-prompt {} --output-format text --tools {ASK_TOOLS} --allowedTools {ASK_TOOLS} --strict-mcp-config",
         sh_quote(&claude.to_string_lossy()),
         sh_quote(&question),
         sh_quote(ASK_RULES)
@@ -911,11 +926,12 @@ mod tests {
     #[test]
     fn a_code_question_is_one_read_only_line_that_can_go_on_where_it_left_off() {
         let (claude, out, session) = (std::path::Path::new("/opt/bin/claude"), std::path::Path::new("/tmp/a b/x.md"), std::path::Path::new("/tmp/a b/x.session"));
-        let fresh = ask_command(claude, "how does\n brokerage work? don't guess", None, "11111111-2222-4333-8444-555555555555", out, session);
+        let fresh = ask_command(claude, "how does\n brokerage work? don't guess", &[], None, "11111111-2222-4333-8444-555555555555", out, session);
         assert!(fresh.starts_with("'/opt/bin/claude' -p 'how does brokerage work? don'\\''t guess' --append-system-prompt '"), "{fresh}");
         assert!(fresh.ends_with("--output-format text --tools Read,Grep,Glob --allowedTools Read,Grep,Glob --strict-mcp-config --session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'"), "{fresh}");
         assert!(!fresh.contains('\n'));
-        let again = ask_command(claude, "and intraday?", Some("aaaaaaaa-2222-4333-8444-555555555555"), "11111111-2222-4333-8444-555555555555", out, session);
+        let again = ask_command(claude, "and intraday?", &[std::path::Path::new("/p/wakanda fe")], Some("aaaaaaaa-2222-4333-8444-555555555555"), "11111111-2222-4333-8444-555555555555", out, session);
+        assert!(again.starts_with("'/opt/bin/claude' -p 'and intraday?' --add-dir '/p/wakanda fe' --append-system-prompt '"), "{again}");
         assert!(again.contains("--resume aaaaaaaa-2222-4333-8444-555555555555 > '/tmp/a b/x.md' || { printf %s 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.session'; "), "{again}");
         assert!(again.ends_with("--session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'; }"), "{again}");
         let id = new_uuid().unwrap();

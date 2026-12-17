@@ -105,8 +105,7 @@ pub fn find(spoken: &str, projects: &[Project]) -> Vec<Project> {
     if want.is_empty() {
         return Vec::new();
     }
-    let mut scored: Vec<(u32, &Project)> =
-        projects.iter().map(|p| (score(&want, &squash(&p.name)), p)).filter(|(s, _)| *s > 0).collect();
+    let mut scored: Vec<(u32, &Project)> = projects.iter().map(|p| (fit(spoken, &squash(&p.name)), p)).filter(|(s, _)| *s > 0).collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.name.len().cmp(&b.1.name.len())));
     // A clear winner stands alone; otherwise the model (or the user) picks among the close ones.
     if scored.len() > 1 && scored[0].0 == 100 && scored[1].0 < 100 {
@@ -125,11 +124,14 @@ pub fn search(spoken: &str, tops: &[PathBuf]) -> Vec<Project> {
     let mut found: Vec<(u32, Project)> = Vec::new();
     let mut seen = 0usize;
     for top in tops {
-        dig(top, 0, &want, &mut found, &mut seen);
+        dig(top, 0, spoken, &mut found, &mut seen);
     }
     // A folder that is a project beats a folder that merely has the name.
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.path.components().count().cmp(&b.1.path.components().count())));
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.path.components().count().cmp(&b.1.path.components().count())).then(a.1.path.cmp(&b.1.path)));
     found.dedup_by(|a, b| a.1.path == b.1.path);
+    if found.iter().any(|f| f.0 >= 100) {
+        found.retain(|f| f.0 >= 100);
+    }
     if found.len() > 1 && found[0].0 > found[1].0 {
         found.truncate(1);
     }
@@ -140,7 +142,7 @@ pub fn search(spoken: &str, tops: &[PathBuf]) -> Vec<Project> {
 const SEARCH_DEPTH: usize = 5;
 const SEARCH_FOLDERS: usize = 20_000;
 
-fn dig(dir: &Path, depth: usize, want: &str, found: &mut Vec<(u32, Project)>, seen: &mut usize) {
+fn dig(dir: &Path, depth: usize, spoken: &str, found: &mut Vec<(u32, Project)>, seen: &mut usize) {
     if depth > SEARCH_DEPTH || *seen > SEARCH_FOLDERS {
         return;
     }
@@ -150,13 +152,30 @@ fn dig(dir: &Path, depth: usize, want: &str, found: &mut Vec<(u32, Project)>, se
         if name.ends_with(".app") || matches!(name.as_str(), "Applications" | "Pictures" | "Music" | "Movies" | "Public") {
             continue;
         }
-        let fit = score(want, &squash(&name));
-        if fit >= 65 {
-            found.push((fit + if is_project(&sub) { 100 } else { 0 }, project(&sub)));
+        let fits = fit(spoken, &squash(&name));
+        if fits >= 60 {
+            found.push((fits + if is_project(&sub) { 100 } else { 0 }, project(&sub)));
             continue;
         }
-        dig(&sub, depth + 1, want, found, seen);
+        dig(&sub, depth + 1, spoken, found, seen);
     }
+}
+
+/// How well what was said fits a folder's name: all of it, or failing that one of its words,
+/// since people say more than the name ("the Wakanda brokerage module" for wakanda-be).
+fn fit(spoken: &str, have: &str) -> u32 {
+    let whole = score(&squash(spoken), have);
+    if whole > 0 {
+        return whole;
+    }
+    spoken
+        .split(|c: char| !c.is_alphanumeric())
+        .map(squash)
+        .filter(|w| w.len() >= 4 && !["project", "module", "code", "repo", "service", "backend", "frontend", "implementation"].contains(&w.as_str()))
+        .map(|w| score(&w, have).min(80))
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(5)
 }
 
 /// How well a heard name fits a real one, 0 (not at all) to 100 (the same). Both squashed.
@@ -356,7 +375,16 @@ mod tests {
         std::fs::create_dir_all(home.join("Documents/wakanda notes")).unwrap();
         std::fs::create_dir_all(home.join("office/node_modules/wakanda")).unwrap();
         let hits = search("Wakanda.", std::slice::from_ref(&home));
-        assert_eq!(hits.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), [deep]);
+        assert_eq!(hits.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), std::slice::from_ref(&deep));
+        // Said with more words than the name, and split into a back end and a front end.
+        std::fs::remove_dir_all(&deep).unwrap();
+        for part in ["wakanda-be", "wakanda-fe"] {
+            std::fs::create_dir_all(home.join("office/kcp2").join(part).join(".git")).unwrap();
+        }
+        let both = search("the brokerage module on Wakanda", std::slice::from_ref(&home));
+        assert_eq!(both.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["wakanda-be", "wakanda-fe"]);
+        let listed = [project(&home.join("office/kcp2/wakanda-be")), project(&home.join("office/kcp2/wakanda-fe")), project(&home.join("office/kcp2/vision"))];
+        assert_eq!(find("Wakanda brokerage", &listed).len(), 2);
         assert!(search("atlantis", std::slice::from_ref(&home)).is_empty());
         std::fs::remove_dir_all(home).unwrap();
     }
