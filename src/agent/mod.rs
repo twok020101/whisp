@@ -230,12 +230,25 @@ fn overlay_on() -> bool {
 /// Only your voice is kept (as in dictation), and sounds Whisper writes down that are not
 /// words ("*sad*", "[Music]", "Uh...") come back as nothing.
 fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
-    let audio = crate::dictation::my_voice(cfg, audio);
+    hear_as(cfg, stt, audio, true, false)
+}
+
+/// `hear`, for a recording the wake word started: the name goes in as a hint, so Whisper spells
+/// it the way it is looked for. `voice_only` false keeps every voice in the recording.
+fn hear_called(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool) -> Result<String> {
+    hear_as(cfg, stt, audio, voice_only, true)
+}
+
+fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, called: bool) -> Result<String> {
+    let audio = if voice_only { crate::dictation::my_voice(cfg, audio) } else { audio.to_vec() };
     if audio.is_empty() {
         return Ok(String::new());
     }
     let dict = &dictionary::dictation_replacements(cfg);
-    let words = dictionary::dictation_vocabulary(cfg);
+    let mut words = dictionary::dictation_vocabulary(cfg);
+    if called {
+        words.insert(0, "Hey Wisp".to_owned());
+    }
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
@@ -244,6 +257,28 @@ fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
         log::info!("agent: not a request, only \"{text}\"");
     }
     Ok(kept)
+}
+
+/// The request in a recording the wake word started, or `None` when the name isn't in it after
+/// all. The listener already heard the name, so this only drops clear mistakes: the name spelled
+/// as something close counts, and when the voice filter cut the name off the front (it can, on
+/// speakers in a call), the whole recording is checked for it before giving up.
+fn wake_request(cfg: &Config, stt: &Transcriber, audio: &[f32], heard: &str) -> Option<String> {
+    if heard.trim().is_empty() {
+        // Nothing of the user's voice: someone else said it (a colleague, the call).
+        log::info!("agent: the name was heard, but not in your voice");
+        return None;
+    }
+    if let Some(rest) = wake::request(heard, &cfg.agent.wake_words) {
+        return Some(rest);
+    }
+    let all = hear_called(cfg, stt, audio, false).unwrap_or_default();
+    if wake::request(&all, &cfg.agent.wake_words).is_some() {
+        log::info!("agent: the voice filter cut the name (whole recording: \"{all}\"), so acting on your words");
+        return Some(wake::without_greeting(heard));
+    }
+    log::info!("agent: not the wake word after all (whole recording: \"{all}\")");
+    None
 }
 
 /// `whisp agent wake-test`: listens for the wake word for a while and shows each step, so a
@@ -285,9 +320,9 @@ fn wake_test(cfg: &Config) -> Result<()> {
                 let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
                 let raw = stt::join_text(&stt.transcribe(&audio, &opts)?);
                 println!("    Whisper (all audio):    \"{}\"", raw.trim());
-                let via = hear(cfg, &stt, &audio)?;
+                let via = hear_called(cfg, &stt, &audio, true)?;
                 println!("    Whisper (as the agent): \"{via}\"");
-                match wake::strip(&via, &cfg.agent.wake_words) {
+                match wake_request(cfg, &stt, &audio, &via) {
                     Some(rest) if rest.is_empty() => println!("    → just the name: whisp would chime and listen"),
                     Some(rest) => println!("    → whisp would act on: \"{rest}\""),
                     None => println!("    ✗ that doesn't start with the wake word, so whisp ignores it"),
@@ -1299,20 +1334,13 @@ impl Session {
             .name("whisp-agent-hear".into())
             .spawn(move || {
                 let started = Instant::now();
-                let heard = hear(&cfg, &stt, &audio).unwrap_or_else(|e| {
+                let heard = if kind == Kind::Wake { hear_called(&cfg, &stt, &audio, true) } else { hear(&cfg, &stt, &audio) };
+                let heard = heard.unwrap_or_else(|e| {
                     log::error!("agent: could not transcribe: {e:#}");
                     String::new()
                 });
                 log::info!("agent heard ({} ms): {heard}", started.elapsed().as_millis());
-                let text = if kind == Kind::Wake {
-                    let rest = wake::strip(&heard, &cfg.agent.wake_words);
-                    if rest.is_none() {
-                        log::info!("not the wake word after all");
-                    }
-                    rest
-                } else {
-                    Some(heard)
-                };
+                let text = if kind == Kind::Wake { wake_request(&cfg, &stt, &audio, &heard) } else { Some(heard) };
                 let _ = tx.send(Event::Heard(kind, text));
             })
             .ok();

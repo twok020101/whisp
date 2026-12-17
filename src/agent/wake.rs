@@ -325,6 +325,72 @@ pub fn strip(text: &str, phrases: &[String]) -> Option<String> {
     None
 }
 
+/// The request after a wake the name check already confirmed. The whole sentence goes through
+/// the bigger model without the name as a hint, so it can come back spelled as something close
+/// ("Hey Lisp, …", "Hey Swiss, …", "Wiz, …"): that counts as the name too. `None` when nothing
+/// at a sentence start is the name or close to it.
+pub fn request(text: &str, phrases: &[String]) -> Option<String> {
+    strip(text, phrases).or_else(|| near_name(text))
+}
+
+/// What comes in front of the name ("Hey Wisp").
+const GREETINGS: [&str; 6] = ["hey", "hi", "ok", "okay", "hello", "a"];
+
+/// Real words that sound like the name but start ordinary sentences ("Wish me luck").
+const NOT_THE_NAME: [&str; 12] = ["with", "wish", "was", "wise", "whip", "list", "risk", "this", "his", "whisper", "west", "wasp"];
+
+fn squash(s: &str) -> String {
+    s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
+}
+
+/// Whether a word could be Whisper's spelling of the name.
+fn sounds_like_name(word: &str) -> bool {
+    let w = squash(word);
+    (3..=6).contains(&w.chars().count()) && ["wisp", "whisp"].iter().any(|n| distance(&w, n) <= 2)
+}
+
+/// Edit distance between two short words.
+fn distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut prev = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let here = row[j + 1];
+            row[j + 1] = (prev + usize::from(ca != *cb)).min(row[j] + 1).min(here + 1);
+            prev = here;
+        }
+    }
+    row[b.len()]
+}
+
+fn near_name(text: &str) -> Option<String> {
+    let rest = |words: &[&str]| words.join(" ").trim_start_matches([',', '.', '!', '?', ' ']).to_owned();
+    for from in sentence_starts(text) {
+        let words: Vec<&str> = text[from..].split_whitespace().collect();
+        let Some(first) = words.first() else { continue };
+        let first = squash(first);
+        if GREETINGS.contains(&first.as_str()) && words.len() >= 2 && sounds_like_name(words[1]) {
+            return Some(rest(&words[2..]));
+        }
+        if sounds_like_name(&first) && !NOT_THE_NAME.contains(&first.as_str()) {
+            return Some(rest(&words[1..]));
+        }
+    }
+    None
+}
+
+/// The request without a greeting at its front ("Hey, on Teams send …" → "on Teams send …"),
+/// for when the voice filter cut the name but left the rest.
+pub fn without_greeting(text: &str) -> String {
+    let t = text.trim();
+    match t.split_once(char::is_whitespace) {
+        Some((first, rest)) if GREETINGS[..5].contains(&squash(first).as_str()) => rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned(),
+        _ => t.to_owned(),
+    }
+}
+
 /// Where each sentence in `text` starts (byte offsets): the start, and after each ". ", "? ",
 /// "! ". The name often comes right after something else said ("What time is it? Hey Wisp").
 fn sentence_starts(text: &str) -> Vec<usize> {
@@ -387,6 +453,23 @@ mod tests {
         assert_eq!(strip("A wasp flew past the window.", &words), None);
         assert_eq!(strip("So whisp handles it", &words), None, "the name in the middle of talk is not a request");
         assert_eq!(strip("What time is it? Hey Wisp, open notes.", &words).as_deref(), Some("open notes."), "a new sentence may start with it");
+    }
+
+    #[test]
+    fn a_name_whisper_spelled_differently_still_counts() {
+        let words = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        assert_eq!(request("Hey Lisp, on Teams send Asha 'hi'.", &words).as_deref(), Some("on Teams send Asha 'hi'."));
+        assert_eq!(request("Hey Swiss on Teams send Asha hi", &words).as_deref(), Some("on Teams send Asha hi"));
+        assert_eq!(request("Hey, Wisp, on Teams send Asha hi", &words).as_deref(), Some("on Teams send Asha hi"));
+        assert_eq!(request("Wiz, open notes.", &words).as_deref(), Some("open notes."));
+        assert_eq!(request("Hey whisk.", &words).as_deref(), Some(""));
+        // Still not a request: ordinary sentences.
+        assert_eq!(request("Wish me luck for the demo.", &words), None);
+        assert_eq!(request("Please whisper it to me slowly", &words), None);
+        assert_eq!(request("Hey, can you check this?", &words), None);
+        assert_eq!(request("On Teams send Asha hi", &words), None);
+        assert_eq!(without_greeting("Hey, on Teams send Asha hi"), "on Teams send Asha hi");
+        assert_eq!(without_greeting("on Teams send Asha hi"), "on Teams send Asha hi");
     }
 
     #[test]

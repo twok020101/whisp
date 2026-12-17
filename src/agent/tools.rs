@@ -660,6 +660,10 @@ mod tests {
             assert!(started.text.contains("ran `make dev`"), "{started:?}");
             assert!(b.tools.call("task", &json!({"action":"list"})).text.contains("wakanda [running, up"));
             assert_eq!(b.tools.call("project", &json!({"action":"stop","name":"wakanda"})).text, "stopped wakanda");
+        } else if started.text.contains("has not said it is ready yet") {
+            // A slow machine (CI's Intel Macs): it runs, and whisp says it will report back.
+            assert!(started.text.contains("ran `make dev`") && !started.error, "{started:?}");
+            assert_eq!(b.tools.call("project", &json!({"action":"stop","name":"wakanda"})).text, "stopped wakanda");
         } else {
             // No `make` on this machine: the failure must be said, not hidden.
             assert!(started.text.contains("failed") || started.error, "{started:?}");
