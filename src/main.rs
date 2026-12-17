@@ -19,6 +19,8 @@ mod meeting;
 mod myvoice;
 mod mention;
 mod models;
+mod notes;
+mod notes_mcp;
 mod overlay;
 mod permissions;
 mod platform;
@@ -154,11 +156,88 @@ enum Command {
     Start,
     /// Stop whisp running in the background.
     Stop,
+    /// Read your meeting notes and transcripts: list, show, search.
+    Notes {
+        #[command(subcommand)]
+        action: NotesAction,
+    },
+    /// A read-only MCP server for coding agents (Claude Code, Codex) to read meeting notes.
+    /// `whisp mcp setup` registers it with them.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
     /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
     #[command(hide = true)]
     AgentMcp {
         #[arg(long)]
         socket: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum NotesAction {
+    /// Meetings, newest first.
+    List {
+        /// Only meetings on or after this day (YYYY-MM-DD, today, yesterday, or days back).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only meetings on or before this day.
+        #[arg(long)]
+        until: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// JSON lines, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+    /// A meeting's notes and transcript.
+    Show {
+        /// Its name (or words of it), "latest" (the default) or "live".
+        meeting: Vec<String>,
+        /// Only the notes.
+        #[arg(long, conflicts_with = "transcript")]
+        notes: bool,
+        /// Only the transcript.
+        #[arg(long)]
+        transcript: bool,
+        /// Only lines of this speaker.
+        #[arg(long)]
+        speaker: Option<String>,
+        /// Only lines from this point of the recording (mm:ss).
+        #[arg(long)]
+        from: Option<String>,
+        /// Only lines up to this point (mm:ss).
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Lines of titles, notes and transcripts holding every word.
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        speaker: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        /// JSON lines, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Add the server to Claude Code and Codex (those found on PATH, or the one named).
+    Setup {
+        /// claude or codex (default: both).
+        agent: Option<String>,
+        /// Only print the commands, change nothing.
+        #[arg(long)]
+        print: bool,
     },
 }
 
@@ -321,6 +400,9 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Start => background::start(cli.config.as_deref()),
         Command::Stop => background::stop(),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
+        Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
+        Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
+        Command::Notes { action } => notes_command(&cfg.meeting.notes_dir, action),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
@@ -537,6 +619,62 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     stt.unload();
     crate::stt::unload_all();
     Ok(())
+}
+
+fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
+    match action {
+        NotesAction::List { since, until, limit, json } => {
+            let all: Vec<_> = notes::list(dir).into_iter().filter(|m| notes::in_range(m, since.as_deref(), until.as_deref())).collect();
+            if all.is_empty() && !json {
+                println!("No meetings in {}", dir.display());
+            }
+            for m in all.iter().take(limit) {
+                if json {
+                    println!("{}", serde_json::to_string(m)?);
+                } else {
+                    println!("{}", notes_mcp::list_line(m).trim_start_matches("- "));
+                }
+            }
+            Ok(())
+        }
+        NotesAction::Show { meeting, notes: only_notes, transcript, speaker, from, to } => {
+            let m = notes::find(dir, &meeting.join(" "))?;
+            let c = notes::read(&m)?;
+            let part = if only_notes { notes::Part::Notes } else if transcript { notes::Part::Transcript } else { notes::Part::All };
+            let clock = |v: Option<String>| -> Result<Option<u64>> {
+                v.map(|v| notes::parse_clock(&v).ok_or_else(|| anyhow::anyhow!("\"{v}\" should look like 12:30 or 1:02:03"))).transpose()
+            };
+            let f = notes::Filter { speaker, from_s: clock(from)?, to_s: clock(to)? };
+            print!("{}", notes::render(&m, &c, part, &f));
+            Ok(())
+        }
+        NotesAction::Search { query, speaker, since, until, limit, json } => {
+            let q = query.join(" ");
+            if q.trim().is_empty() {
+                anyhow::bail!("give words to search for");
+            }
+            let f = notes::Filter { speaker, ..Default::default() };
+            let hits = notes::search(dir, &q, &f, since.as_deref(), until.as_deref(), limit);
+            if json {
+                for h in &hits {
+                    println!("{}", serde_json::to_string(h)?);
+                }
+                return Ok(());
+            }
+            if hits.is_empty() {
+                println!("Nothing found for \"{q}\"");
+            }
+            let mut last = String::new();
+            for h in &hits {
+                if h.id != last {
+                    println!("{}{}", if last.is_empty() { "" } else { "\n" }, h.id);
+                    last = h.id.clone();
+                }
+                println!("  {}{}", if h.part == "transcript" { "" } else { "[notes] " }, h.line);
+            }
+            Ok(())
+        }
+    }
 }
 
 fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: bool) -> Result<()> {

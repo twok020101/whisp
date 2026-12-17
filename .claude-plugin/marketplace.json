@@ -1,0 +1,12 @@
+{
+  "name": "whisp",
+  "description": "whisp's meeting notes for Claude Code: read the notes and transcripts whisp records on your Mac",
+  "owner": { "name": "whisp" },
+  "plugins": [
+    {
+      "name": "whisp",
+      "source": "./plugin",
+      "description": "Read-only access to your whisp meeting notes and transcripts (local MCP server + a skill)"
+    }
+  ]
+}
