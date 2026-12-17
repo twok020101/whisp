@@ -24,7 +24,20 @@ use super::shell;
 pub struct Note {
     pub task: String,
     pub text: String,
+    /// The text is the answer to something the user asked, to be told in full, not a status line.
+    pub answer: bool,
 }
+
+/// A question a task is answering: its command writes the answer to `file`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Asked {
+    pub question: String,
+    pub about: String,
+    pub file: PathBuf,
+}
+
+/// The most of an answer handed to the brain to tell: the spoken part and the detail behind it.
+const ANSWER_CHARS: usize = 8_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Record {
@@ -36,6 +49,8 @@ struct Record {
     started: String,
     #[serde(default)]
     watch: bool,
+    #[serde(default)]
+    asked: Option<Asked>,
 }
 
 struct Task {
@@ -133,8 +148,23 @@ impl Tasks {
 
     fn note(&self, task: &str, text: String) {
         if let Ok(tx) = self.notes.lock() {
-            let _ = tx.send(Note { task: task.to_owned(), text });
+            let _ = tx.send(Note { task: task.to_owned(), text, answer: false });
         }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether a task of exactly this name is running.
+    pub fn is_running(&self, name: &str) -> bool {
+        self.list.lock().map(|l| l.iter().any(|t| t.rec.name == name && t.ended.is_none())).unwrap_or(false)
+    }
+
+    /// Starts a command that answers a question into `asked.file`. Nothing is said until it ends;
+    /// then the answer itself goes to the agent to tell.
+    pub fn ask(self: &Arc<Self>, name: &str, command: &str, cwd: &Path, asked: Asked) -> Result<String> {
+        self.begin(name, command, Some(cwd), Duration::ZERO, Some(asked))
     }
 
     fn unique(&self, list: &[Task], wanted: &str) -> String {
@@ -157,6 +187,11 @@ impl Tasks {
     /// Starts a command in the background. Waits up to `wait` to see it come up (or fall over),
     /// so the answer can say which.
     pub fn start(self: &Arc<Self>, name: &str, command: &str, cwd: Option<&Path>, wait: Duration) -> Result<String> {
+        self.begin(name, command, cwd, wait, None)
+    }
+
+    fn begin(self: &Arc<Self>, name: &str, command: &str, cwd: Option<&Path>, wait: Duration, asked: Option<Asked>) -> Result<String> {
+        let answering = asked.is_some();
         std::fs::create_dir_all(&self.dir).with_context(|| format!("creating {}", self.dir.display()))?;
         let cwd = cwd.map(Path::to_owned).or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("/"));
         if !cwd.is_dir() {
@@ -184,6 +219,7 @@ impl Tasks {
                     log: log.clone(),
                     started: chrono::Local::now().format("%H:%M").to_string(),
                     watch: false,
+                    asked,
                 },
                 ended: None,
                 ready: None,
@@ -197,6 +233,9 @@ impl Tasks {
             })?;
             (name, log, pid)
         };
+        if answering {
+            return Ok(format!("task \"{name}\" (pid {pid}) is working on it"));
+        }
         // Watch the first output: a server says where it listens, a broken command dies at once.
         let started = Instant::now();
         let mut said_ready = false;
@@ -252,7 +291,7 @@ impl Tasks {
     }
 
     fn finished(&self, name: &str, pid: u32, code: Option<i32>) {
-        let (stopped_by_us, log, young) = {
+        let (stopped_by_us, log, young, asked) = {
             let Ok(mut list) = self.list.lock() else { return };
             let Some(t) = list.iter_mut().find(|t| t.rec.name == name && t.rec.pid == pid) else { return };
             let by_us = t.stop.load(Ordering::Relaxed);
@@ -262,11 +301,35 @@ impl Tasks {
                 (false, Some(c)) => format!("failed with exit code {c}"),
                 (false, None) => "ended".into(),
             });
-            let out = (by_us, t.rec.log.clone(), t.ready.is_none());
+            let out = (by_us, t.rec.log.clone(), t.ready.is_none(), t.rec.asked.clone());
             self.persist(&list);
             out
         };
         if stopped_by_us {
+            return;
+        }
+        if let Some(asked) = asked {
+            let answer = std::fs::read_to_string(&asked.file).unwrap_or_default();
+            let answer = strip_ansi(answer.trim());
+            let (text, ok) = if code != Some(0) && code.is_some() || answer.is_empty() {
+                let why = tail(&log, 600);
+                let why = if why.is_empty() { shell::clip(&answer, 600) } else { why };
+                (format!("The question about {} (\"{}\") could not be answered: the reader stopped{}.\n{why}", asked.about, asked.question, code.map(|c| format!(" with exit code {c}")).unwrap_or_default()), false)
+            } else {
+                (
+                    format!(
+                        "Answer to the user's question about {}: \"{}\"\nFull text saved at {}\n\n{}",
+                        asked.about,
+                        asked.question,
+                        asked.file.display(),
+                        shell::clip(&answer, ANSWER_CHARS)
+                    ),
+                    true,
+                )
+            };
+            if let Ok(tx) = self.notes.lock() {
+                let _ = tx.send(Note { task: name.to_owned(), text, answer: ok });
+            }
             return;
         }
         let last = tail(&log, 500);
@@ -301,6 +364,7 @@ impl Tasks {
                     log: PathBuf::new(),
                     started: chrono::Local::now().format("%H:%M").to_string(),
                     watch: true,
+                    asked: None,
                 },
                 ended: None,
                 ready: None,
@@ -514,6 +578,28 @@ mod tests {
         assert!(said.contains("port 3000 in use"), "{said}");
         let note = rx.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(note.text.contains("stopped with an error"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_question_comes_back_as_its_answer_or_as_why_not() {
+        let d = dir("ask");
+        let (tx, rx) = mpsc::channel();
+        let tasks = Tasks::new(&d, tx);
+        std::fs::create_dir_all(&d).unwrap();
+        let asked = |file: &str| Asked { question: "how does brokerage work".into(), about: "wakanda's code".into(), file: d.join(file) };
+        let said = tasks.ask("ask-wakanda", &format!("sleep 0.3; echo 'SHORT: a flat fee per order.' > '{}'", d.join("a.md").display()), &d, asked("a.md")).unwrap();
+        assert!(said.contains("is working on it"), "{said}");
+        assert!(tasks.is_running("ask-wakanda"));
+        let note = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(note.answer);
+        assert!(note.text.starts_with("Answer to the user's question about wakanda's code: \"how does brokerage work\""), "{}", note.text);
+        assert!(note.text.contains("a.md") && note.text.ends_with("SHORT: a flat fee per order."), "{}", note.text);
+        // A reader that fails says why, as a status, not as an answer.
+        tasks.ask("ask-wakanda", "echo 'Not signed in' >&2; exit 1", &d, asked("b.md")).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!note.answer);
+        assert!(note.text.contains("could not be answered") && note.text.contains("exit code 1") && note.text.contains("Not signed in"), "{}", note.text);
         std::fs::remove_dir_all(d).unwrap();
     }
 

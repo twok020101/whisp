@@ -166,6 +166,14 @@ enum Command {
     },
     /// Read the installed apps, command-line tools and Shortcuts again (the agent's app map).
     ProbeApps,
+    /// Show a file the way the agent reads it: an Excel, PowerPoint, PDF or Word file as text.
+    Doc {
+        /// The file to read.
+        file: std::path::PathBuf,
+        /// Only say how much text came out, not the text.
+        #[arg(long)]
+        count: bool,
+    },
     /// Show an app the way the agent reads it: its window as text, element by element.
     Look {
         /// The app's name, e.g. "Notes" or "GlobalProtect". Not needed with --all.
@@ -510,6 +518,16 @@ fn real_main(cli: Cli) -> Result<()> {
             map.save(&file);
             println!("{}", map.render());
             println!("\nsaved to {}", file.display());
+            Ok(())
+        }
+        Command::Doc { file, count } => {
+            let started = std::time::Instant::now();
+            let text = agent::docs::read(&file)?;
+            if count {
+                println!("{}: {} characters, {} lines, {} ms", file.display(), text.chars().count(), text.lines().count(), started.elapsed().as_millis());
+            } else {
+                println!("{text}");
+            }
             Ok(())
         }
         Command::Look { app, menus, status, find, read, all } => {

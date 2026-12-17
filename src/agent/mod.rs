@@ -17,6 +17,7 @@ pub mod activity;
 pub mod appmap;
 pub mod brain;
 pub mod claude_code;
+pub mod docs;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
@@ -308,6 +309,18 @@ fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
 fn hear_called(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool) -> Result<String> {
     hear_as(cfg, stt, audio, voice_only, true)
 }
+
+/// How a background status line is passed on.
+const STATUS_NOTE: &str = "This came from a background task, not from the user. Tell them in one short sentence, with the address \
+if a server is up, and the error in a few words if something failed. Do not act unless it is clearly needed.";
+
+/// How an answer found in the background is told.
+const ANSWER_NOTE: &str = "This is the answer to a question the user asked a moment ago, found by reading through the files in the \
+background. Tell it to them now the way you would explain it to a colleague across the desk: the answer itself first, in plain \
+sentences, as long as it needs (usually four to eight sentences), without file paths, line numbers, code or lists. Use the SHORT \
+part as your base and add from DETAIL what makes it clear. If something could not be confirmed, say so. End by saying in a few words \
+that the write-up with the file references is saved and you can open it. For follow-up questions, answer from the detail here when \
+it covers them; ask again with `project` action ask when it does not.";
 
 /// How many requests' recordings are kept for checking what was heard.
 const HEARD_KEPT: usize = 10;
@@ -1546,6 +1559,7 @@ impl Session {
         }
         let notes = std::mem::take(&mut self.waiting_notes);
         let joined = Note {
+            answer: notes.iter().any(|n| n.answer),
             task: notes.iter().map(|n| n.task.as_str()).collect::<Vec<_>>().join(", "),
             text: notes.into_iter().map(|n| format!("{}: {}", n.task, n.text)).collect::<Vec<_>>().join("\n"),
         };
@@ -1802,13 +1816,8 @@ impl Worker {
             }
             Input::Note(note) => {
                 activity::log().begin("background", &note.text);
-                format!(
-                "{}<background>{}</background>\nThis came from a background task, not from the user. Tell them in one short sentence, \
-                 with the address if a server is up, and the error in a few words if something failed. Do not act unless it is \
-                 clearly needed.",
-                self.core.context(),
-                note.text
-            )
+                let how = if note.answer { ANSWER_NOTE } else { STATUS_NOTE };
+                format!("{}<background>{}</background>\n{how}", self.core.context(), note.text)
             }
         };
         if !self.still_wanted() {
