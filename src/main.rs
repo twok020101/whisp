@@ -681,7 +681,9 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
-    prices::refresh_in_background();
+    if cfg.update.auto.trim() != "off" {
+        prices::refresh_in_background();
+    }
     std::thread::Builder::new().name("whisp-permissions".into()).spawn(permissions::ask_on_start)?;
     let (key_tx, key_rx) = std::sync::mpsc::channel();
     let (shortcuts, problems) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);

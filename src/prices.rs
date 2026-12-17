@@ -74,7 +74,7 @@ fn round(x: f64) -> f64 {
 }
 
 /// Downloads the list again when the cached copy is more than a day old. Never fails loudly:
-/// without the network the built-in copy keeps working.
+/// without the network the built-in copy keeps working. Skipped with `[update] auto = "off"`.
 pub fn refresh_in_background() {
     let fresh = std::fs::metadata(cache_path())
         .and_then(|m| m.modified())
