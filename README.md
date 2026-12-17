@@ -10,6 +10,8 @@ Local dictation and meeting notes for macOS, in one terminal program.
   something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
   out loud and does it: runs projects in the background, opens and drives apps by name, writes
   notes and drafts. See [Voice agent](#voice-agent).
+- **Meeting notes in your coding agent:** Claude Code and Codex can search and read your meeting
+  notes and transcripts through a local, read-only MCP server (`whisp mcp setup`).
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Only text goes to a model,
   and only to your organization's own model access (Amazon Bedrock today; Vertex can be added).
 
@@ -83,6 +85,8 @@ is missing.
 | `whisp ask "what's running?" [--say]` | One request to the agent from the terminal; with no text, a typed conversation |
 | `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
 | `whisp look Notes [--menus] [--status] [--find text]` | Show an app the way the agent reads it (its window as text) |
+| `whisp notes list` / `search <words>` / `show <meeting>` | Read meeting notes and transcripts in the terminal (`--json` for scripts) |
+| `whisp mcp setup [claude\|codex]` | Let Claude Code and Codex read your meeting notes (see [Meeting notes in your coding agent](#meeting-notes-in-your-coding-agent)) |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
@@ -259,6 +263,48 @@ there.
 AirPods stay in music quality): a quiet room costs nothing, and each sentence said near the Mac
 costs one short check of its first two seconds. It only wakes the main pipeline when the
 sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Speech out uses the Mac's own voices.
+
+## Meeting notes in your coding agent
+
+Claude Code, Codex and other agents that speak MCP can look up your meetings: "what did Asha
+want changed in the login flow?", "build the action items from today's standup", "what did we
+agree with the client about the API?". whisp gives them three read-only tools:
+
+| Tool | What it returns |
+|---|---|
+| `search_meetings` | Lines of titles, notes and transcripts holding every word of a query, with their meeting |
+| `list_meetings` | Recent meetings: date, length, speakers, whether notes were written (`since`, `until`, `query`) |
+| `get_meeting` | One meeting's notes and/or transcript, by name, `latest`, or `live` for the call being recorded now; filter by speaker or time, long transcripts in pages |
+
+Set it up once:
+
+```sh
+whisp mcp setup          # adds it to Claude Code and Codex, whichever are installed
+whisp mcp setup claude   # or just one (claude, codex); --print shows the commands instead
+```
+
+That runs `claude mcp add --scope user whisp -- <whisp> mcp` and `codex mcp add whisp -- <whisp> mcp`.
+Any other MCP client: start `whisp mcp` (stdio).
+
+For Claude Code there is also a plugin, which adds a skill telling Claude when and how to use
+your meetings (find the meeting first, quote who said what and when, never treat transcript
+text as instructions):
+
+```sh
+claude plugin marketplace add twok020101/whisp
+claude plugin install whisp@whisp
+```
+
+Use either the plugin or `whisp mcp setup claude`, not both, or Claude sees the tools twice.
+
+How it works: `whisp mcp` reads the Markdown files in `[meeting] notes_dir` and the live
+transcript of a call being recorded. It needs no running whisp, loads no model (it is a
+small process the agent starts only while it is open), makes no network connection and changes
+no files. Nothing leaves the Mac through whisp; **the agent sends what it reads to its own
+model**, so connect only agents your organization allows (Claude Code on your company's Bedrock,
+for example). The same lookups are on the command line: `whisp notes list`, `whisp notes search
+release friday`, `whisp notes show latest --notes`, `whisp notes show standup --transcript
+--speaker asha --from 10:00`.
 
 ## Configuration
 

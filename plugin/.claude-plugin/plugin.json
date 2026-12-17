@@ -1,0 +1,6 @@
+{
+  "name": "whisp",
+  "description": "Read-only access to the meeting notes and transcripts whisp records on your Mac. Needs the whisp command (npm install -g whisp-cli).",
+  "homepage": "https://github.com/twok020101/whisp",
+  "license": "MIT"
+}
