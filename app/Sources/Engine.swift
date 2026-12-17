@@ -101,7 +101,7 @@ final class Engine {
             withUnsafeMutablePointer(to: &addr.sun_path) { ptr -> Bool in
                 let cap = MemoryLayout.size(ofValue: addr.sun_path)
                 guard strlen(cpath) < cap else { return false }
-                ptr.withMemoryRebound(to: CChar.self, capacity: cap) { strncpy($0, cpath, cap - 1) }
+                _ = ptr.withMemoryRebound(to: CChar.self, capacity: cap) { strncpy($0, cpath, cap - 1) }
                 return true
             }
         }
