@@ -179,6 +179,9 @@ enum Command {
         /// Only elements with these words in their title, value or identifier.
         #[arg(long, default_value = "")]
         find: String,
+        /// What the window says (emails, chats, a page) instead of its controls: what the agent reads.
+        #[arg(long)]
+        read: bool,
     },
     /// Run whisp in the background, without a terminal (dictation, meetings, agent).
     Start,
@@ -473,7 +476,7 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\nsaved to {}", file.display());
             Ok(())
         }
-        Command::Look { app, menus, status, find } => {
+        Command::Look { app, menus, status, find, read } => {
             use agent::uiplan::{render, Find, Scope};
             let scope = if status {
                 Scope::Status
@@ -485,7 +488,12 @@ fn real_main(cli: Cli) -> Result<()> {
             let started = std::time::Instant::now();
             let nodes = platform::screen().snapshot(&app, scope)?;
             let took = started.elapsed();
-            println!("{}", render(&nodes, &Find { contains: find, ..Default::default() }, 400));
+            let find = Find { contains: find, ..Default::default() };
+            if read {
+                println!("{}", agent::uiplan::read(&nodes, &find, 24_000));
+            } else {
+                println!("{}", render(&nodes, &find, 400));
+            }
             println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }

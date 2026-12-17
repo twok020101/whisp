@@ -401,10 +401,115 @@ pub fn render(nodes: &[Node], only: &Find, max: usize) -> String {
         out.push(line);
     }
     if skipped > 0 {
-        out.push(format!("… and {skipped} more (narrow it with `find`)"));
+        out.push(format!("… and {skipped} more (for what the window says, use what:\"read\"; for one control, narrow with `find`)"));
     }
     if out.is_empty() {
         "(nothing readable: the app may expose no accessibility text here)".into()
+    } else {
+        out.join("\n")
+    }
+}
+
+/// Controls whose short labels are chrome, not content. A long label on one of these is content
+/// (web apps make a whole email row a button).
+const CHROME: &[&str] = &[
+    "Button",
+    "MenuButton",
+    "PopUpButton",
+    "CheckBox",
+    "RadioButton",
+    "Tab",
+    "TabGroup",
+    "Toolbar",
+    "Menu",
+    "MenuItem",
+    "MenuBarItem",
+    "MenuBar",
+    "Incrementor",
+    "Slider",
+];
+/// Elements whose text is never content: positions, picture file names.
+const MUTE: &[&str] = &[
+    "Splitter",
+    "ScrollBar",
+    "ValueIndicator",
+    "DisclosureTriangle",
+    "Image",
+];
+const CHROME_LABEL: usize = 24;
+const READ_LINE: usize = 400;
+
+/// What a window says, for reading rather than pressing: emails in a list, a chat, a document.
+/// Buttons and menus are left out, a sidebar (folders, channels) is folded into one line so it
+/// cannot crowd out the content, and text an element repeats from its children is given once.
+pub fn read(nodes: &[Node], only: &Find, max_chars: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut sidebar: Vec<String> = Vec::new();
+    // Depth of the outline (sidebar tree) the walk is inside, if any.
+    let mut outline: Option<usize> = None;
+    let mut used = 0;
+    let mut skipped = 0;
+    let flush = |sidebar: &mut Vec<String>, out: &mut Vec<String>, used: &mut usize| {
+        if !sidebar.is_empty() {
+            let line = format!("Sidebar: {}", clip(&sidebar.join(" · "), 600));
+            *used += line.len();
+            out.push(line);
+            sidebar.clear();
+        }
+    };
+    for n in nodes {
+        if outline.is_some_and(|d| n.depth <= d) {
+            outline = None;
+            flush(&mut sidebar, &mut out, &mut used);
+        }
+        if n.role == "Outline" && outline.is_none() {
+            outline = Some(n.depth);
+            continue;
+        }
+        if (!only.is_empty() && !only.fits(n)) || MUTE.contains(&n.role.as_str()) {
+            continue;
+        }
+        let mut text = clip(&n.title, READ_LINE);
+        let value = clip(&n.value, READ_LINE);
+        if !value.is_empty() && !text.contains(&value) {
+            text = if text.is_empty() || value.contains(&text) {
+                value
+            } else {
+                format!("{text}: {value}")
+            };
+        }
+        if text.is_empty()
+            || (CHROME.contains(&n.role.as_str()) && text.chars().count() <= CHROME_LABEL)
+        {
+            continue;
+        }
+        if n.role == "Window" {
+            text = format!("Window \"{text}\"");
+        }
+        if outline.is_some() {
+            sidebar.push(clip(&text, 60));
+            continue;
+        }
+        // A row often says everything its cells say again, one by one.
+        if out
+            .last()
+            .is_some_and(|last| text.chars().count() >= 4 && last.contains(&text))
+        {
+            continue;
+        }
+        if used + text.len() > max_chars {
+            skipped += 1;
+            continue;
+        }
+        used += text.len() + 1;
+        out.push(text);
+    }
+    flush(&mut sidebar, &mut out, &mut used);
+    if skipped > 0 {
+        out.push(format!("… and {skipped} more lines (narrow with `find`)"));
+    }
+    if out.is_empty() {
+        "(no text here: the app may not expose what it shows)".into()
     } else {
         out.join("\n")
     }
@@ -669,5 +774,127 @@ mod tests {
         let stop = AtomicBool::new(true);
         let report = run(&screen, &policy(), "X", &plan, &yes, &stop);
         assert!(!report.done && report.text.contains("stopped by the user"));
+    }
+
+    #[test]
+    fn reading_a_window_gives_its_content_not_its_chrome() {
+        let mut nodes = vec![
+            node(0, "Window", "Inbox • Outlook"),
+            node(1, "Toolbar", ""),
+            node(2, "Button", "New Mail"),
+            node(1, "Outline", ""),
+        ];
+        for i in 0..300 {
+            nodes.push(node(2, "Row", &format!("Folder {i}")));
+        }
+        nodes.push(node(1, "Table", "Message list"));
+        for i in 0..3 {
+            nodes.push(node(
+                2,
+                "Row",
+                &format!("Asha Rao, Budget review {i}, Can we move it to Friday?"),
+            ));
+            nodes.push(node(3, "StaticText", "Asha Rao"));
+            nodes.push(Node {
+                depth: 3,
+                role: "StaticText".into(),
+                value: format!("Budget review {i}"),
+                ..Node::default()
+            });
+        }
+        nodes.push(node(
+            2,
+            "Button",
+            "Sam Lee, Lunch on Thursday? Shall we try the new place near the office",
+        ));
+        // The pressing view runs out in the folder list…
+        assert!(!render(&nodes, &Find::default(), 140).contains("Budget review"));
+        assert!(render(&nodes, &Find::default(), 140).contains("what:\"read\""));
+        // …the reading view folds it away and gets to the emails.
+        let text = read(&nodes, &Find::default(), 20_000);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "Window \"Inbox • Outlook\"");
+        assert!(
+            lines[1].starts_with("Sidebar: Folder 0 · Folder 1") && lines[1].ends_with('…'),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(lines[2], "Message list");
+        assert_eq!(
+            lines[3],
+            "Asha Rao, Budget review 0, Can we move it to Friday?"
+        );
+        assert_eq!(
+            lines[4], "Asha Rao, Budget review 1, Can we move it to Friday?",
+            "cells a row already says are not repeated"
+        );
+        assert!(
+            lines[6].starts_with("Sam Lee, Lunch"),
+            "a long button is content: {text}"
+        );
+        assert!(!text.contains("New Mail"));
+        assert_eq!(lines.len(), 7);
+    }
+
+    #[test]
+    fn reading_keeps_repeats_across_rows_and_stops_at_its_budget() {
+        let mut nodes = Vec::new();
+        for i in 0..50 {
+            nodes.push(node(1, "StaticText", "Asha Rao"));
+            nodes.push(node(1, "StaticText", &format!("Subject number {i}")));
+        }
+        let text = read(&nodes, &Find::default(), 20_000);
+        assert_eq!(text.matches("Asha Rao").count(), 50);
+        let short = read(&nodes, &Find::default(), 200);
+        assert!(short.contains("more lines"), "{short}");
+        let only = read(
+            &nodes,
+            &Find {
+                contains: "number 7".into(),
+                ..Find::default()
+            },
+            20_000,
+        );
+        assert_eq!(only, "Subject number 7");
+        assert!(
+            read(&[node(0, "Button", "OK")], &Find::default(), 100).starts_with("(no text here")
+        );
+    }
+
+    /// By hand: WHISP_LOOK_DUMP=<output of `whisp look App`> prints how `read` would give it.
+    #[test]
+    fn read_report() {
+        let Ok(path) = std::env::var("WHISP_LOOK_DUMP") else {
+            return;
+        };
+        let mut nodes = Vec::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let depth = line.len() - line.trim_start().len();
+            let rest = line.trim_start();
+            let Some((role, tail)) = rest.split_once(' ') else {
+                continue;
+            };
+            let (title, tail) = match tail.strip_prefix('"').and_then(|t| t.split_once('"')) {
+                Some((t, after)) => (t.to_string(), after.trim_start()),
+                None => (String::new(), tail),
+            };
+            let value = tail
+                .strip_prefix("= ")
+                .map(|v| v.split(" #").next().unwrap_or(v))
+                .unwrap_or_default();
+            nodes.push(Node {
+                id: nodes.len(),
+                depth,
+                role: role.into(),
+                title,
+                value: value.into(),
+                ident: String::new(),
+            });
+        }
+        let text = read(&nodes, &Find::default(), 24_000);
+        println!("{} lines, {} chars", text.lines().count(), text.len());
+        for l in text.lines() {
+            println!("{}", l.chars().take(48).collect::<String>());
+        }
     }
 }

@@ -36,6 +36,10 @@ const MAX_DEPTH: usize = 40;
 const MAX_WINDOWS: usize = 4;
 /// How long one Accessibility call may take before the app counts as busy.
 const AX_TIMEOUT_S: f32 = 1.0;
+/// A window with fewer elements than this may be a web view that is still building its tree.
+const THIN_TREE: usize = 40;
+const TREE_WAIT: Duration = Duration::from_millis(1_200);
+const TREE_POLL: Duration = Duration::from_millis(300);
 /// Text longer than this is pasted instead of typed.
 const PASTE_OVER: usize = 300;
 /// Characters per typed key event (macOS takes at most 20 UTF-16 units).
@@ -124,8 +128,22 @@ impl Screen for MacScreen {
             return Ok(Vec::new());
         }
         let mut walk = Walk::new();
-        for r in roots {
-            walk.visit(r, 0);
+        for r in &roots {
+            walk.visit(retained(r), 0);
+        }
+        // Web-based apps (Teams, Slack, anything Electron) build their tree only once asked, and
+        // take a moment: the first look after `enable_tree` sees an empty page.
+        let mut waited = Duration::ZERO;
+        while scope == Scope::Window && walk.nodes.len() < THIN_TREE && waited < TREE_WAIT {
+            std::thread::sleep(TREE_POLL);
+            waited += TREE_POLL;
+            let mut again = Walk::new();
+            for r in &roots {
+                again.visit(retained(r), 0);
+            }
+            if again.nodes.len() > walk.nodes.len() {
+                walk = again;
+            }
         }
         let nodes = walk.nodes;
         self.latest.lock().unwrap().insert(key(app), Held(walk.held));
@@ -233,6 +251,12 @@ impl Walk {
             self.visit(kid, depth + 1);
         }
     }
+}
+
+/// A second owner of the same element.
+fn retained(el: &Element) -> Element {
+    unsafe { CFRetain(el.0 as CFTypeRef) };
+    Element(el.0)
 }
 
 /// Text of a string, boolean or number attribute (a checkbox's value is 0 or 1).

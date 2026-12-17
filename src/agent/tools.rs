@@ -21,6 +21,11 @@ use super::tasks::{Tasks, Until};
 use super::uiplan::{self, Find, Scope, Screen, Step};
 use super::{projects, shell};
 
+/// How much of a window's text one `look` hands the model (about 6,000 tokens).
+const READ_CHARS: usize = 24_000;
+/// Fewer lines of text than this and the window probably draws its content without describing it.
+const THIN_LINES: usize = 6;
+
 /// What a tool hands back to the model.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ToolOutput {
@@ -113,9 +118,9 @@ impl Toolbox {
             },
             Spec {
                 name: "look",
-                description: "See what is there, as text. what: front (the app in front and its window), window / menus / status (one app's controls; narrow with find), apps (everything installed), clipboard.",
+                description: "See what is there, as text. what: read (what an app's window says: the emails in a list, a chat, a page, a document; use it to answer questions about content), front (the app in front and its window), window / menus / status (one app's controls, for pressing; narrow with find), apps (everything installed), clipboard. A list shows only the rows on screen: page down with a ui `keys` step and read again for more.",
                 schema: json!({"type":"object","properties":{
-                    "what":{"type":"string","enum":["front","window","menus","status","apps","clipboard"]},
+                    "what":{"type":"string","enum":["read","front","window","menus","status","apps","clipboard"]},
                     "app":{"type":"string"},
                     "find":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"contains":{"type":"string"}}}},
                     "required":["what"]}),
@@ -384,6 +389,22 @@ impl Toolbox {
                 let max = if find.is_empty() { 140 } else { 200 };
                 Ok(ToolOutput::ok(format!("{app}:\n{}", uiplan::render(&nodes, &find, max))))
             }
+            "read" => {
+                let app = app(true)?;
+                if let Verdict::Deny(why) = self.policy.ui_step(&app, "read", "", "") {
+                    bail!("Not allowed: {why}");
+                }
+                let nodes = self.screen.snapshot(&app, Scope::Window)?;
+                let text = uiplan::read(&nodes, &find, READ_CHARS);
+                // A window that says next to nothing is drawn, not described: the picture has it.
+                let thin = find.is_empty() && text.lines().count() < THIN_LINES;
+                let hint = match (thin, self.screenshots) {
+                    (true, true) => "\n(Little text is exposed here. Take a `screenshot` to see the window before you say you cannot read it.)",
+                    (true, false) => "\n(Little text is exposed here, and screenshots are switched off: the user can turn on \"See the screen\" in whisp's settings.)",
+                    _ => "",
+                };
+                Ok(ToolOutput::ok(format!("{app}:\n{text}{hint}")))
+            }
             "apps" => Ok(ToolOutput::ok(self.apps.read().map(|a| a.render()).unwrap_or_default())),
             "clipboard" => {
                 if !cfg!(target_os = "macos") {
@@ -393,7 +414,7 @@ impl Toolbox {
                 let out = shell::run_program("/usr/bin/pbpaste", &[], Duration::from_secs(5), &never)?;
                 Ok(ToolOutput::ok(if out.text.is_empty() { "(the clipboard has no text)".to_owned() } else { shell::clip(&out.text, 4_000) }))
             }
-            other => bail!("look at what? \"{other}\" is not one of front, window, menus, status, apps, clipboard"),
+            other => bail!("look at what? \"{other}\" is not one of read, front, window, menus, status, apps, clipboard"),
         }
     }
 
