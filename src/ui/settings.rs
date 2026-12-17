@@ -826,6 +826,13 @@ impl App {
         // Read the file again, so your own voice learned since this screen loaded it is kept.
         self.voices = crate::voices::Voices::load();
         self.voices.forget(name);
+        // The terms they use go with the voice.
+        let mut profiles = crate::profiles::Profiles::load();
+        if profiles.forget(name) {
+            if let Err(e) = profiles.save() {
+                log::warn!("terms {name} used not forgotten: {e:#}");
+            }
+        }
         match self.voices.save() {
             Ok(()) => self.notify_tone(format!("Forgot {name}'s voice"), Tone::Good),
             Err(e) => self.notify_tone(format!("Could not save: {e:#}"), Tone::Bad),

@@ -22,6 +22,7 @@ mod models;
 mod overlay;
 mod permissions;
 mod platform;
+mod profiles;
 mod roster;
 mod shortcut;
 #[cfg(test)]
