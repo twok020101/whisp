@@ -17,7 +17,7 @@
 
 use std::ops::Range;
 
-use crate::focus::{self, FRAME};
+use crate::focus::{self, Focus, FRAME};
 
 /// Frames (20 ms) per correlation window, and how far apart windows start.
 const WINDOW: usize = 50;
@@ -56,6 +56,21 @@ impl Echo {
     #[cfg(test)]
     pub fn heard(&self) -> bool {
         self.gain_db.is_some()
+    }
+
+    /// Your speech on the microphone during a call, for `only_my_voice`. The call's echo is taken
+    /// out before `focus` judges how loud you are: on laptop speakers the echo can be louder
+    /// than you, and `focus` would then treat your own voice as someone behind you.
+    pub fn yours(&mut self, focus: &mut Focus, mic: &[f32], call: &[f32]) -> Vec<Range<usize>> {
+        if mic.is_empty() {
+            return Vec::new();
+        }
+        let not_echo = self.strip(mic, call, std::iter::once(0..mic.len()).collect());
+        let mut masked = vec![0.0; mic.len()];
+        for r in &not_echo {
+            masked[r.clone()].copy_from_slice(&mic[r.clone()]);
+        }
+        intersect(&focus.find(&masked), &not_echo)
     }
 
     /// `keep` (sample ranges of `mic` meant for Whisper) without the stretches that are only the
@@ -205,6 +220,23 @@ fn cut(keep: &[Range<usize>], echo: &[bool], len: usize) -> Vec<Range<usize>> {
     out
 }
 
+/// The parts of `a` that are also in `b`; both sorted and not overlapping.
+fn intersect(a: &[Range<usize>], b: &[Range<usize>]) -> Vec<Range<usize>> {
+    let (mut i, mut j, mut out) = (0, 0, Vec::new());
+    while i < a.len() && j < b.len() {
+        let (start, end) = (a[i].start.max(b[j].start), a[i].end.min(b[j].end));
+        if start < end {
+            out.push(start..end);
+        }
+        if a[i].end < b[j].end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
@@ -300,4 +332,27 @@ mod tests {
         let kept = e.strip(&mic, &call, focus::audible(&mic));
         assert!(seconds(&kept) < 0.3, "{kept:?}");
     }
+    #[test]
+    fn you_are_kept_when_the_speakers_are_louder_than_you() {
+        // Laptop speakers next to the microphone: the echo is about 14 dB louder than you.
+        let call = [voice(4.0, 0.3, 2), vec![0.0; s(4.0)]].concat();
+        let you = [vec![0.0; s(4.5)], voice(3.0, 0.05, 0), vec![0.0; s(0.5)]].concat();
+        let mic = mix(&mix(&speaker_echo(&call, 0.1, 0.8), &you), &hiss(8.0, 0.0005));
+        // Before: the voice filter took the echo for your level and dropped you as background.
+        let mut old_focus = Focus::new(12.0);
+        let old = Echo::new().strip(&mic, &call, old_focus.find(&mic));
+        assert!(seconds(&old) < 1.0, "{old:?}");
+        let mut f = Focus::new(12.0);
+        let kept = Echo::new().yours(&mut f, &mic, &call);
+        let yours = kept.iter().filter(|r| r.start >= s(4.3)).map(|r| r.len()).sum::<usize>() as f32 / RATE as f32;
+        assert!(yours > 2.5, "{kept:?}");
+        assert!(seconds(&kept) - yours < 0.3, "echo kept: {kept:?}");
+    }
+
+    #[test]
+    fn intersect_keeps_only_the_overlap() {
+        assert_eq!(intersect(&[0..10, 20..30], &[5..25]), vec![5..10, 20..25]);
+        assert_eq!(intersect(&[0..10], &[]), Vec::<Range<usize>>::new());
+    }
+
 }

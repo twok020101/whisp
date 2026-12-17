@@ -245,15 +245,17 @@ fn record(
         let opts = Options { language: &cfg.meeting.language, words: &words, vad: true };
         // Only sound goes to Whisper: over silence (a muted call) it invents words.
         let app_keep = focus::audible(&app_audio);
+        // On speakers the microphone hears the call too; that is the call track's, not yours.
         let mic_keep = if tracks.app.is_some() && cfg.dictation.only_my_voice {
-            // On a call everyone else is on the app track; the mic is you, minus the office.
-            mic_focus.find(&mic_audio)
+            // On a call everyone else is on the app track; the mic is you, minus the office
+            // and minus the call's echo (taken out first, so it can't pass for your level).
+            echo.yours(&mut mic_focus, &mic_audio, &app_audio)
+        } else if tracks.app.is_some() {
+            echo.strip(&mic_audio, &app_audio, focus::audible(&mic_audio))
         } else {
             // In a room everyone is on the mic: keep every voice.
             focus::audible(&mic_audio)
         };
-        // On speakers the microphone hears the call too; that is the call track's, not yours.
-        let mic_keep = if tracks.app.is_some() { echo.strip(&mic_audio, &app_audio, mic_keep) } else { mic_keep };
         let mic_pieces = transcribe_kept(&stt, &mic_audio, &mic_keep, &opts);
         let app_pieces = transcribe_kept(&stt, &app_audio, &app_keep, &opts);
         for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
