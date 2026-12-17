@@ -496,3 +496,41 @@ fn the_agent_screen_lists_and_searches_what_it_did() {
     let mut small = Terminal::new(TestBackend::new(96, 30)).unwrap();
     draw(&mut app, &mut small, "96-agent");
 }
+
+#[test]
+fn the_agent_takes_a_model_and_a_thinking_setting_from_models() {
+    theme::set_true_color(true);
+    let dir = temp_dir("agent-model");
+    let path = dir.join("config.toml");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    let _live = live_lock();
+    let (mut app, _, _) = app_with(cfg, Some(path.clone()));
+    app.models = vec![
+        ModelInfo { id: "global.anthropic.claude-haiku-5-5".into(), name: "Claude Haiku 5.5".into(), provider: "Anthropic".into(), kind: "profile" },
+        ModelInfo { id: "global.anthropic.claude-sonnet-5-5".into(), name: "Claude Sonnet 5.5".into(), provider: "Anthropic".into(), kind: "profile" },
+        ModelInfo { id: "global.openai.gpt-5.6-terra".into(), name: "GPT-5.6 Terra".into(), provider: "OpenAI".into(), kind: "profile" },
+        ModelInfo { id: "global.openai.gpt-6.1-sol".into(), name: "GPT-6.1 Sol".into(), provider: "OpenAI".into(), kind: "profile" },
+    ];
+    app.go(Screen::Settings);
+    app.section = Section::Models;
+    let mut term = Terminal::new(TestBackend::new(130, 40)).unwrap();
+    let before = draw(&mut app, &mut term, "130-models-agent-before");
+    assert!(before.contains("Agent") && before.contains("claude-haiku-5-5") && before.contains("Thinking"));
+    app.models_state.select(Some(2));
+    app.settings_key(press(KeyCode::Char('a')));
+    app.settings_key(press(KeyCode::Char('h')));
+    let after = draw(&mut app, &mut term, "130-models-agent-after");
+    assert!(after.contains("AGENT"), "the table marks the agent's model");
+    assert_eq!(app.cfg.agent.model, "global.openai.gpt-5.6-terra");
+    assert_eq!(app.cfg.agent.brain, "bedrock");
+    assert!(app.cfg.agent.think);
+    let saved = Config::load(Some(&path)).unwrap();
+    assert_eq!(saved.agent.model, "global.openai.gpt-5.6-terra");
+    assert_eq!(saved.agent.brain, "bedrock");
+    assert!(saved.agent.think);
+    assert_eq!(short_model("global.openai.gpt-5.6-terra"), "gpt-5.6-terra");
+    assert_eq!(short_model("global.anthropic.claude-haiku-5-5"), "claude-haiku-5-5");
+    assert_eq!(short_model("amazon.nova-lite-v1:0"), "nova-lite-v1:0");
+    assert_eq!(short_model("haiku"), "haiku");
+}

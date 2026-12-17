@@ -264,15 +264,20 @@ pub struct BedrockModel {
     client: Option<aws_sdk_bedrockruntime::Client>,
     /// Turned off for good when the model refuses cache points.
     cache: bool,
+    /// Turned off for good when the model refuses the thinking setting.
+    thinking_fields: bool,
 }
 
 impl BedrockModel {
     pub fn new(rt: &'static Runtime, cfg: &LlmConfig, model: &str, think: bool) -> Self {
-        Self { rt, cfg: cfg.clone(), model: model.to_owned(), think, client: None, cache: true }
+        // Cache points are Claude's and Nova's; other models cache on their own.
+        let cache = model.contains("anthropic.") || model.contains("amazon.nova");
+        Self { rt, cfg: cfg.clone(), model: model.to_owned(), think, client: None, cache, thinking_fields: true }
     }
 
-    fn once(&mut self, system: &str, history: &[Msg], specs: &[Spec], out: &mut dyn FnMut(&str), cancel: &AtomicBool, thinking_off: bool) -> Result<(Reply, (u32, u32))> {
-        let messages = history.iter().map(to_message).collect::<Result<Vec<_>>>()?;
+    fn once(&mut self, system: &str, history: &[Msg], specs: &[Spec], out: &mut dyn FnMut(&str), cancel: &AtomicBool, fields: Option<Document>) -> Result<(Reply, (u32, u32))> {
+        let inline = pictures_in_tool_results(&self.model);
+        let messages = history.iter().map(|m| to_message_for(m, inline)).collect::<Result<Vec<_>>>()?;
         let mut tools = ToolConfiguration::builder();
         for s in specs {
             tools = tools.tools(Tool::ToolSpec(
@@ -307,8 +312,8 @@ impl BedrockModel {
             if cache {
                 req = req.system(SystemContentBlock::CachePoint(cache_point()?));
             }
-            if thinking_off {
-                req = req.additional_model_request_fields(crate::llm::thinking_disabled());
+            if let Some(fields) = fields {
+                req = req.additional_model_request_fields(fields);
             }
             let sent = tokio::time::timeout(Duration::from_secs(45), req.send())
                 .await
@@ -415,20 +420,21 @@ impl Model for BedrockModel {
 
     fn reply(&mut self, system: &str, history: &[Msg], specs: &[Spec], out: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<Reply> {
         let started = Instant::now();
-        let mut thinking_off = !self.think && crate::llm::thinking_can_be_off(&self.model);
-        let mut result = self.once(system, history, specs, out, cancel, thinking_off);
-        // A model that refuses the thinking switch or cache points is asked again without them.
+        let fields = |m: &Self| if m.thinking_fields { thinking_fields(&m.model, m.think) } else { None };
+        let mut result = self.once(system, history, specs, out, cancel, fields(self));
+        // A model that refuses the thinking setting or cache points is asked again without them.
         for _ in 0..2 {
             let Err(e) = &result else { break };
             let msg = format!("{e:#}").to_lowercase();
-            if thinking_off && msg.contains("thinking") {
-                thinking_off = false;
+            if fields(self).is_some() && ["thinking", "reasoning", "additional", "effort"].iter().any(|w| msg.contains(w)) {
+                log::warn!("agent: {} refused the thinking setting, so it is left at the model's default", self.model);
+                self.thinking_fields = false;
             } else if self.cache && msg.contains("cach") {
                 self.cache = false;
             } else {
                 break;
             }
-            result = self.once(system, history, specs, out, cancel, thinking_off);
+            result = self.once(system, history, specs, out, cancel, fields(self));
         }
         let (ok, (input_tokens, output_tokens)) = match &result {
             Ok((_, u)) => (true, *u),
@@ -447,8 +453,40 @@ impl Model for BedrockModel {
     }
 }
 
+/// How much the model thinks, as Bedrock request fields, or `None` for the model's own default.
+/// Off is faster for short errands; on is more careful. Claude Haiku 5.x can switch thinking off,
+/// Claude Sonnet 5.5 can limit it to between tool calls, and OpenAI's models take an effort.
+fn thinking_fields(model: &str, think: bool) -> Option<Document> {
+    let obj = |k: &str, v: Document| Document::Object(HashMap::from([(k.to_owned(), v)]));
+    let text = |v: &str| Document::String(v.to_owned());
+    if model.contains("openai.") {
+        return Some(obj("reasoning", obj("effort", text(if think { "medium" } else { "low" }))));
+    }
+    if think {
+        None
+    } else if crate::llm::thinking_can_be_off(model) {
+        Some(crate::llm::thinking_disabled())
+    } else if model.contains("anthropic.claude-sonnet-5-5") {
+        Some(obj("thinking", obj("type", text("between_tools"))))
+    } else {
+        None
+    }
+}
+
+/// Claude takes a picture inside a tool result; other models (OpenAI's on Bedrock) refuse it
+/// there and take it beside the result instead.
+fn pictures_in_tool_results(model: &str) -> bool {
+    !model.contains("openai.")
+}
+
+#[cfg(test)]
 fn to_message(m: &Msg) -> Result<Message> {
+    to_message_for(m, true)
+}
+
+fn to_message_for(m: &Msg, pictures_inline: bool) -> Result<Message> {
     let mut b = Message::builder().role(if m.user { ConversationRole::User } else { ConversationRole::Assistant });
+    let mut beside: Vec<ContentBlock> = Vec::new();
     for block in &m.blocks {
         b = b.content(match block {
             Block::Text(t) => ContentBlock::Text(if t.trim().is_empty() { "(nothing)".into() } else { t.clone() }),
@@ -461,9 +499,12 @@ fn to_message(m: &Msg) -> Result<Message> {
                     .content(ToolResultContentBlock::Text(if output.text.is_empty() { "(no output)".into() } else { output.text.clone() }))
                     .status(if output.error { ToolResultStatus::Error } else { ToolResultStatus::Success });
                 if let Some(jpeg) = &output.image {
-                    r = r.content(ToolResultContentBlock::Image(
-                        ImageBlock::builder().format(ImageFormat::Jpeg).source(ImageSource::Bytes(Blob::new(jpeg.clone()))).build()?,
-                    ));
+                    let picture = ImageBlock::builder().format(ImageFormat::Jpeg).source(ImageSource::Bytes(Blob::new(jpeg.clone()))).build()?;
+                    if pictures_inline {
+                        r = r.content(ToolResultContentBlock::Image(picture));
+                    } else {
+                        beside.push(ContentBlock::Image(picture));
+                    }
                 }
                 ContentBlock::ToolResult(r.build()?)
             }
@@ -472,6 +513,9 @@ fn to_message(m: &Msg) -> Result<Message> {
             )),
             Block::Redacted(bytes) => ContentBlock::ReasoningContent(ReasoningContentBlock::RedactedContent(Blob::new(bytes.clone()))),
         });
+    }
+    for picture in beside {
+        b = b.content(picture);
     }
     Ok(b.build()?)
 }
@@ -642,6 +686,32 @@ mod tests {
         let tr = r.content()[0].as_tool_result().unwrap();
         assert_eq!(tr.content().len(), 2, "text and the picture");
         assert_eq!(tr.status(), Some(&ToolResultStatus::Error));
+    }
+
+    #[test]
+    fn each_model_gets_the_thinking_setting_it_understands() {
+        let fast = |m: &str| thinking_fields(m, false);
+        assert!(fast("global.anthropic.claude-haiku-5-5").is_some(), "Haiku switches thinking off");
+        let Some(Document::Object(o)) = fast("global.anthropic.claude-sonnet-5-5") else { panic!("Sonnet 5.5") };
+        assert_eq!(o["thinking"], Document::Object(HashMap::from([("type".to_owned(), Document::String("between_tools".into()))])));
+        assert_eq!(thinking_fields("global.anthropic.claude-sonnet-5-5", true), None, "thinking on is the default");
+        let Some(Document::Object(o)) = fast("global.openai.gpt-5.6-terra") else { panic!("Terra") };
+        let Document::Object(r) = &o["reasoning"] else { panic!("reasoning") };
+        assert_eq!(r["effort"], Document::String("low".into()));
+        assert!(thinking_fields("global.openai.gpt-5.6-terra", true).is_some(), "on asks for more effort");
+        assert_eq!(fast("global.anthropic.claude-opus-5-5"), None, "Opus 5.5 can't switch it off");
+        assert_eq!(fast("amazon.nova-pro-v1:0"), None);
+    }
+
+    #[test]
+    fn openai_models_get_pictures_beside_the_tool_result() {
+        let result = Msg { user: true, blocks: vec![Block::ToolResult { id: "t1".into(), output: ToolOutput { text: "seen".into(), image: Some(vec![1, 2, 3]), error: false } }] };
+        assert!(!pictures_in_tool_results("global.openai.gpt-5.6-terra"));
+        let r = to_message_for(&result, false).unwrap();
+        assert_eq!(r.content().len(), 2, "the result, then the picture");
+        assert_eq!(r.content()[0].as_tool_result().unwrap().content().len(), 1);
+        assert!(r.content()[1].is_image());
+        assert!(!BedrockModel::new(Box::leak(Box::new(Runtime::new().unwrap())), &LlmConfig::default(), "global.openai.gpt-5.6-terra", false).cache, "no cache points");
     }
 
     #[test]

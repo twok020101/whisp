@@ -1086,6 +1086,11 @@ impl App {
             .collect()
     }
 
+    fn selected_model_info(&self) -> Option<ModelInfo> {
+        let list = self.visible_models();
+        self.models_state.selected().and_then(|i| list.get(i)).map(|m| (*m).clone())
+    }
+
     fn selected_model(&self) -> Option<String> {
         let list = self.visible_models();
         self.models_state.selected().and_then(|i| list.get(i)).map(|m| m.id.clone())
@@ -1261,8 +1266,22 @@ fn short_brain(label: &str) -> String {
     }
 }
 
+/// `global.anthropic.claude-haiku-5-5` → `claude-haiku-5-5`, `global.openai.gpt-5.6-terra` →
+/// `gpt-5.6-terra`: without the region and the provider, keeping dots inside the name.
 fn short_model(id: &str) -> String {
-    id.rsplit('.').next().unwrap_or(id).to_owned()
+    const REGIONS: [&str; 9] = ["global", "us", "eu", "apac", "in", "us-gov", "jp", "au", "ca"];
+    let mut rest = id;
+    if let Some((head, tail)) = rest.split_once('.') {
+        if REGIONS.contains(&head) {
+            rest = tail;
+        }
+    }
+    if let Some((head, tail)) = rest.split_once('.') {
+        if !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase()) && !tail.is_empty() {
+            rest = tail;
+        }
+    }
+    rest.to_owned()
 }
 
 fn move_sel(state: &mut impl Selectable, len: usize, delta: i64) {

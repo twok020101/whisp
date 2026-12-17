@@ -91,6 +91,21 @@ impl App {
         }
     }
 
+    /// Starts the agent again with the current settings (a new model or thinking setting), if
+    /// it is on. A request it is working on is stopped.
+    pub(super) fn restart_agent(&mut self) {
+        if self.agent_starting || !self.agent_on() {
+            return;
+        }
+        let Some(switch) = self.agent.clone() else { return };
+        switch.stop();
+        self.agent_starting = true;
+        let (cfg, tx) = (self.cfg.clone(), self.tx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(Msg::AgentStarted(switch.start(cfg).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
     pub(super) fn agent_started(&mut self, r: Result<Option<String>, String>) {
         self.agent_starting = false;
         match r {
