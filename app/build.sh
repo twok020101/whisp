@@ -7,9 +7,12 @@
 # macOS permissions across updates), otherwise ad hoc for local testing. WHISP_SIGN_KEYCHAIN
 # names the keychain that holds it, when it isn't in the search list (CI).
 set -euo pipefail
-cd "$(dirname "$0")"
-engine="${1:?path to the whisp binary}"
-out="${2:-../target/app}"
+here="$(cd "$(dirname "$0")" && pwd)"
+# Paths given are read from where the script was called, before it moves to app/.
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+engine="$(abs "${1:?path to the whisp binary}")"
+out="$(abs "${2:-$here/../target/app}")"
+cd "$here"
 version="$(grep -m1 '^version' ../Cargo.toml | cut -d'"' -f2)"
 arch="${ARCH:-$(uname -m)}"
 app="$out/Whisp.app"
