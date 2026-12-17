@@ -59,3 +59,16 @@ pub fn show_alert(title: &str, body: &str) {
             .output();
     });
 }
+
+extern "C" {
+    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
+}
+
+/// This process's physical footprint in bytes (what Activity Monitor shows as Memory).
+pub fn footprint_bytes() -> Option<u64> {
+    // rusage_info_v2: a 16-byte uuid, then u64 fields; ri_phys_footprint is the 8th of them.
+    let mut buf = [0u64; 32];
+    // SAFETY: the buffer is larger than rusage_info_v2 and lives for the call.
+    let r = unsafe { proc_pid_rusage(std::process::id() as i32, 2, buf.as_mut_ptr()) };
+    (r == 0).then_some(buf[9])
+}

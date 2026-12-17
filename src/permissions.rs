@@ -20,6 +20,9 @@ pub struct Permission {
 
 /// The app whisp is running in, as the user knows it.
 pub fn host_app() -> &'static str {
+    if std::env::var_os("WHISP_APP").is_some() {
+        return "Whisp";
+    }
     match std::env::var("TERM_PROGRAM").as_deref() {
         Ok("WarpTerminal") => "Warp",
         Ok("Apple_Terminal") => "Terminal",

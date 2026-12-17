@@ -26,6 +26,7 @@ mod permissions;
 mod platform;
 mod profiles;
 mod roster;
+mod serve;
 mod shortcut;
 #[cfg(test)]
 mod snapshot;
@@ -72,6 +73,10 @@ enum Command {
         /// Don't record calls; dictation only.
         #[arg(long)]
         no_meetings: bool,
+        /// Be the engine behind Whisp.app: answer on a socket in whisp's data folder (the app
+        /// starts this itself).
+        #[arg(long)]
+        serve: bool,
     },
     /// Record a meeting now, until Ctrl+C. Captures Teams audio when Teams is running.
     Meeting {
@@ -276,9 +281,13 @@ fn main() {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
         use std::io::IsTerminal;
-        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false } });
+        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false, serve: false } });
     }
-    if matches!(cli.command, Some(Command::Ui)) {
+    if matches!(cli.command, Some(Command::Run { serve: true, .. })) {
+        let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+        let _ = log::set_boxed_logger(Box::new(serve::Logger { level }));
+        log::set_max_level(level);
+    } else if matches!(cli.command, Some(Command::Ui)) {
         let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
         let _ = log::set_boxed_logger(Box::new(status::UiLogger { level }));
         log::set_max_level(level);
@@ -420,7 +429,13 @@ fn real_main(cli: Cli) -> Result<()> {
             stt.unload();
             result.map(|_| ())
         }
-        Command::Run { no_meetings } => run(cfg, !no_meetings),
+        Command::Run { no_meetings, serve } => {
+            if serve {
+                run_serve(cfg, !no_meetings)
+            } else {
+                run(cfg, !no_meetings)
+            }
+        }
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
@@ -475,6 +490,8 @@ struct Started {
     shortcuts: Arc<shortcut::Shortcuts>,
     manual: Arc<meeting::Manual>,
     agent: Arc<agent::Switch>,
+    /// Dictation key events, for requests that start or stop a dictation (Whisp.app's pill).
+    keys: std::sync::mpsc::Sender<platform::KeyEvent>,
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
@@ -503,6 +520,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let switch = agent.clone();
+    let keys = key_tx.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
         let shortcuts = shortcuts.clone();
@@ -567,7 +585,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
+    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch, keys })
 }
 
 /// Ends the process at once, without running C++ exit-time destructors: the speech model may
@@ -675,6 +693,42 @@ fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `whisp run --serve`: the same work as `run`, driven by Whisp.app over a socket. During the
+/// app's first-run setup the speech models may still be missing; the engine then starts once
+/// they are downloaded.
+fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
+    static STARTED: std::sync::Mutex<Option<Started>> = std::sync::Mutex::new(None);
+    {
+        let cfg = cfg.clone();
+        serve::listen(move || {
+            let cfg = config::live_or(&cfg);
+            let bg = start_background(&cfg, meetings)?;
+            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone() };
+            STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
+            Ok(engine)
+        })?;
+    }
+    let quit = ctrl_c()?;
+    while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
+        if STARTED.lock().ok().and_then(|g| g.as_ref().map(|b| b.quit.load(Ordering::Relaxed))).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = std::fs::remove_file(serve::socket_path());
+    if let Some(bg) = STARTED.lock().ok().and_then(|mut g| g.take()) {
+        bg.quit.store(true, Ordering::Relaxed);
+        if let Some(Err(e)) = bg.manual.finish() {
+            log::error!("meeting not saved: {e:#}");
+        }
+        finish_watcher();
+        bg.agent.stop();
+        bg.stt.unload();
+    }
+    crate::stt::unload_all();
+    Ok(())
 }
 
 fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: bool) -> Result<()> {
