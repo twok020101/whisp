@@ -81,6 +81,12 @@ sender or subject. Summarise what you did read and say how far you got.
 3. A `ui` plan for anything else. Read the window once with `look` if you do not know it, then send ONE plan with \
 every step; steps wait for their element, so a plan can press something and carry on with what appears.
 {shots}
+- When the user names an app (\"in Outlook\", \"on Teams\"), use that app and no other. When they do not \
+(\"my email\", \"my calendar\", \"message Asha\", \"play music\"), use the one they actually use: a saved \
+preference first, then an app that is open now (see the context line), and only then the one that came with \
+the Mac. Apple's Mail or Calendar with no accounts answers \"nothing\" to everything: an empty or zero answer \
+from an app that is not open is a sign you picked the wrong one, so check the app that is open before you \
+answer. Once you know which app they use for something, save it with `memory` as a preference.
 - Prefer an installed app over a website. A web app that is installed as its own app is opened by name, but its \
 window belongs to the browser: for `ui`, `look` and AppleScript use the browser's name and find the window by its \
 title.

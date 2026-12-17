@@ -117,7 +117,9 @@ impl Core {
         let front = self.tools.screen.frontmost().unwrap_or_else(|_| "unknown".into());
         let tasks = self.tools.tasks.running();
         let tasks = if tasks.is_empty() { "none".to_owned() } else { shell::clip(&tasks.join(", "), 300) };
-        format!("<context>Now: {now}. App in front: {front}. Background tasks: {tasks}</context>\n")
+        let open = open_apps();
+        let open = if open.is_empty() { String::new() } else { format!(" Apps open now: {}.", shell::clip(&open.join(", "), 400)) };
+        format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}</context>\n")
     }
 
     /// Runs one request through the brain. Falls back from Claude Code to Bedrock once when
@@ -271,6 +273,32 @@ fn overlay_on() -> bool {
 /// Turns audio into text with the dictation settings (language, words, replacements).
 /// Only your voice is kept (as in dictation), and sounds Whisper writes down that are not
 /// words ("*sad*", "[Music]", "Uh...") come back as nothing.
+/// The apps with a window or a Dock icon right now: what the user is actually working in, which
+/// says more about "my email" than what happens to be installed.
+fn open_apps() -> Vec<String> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let never = AtomicBool::new(false);
+    match shell::run_program("/usr/bin/lsappinfo", &["visibleProcessList"], Duration::from_secs(2), &never) {
+        Ok(out) if out.code == Some(0) => visible_names(&out.text),
+        _ => Vec::new(),
+    }
+}
+
+/// The names in `lsappinfo visibleProcessList` ("ASN:0x0-0x1c01c-"Google_Chrome": …"): quoted,
+/// with underscores for spaces.
+fn visible_names(list: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in list.split('"').skip(1).step_by(2) {
+        let name = name.replace('_', " ").trim().to_owned();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
     hear_as(cfg, stt, audio, true, false)
 }
@@ -1919,6 +1947,13 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_apps_are_read_from_the_visible_list() {
+        let list = "ASN:0x0-0x1c01c-\"Finder\": ASN:0x0-0x2b02b-\"Microsoft_Outlook\": ASN:0x0-0x3c03c-\"Google_Chrome\": ASN:0x0-0x2b02b-\"Microsoft_Outlook\": ";
+        assert_eq!(visible_names(list), ["Finder", "Microsoft Outlook", "Google Chrome"]);
+        assert!(visible_names("").is_empty());
+    }
 
     #[test]
     fn sounds_whisper_writes_are_not_requests() {
