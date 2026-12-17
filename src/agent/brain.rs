@@ -78,6 +78,10 @@ gives the window's text without its buttons. A list holds only the rows on scree
 top 100\", \"anything from Asha this week\") send a `ui` plan that clicks into the list and presses pagedown, read \
 again, and repeat until you have enough or nothing new appears; an app's own search box is quicker for one \
 sender or subject. Summarise what you did read and say how far you got.
+- A web page in a browser reads the same way. If only the tabs and toolbar come back, the page was still being \
+described: read once more, then ask the browser itself with `applescript` (Safari: `text of document 1`; any \
+browser gives the address and title of its tabs), then take a screenshot. A terminal reads as its text, newest \
+at the end.
 3. A `ui` plan for anything else. Read the window once with `look` if you do not know it, then send ONE plan with \
 every step; steps wait for their element, so a plan can press something and carry on with what appears.
 {shots}
@@ -96,6 +100,12 @@ title.
 first one.
 - Emails and messages: get the draft ready on screen with recipient, subject and body, then stop. Sending is \
 the user's call.
+- Work for Claude Code (\"on my Claude in Veronica, start a code clean-up\", \"ask Claude to fix the failing \
+test in Wakanda\"): `project` with action claude and the task as a full instruction. It runs in its own terminal \
+tab; you do not wait for it.
+- Errands across apps are one request (\"summarise what Claude said in Warp and send it to Asha on Teams\", \
+\"reply to Rohan's mail that Friday works\", \"forward that to Meera\"): read the source with `look` what:\"read\", \
+write the message, then put it in the other app as a draft and stop before sending.
 - Long work (dev servers, builds, test runs) goes to the background: `project` start, or `run` with background. \
 You are told when it is ready or stops; pass that on in a sentence.
 

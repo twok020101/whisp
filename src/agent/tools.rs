@@ -147,10 +147,11 @@ impl Toolbox {
             },
             Spec {
                 name: "project",
-                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task. Names are matched loosely, as heard.",
+                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task; claude: open a new terminal tab in the project and start Claude Code there on `task` (\"on my Claude in Veronica, start a code clean-up\"), where the user can watch it and take over. Names are matched loosely, as heard.",
                 schema: json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["find","list","start","stop"]},
+                    "action":{"type":"string","enum":["find","list","start","stop","claude"]},
                     "name":{"type":"string"},
+                    "task":{"type":"string","description":"For claude: what Claude Code should do, as a clear instruction in the user's words."},
                     "command":{"type":"string","description":"For start: run this instead of the detected dev command."}},
                     "required":["action"]}),
             },
@@ -418,6 +419,38 @@ impl Toolbox {
         }
     }
 
+    /// Opens a terminal tab in `dir` and runs `command` there, in Warp when it is installed and
+    /// in Terminal otherwise. Returns the terminal's name.
+    fn claude_tab(&self, dir: &std::path::Path, command: &str) -> Result<&'static str> {
+        if !cfg!(target_os = "macos") {
+            bail!("opening a terminal tab needs macOS");
+        }
+        let never = AtomicBool::new(false);
+        let has_warp = self.apps.read().map(|a| a.find("Warp").iter().any(|app| app.name.eq_ignore_ascii_case("Warp"))).unwrap_or(false);
+        if has_warp {
+            let opened = shell::run_program("/usr/bin/open", &[&warp_tab_url(dir)], Duration::from_secs(10), &never)?;
+            if opened.code != Some(0) {
+                bail!("Warp did not open a tab: {}", opened.text);
+            }
+            self.screen.activate("Warp")?;
+            // The new tab's shell needs a moment before it takes typing.
+            std::thread::sleep(Duration::from_millis(1_500));
+            if !self.screen.frontmost().map(|f| f.eq_ignore_ascii_case("Warp")).unwrap_or(false) {
+                bail!("Warp opened a tab in {} but is not in front, so nothing was typed. The command to run there: {command}", dir.display());
+            }
+            self.screen.type_text(command)?;
+            self.screen.keys("return")?;
+            return Ok("Warp");
+        }
+        let line = format!("cd {} && {command}", sh_quote(&dir.to_string_lossy()));
+        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", line.replace('\\', "\\\\").replace('"', "\\\""));
+        let ran = shell::run_program("/usr/bin/osascript", &["-e", &script], Duration::from_secs(15), &never)?;
+        if ran.code != Some(0) {
+            bail!("Terminal did not take the command: {}", ran.text);
+        }
+        Ok("Terminal")
+    }
+
     fn task(&self, input: &Value) -> Result<ToolOutput> {
         match text(input, "action")?.as_str() {
             "list" => Ok(ToolOutput::ok(self.tasks.list())),
@@ -486,7 +519,18 @@ impl Toolbox {
                 let said = self.tasks.start(&first.name, &command, Some(&first.path), Duration::from_secs(6))?;
                 Ok(ToolOutput::ok(format!("ran `{command}` in {}\n{said}", first.path.display())))
             }
-            other => bail!("project action \"{other}\" is not find, list, start or stop"),
+            "claude" => {
+                let task = text(input, "task")?;
+                let command = claude_command(&task);
+                self.allow(self.policy.shell(&command))?;
+                self.front.acting(&format!("Starting Claude Code in {}", first.name));
+                let terminal = self.claude_tab(&first.path, &command)?;
+                Ok(ToolOutput::ok(format!(
+                    "Claude Code is starting on that in a new {terminal} tab in {}. It works there on its own and asks the user in that tab when it needs something. To tell them later how it went, read the tab with look what:\"read\" (app {terminal}).",
+                    first.path.display()
+                )))
+            }
+            other => bail!("project action \"{other}\" is not find, list, start, stop or claude"),
         }
     }
 
@@ -524,6 +568,28 @@ impl Toolbox {
         let _ = std::fs::remove_file(&file);
         Ok(ToolOutput { text: "the screen right now".into(), image: Some(bytes), error: false })
     }
+}
+
+/// One shell word, whatever it holds.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Claude Code started on a task, as typed into a shell. One line: a line break would run it early.
+fn claude_command(task: &str) -> String {
+    format!("claude {}", sh_quote(&task.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// Warp's own link for "new tab in this folder".
+fn warp_tab_url(dir: &std::path::Path) -> String {
+    let mut path = String::new();
+    for b in dir.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => path.push(b as char),
+            other => path.push_str(&format!("%{other:02X}")),
+        }
+    }
+    format!("warp://action/new_tab?path={path}")
 }
 
 fn text(input: &Value, key: &str) -> Result<String> {
@@ -670,6 +736,12 @@ mod tests {
         let watch = b.tools.call("watch", &json!({"name":"w","command":"git push","until":"succeeds"}));
         assert!(watch.error && watch.text.contains("may only check"), "{watch:?}");
         std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn claude_code_is_started_as_one_quoted_line() {
+        assert_eq!(claude_command("clean up the code,\n don't touch tests"), "claude 'clean up the code, don'\\''t touch tests'");
+        assert_eq!(warp_tab_url(std::path::Path::new("/Users/me/My Projects/veronica")), "warp://action/new_tab?path=/Users/me/My%20Projects/veronica");
     }
 
     #[test]

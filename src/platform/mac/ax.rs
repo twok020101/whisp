@@ -38,7 +38,11 @@ const MAX_WINDOWS: usize = 4;
 const AX_TIMEOUT_S: f32 = 1.0;
 /// A window with fewer elements than this may be a web view that is still building its tree.
 const THIN_TREE: usize = 40;
-const TREE_WAIT: Duration = Duration::from_millis(1_200);
+const TREE_WAIT: Duration = Duration::from_millis(2_400);
+/// How much of a text area (a terminal, an editor, a draft) is kept, from its end.
+const TEXT_AREA_CHARS: usize = 8_000;
+/// Roles that carry content. A window with none of them has only its frame to show so far.
+const CONTENT_ROLES: [&str; 6] = ["WebArea", "StaticText", "TextArea", "Cell", "Row", "Heading"];
 const TREE_POLL: Duration = Duration::from_millis(300);
 /// Text longer than this is pasted instead of typed.
 const PASTE_OVER: usize = 300;
@@ -55,6 +59,8 @@ unsafe impl Send for Held {}
 #[derive(Default)]
 pub struct MacScreen {
     latest: Mutex<HashMap<String, Held>>,
+    /// Apps already asked to build their accessibility tree (by process id).
+    woken: Mutex<std::collections::HashSet<i32>>,
 }
 
 impl Screen for MacScreen {
@@ -133,8 +139,15 @@ impl Screen for MacScreen {
         }
         // Web-based apps (Teams, Slack, anything Electron) build their tree only once asked, and
         // take a moment: the first look after `enable_tree` sees an empty page.
+        // A browser shows its tabs and toolbar at once and the page a moment later, so a window
+        // with no content at all is waited for too, once per app.
+        let frame_only = |nodes: &[Node]| !nodes.iter().any(|n| CONTENT_ROLES.contains(&n.role.as_str()));
+        let first_look = self.woken.lock().unwrap().insert(pid);
         let mut waited = Duration::ZERO;
-        while scope == Scope::Window && walk.nodes.len() < THIN_TREE && waited < TREE_WAIT {
+        while scope == Scope::Window
+            && (walk.nodes.len() < THIN_TREE || (first_look && frame_only(&walk.nodes)))
+            && waited < TREE_WAIT
+        {
             std::thread::sleep(TREE_POLL);
             waited += TREE_POLL;
             let mut again = Walk::new();
@@ -235,7 +248,14 @@ impl Walk {
         let text = |i: usize| get(i).as_ref().and_then(value_text).unwrap_or_default();
         let role = text(0);
         let title = Some(text(1)).filter(|t| !t.trim().is_empty()).unwrap_or_else(|| text(2));
-        let value: String = text(3).chars().take(300).collect();
+        let value = text(3);
+        let value: String = if role == "AXTextArea" {
+            // A terminal or an editor is one long text: the end is where the news is.
+            let skip = value.chars().count().saturating_sub(TEXT_AREA_CHARS);
+            value.chars().skip(skip).collect()
+        } else {
+            value.chars().take(300).collect()
+        };
         let ident = Some(text(4)).filter(|t| !t.is_empty()).unwrap_or_else(|| text(5));
         let kids = element_list(get(6));
         self.nodes.push(Node {

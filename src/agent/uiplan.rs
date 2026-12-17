@@ -474,6 +474,17 @@ pub fn read(nodes: &[Node], only: &Find, max_chars: usize) -> String {
             continue;
         }
         let mut text = clip(&n.title, READ_LINE);
+        if n.role == "TextArea" && n.value.chars().count() > READ_LINE {
+            // A terminal, an editor, a long draft: its text is the content, line breaks and all.
+            let body = n.value.trim();
+            if used + body.len() <= max_chars {
+                used += body.len() + 1;
+                out.push(if text.is_empty() { body.to_owned() } else { format!("{text}:\n{body}") });
+            } else {
+                skipped += 1;
+            }
+            continue;
+        }
         let value = clip(&n.value, READ_LINE);
         if !value.is_empty() && !text.contains(&value) {
             text = if text.is_empty() || value.contains(&text) {
@@ -778,6 +789,14 @@ mod tests {
         let stop = AtomicBool::new(true);
         let report = run(&screen, &policy(), "X", &plan, &yes, &stop);
         assert!(!report.done && report.text.contains("stopped by the user"));
+    }
+
+    #[test]
+    fn a_terminal_reads_whole_with_its_lines() {
+        let screen: String = (0..200).map(|i| format!("line {i} of the build output\n")).collect();
+        let nodes = vec![node(0, "Window", "veronica"), Node { depth: 1, role: "TextArea".into(), value: screen.clone(), ..Node::default() }];
+        let text = read(&nodes, &Find::default(), 24_000);
+        assert!(text.contains("line 0 of the build output\nline 1 of") && text.ends_with("line 199 of the build output"), "{}", &text[..80]);
     }
 
     #[test]
