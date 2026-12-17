@@ -39,6 +39,7 @@ pub async fn fetch(dir: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
+    drop_stale_parts(dir);
     let client = reqwest::Client::builder().user_agent("whisp").build()?;
     for name in PLAIN {
         let dest = dir.join(name);
@@ -102,14 +103,39 @@ pub async fn fetch_metallib(dest: &Path, progress: &(dyn Fn(&str) + Sync)) -> Re
 fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     let part = part_path(dest);
     std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, dest)?;
-    Ok(())
+    finish(&part, dest)
 }
 
+/// Each process writes its own partial file, so two whisps fetching at once (the app's engine
+/// and a terminal) never write into or rename away each other's.
 fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
+    name.push(format!(".{}.part", std::process::id()));
     dest.with_file_name(name)
+}
+
+/// Partial files left by a download that stopped (nothing has written to them for 10 minutes).
+fn drop_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let stale = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 600));
+        if stale && e.file_name().to_string_lossy().ends_with(".part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Moves a finished partial file into place. If another whisp put the same file there first,
+/// that copy is kept and ours is dropped.
+fn finish(part: &Path, dest: &Path) -> Result<()> {
+    match std::fs::rename(part, dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.exists() => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("moving {} into place", dest.display())),
+    }
 }
 
 async fn get_range(client: &reqwest::Client, url: &str, start: u64, end: u64) -> Result<reqwest::Response> {
@@ -164,8 +190,7 @@ async fn fetch_subset(client: &reqwest::Client, url: &str, dest: &Path, keep: fn
         bail!("wrote {size} bytes, expected {}", plan.out_len);
     }
     drop(file);
-    std::fs::rename(&part, dest)?;
-    Ok(())
+    finish(&part, dest)
 }
 
 /// One tensor to copy: where it is in the source data, and how it is stored on our side.
@@ -335,6 +360,24 @@ pub fn f32_to_f16(v: f32) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_another_whisp_finished_first_is_kept() {
+        let dir = std::env::temp_dir().join(format!("whisp-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("t3.safetensors");
+        std::fs::write(&dest, b"theirs").unwrap();
+        // Our partial file was never written (or was moved away): the copy in place counts.
+        super::finish(&super::part_path(&dest), &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        let part = super::part_path(&dest);
+        std::fs::write(&part, b"ours").unwrap();
+        super::finish(&part, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ours");
+        assert!(!part.exists());
+        assert!(super::finish(&dir.join("x.part"), &dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
     use crate::voice::torch_pt::f16_to_f32;
 
