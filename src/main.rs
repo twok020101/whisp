@@ -601,7 +601,8 @@ fn doctor(cfg: &Config) -> Result<()> {
             Some(false) => "✗",
             None => "?",
         };
-        println!("{mark} {} ({}) for {}", p.name.to_lowercase(), p.why, permissions::host_app());
+        let note = if p.allowed.is_none() { ", not asked yet: whisp asks when it starts" } else { "" };
+        println!("{mark} {} ({}) for {}{note}", p.name.to_lowercase(), p.why, permissions::host_app());
     }
     Ok(())
 }

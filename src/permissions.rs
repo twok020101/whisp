@@ -121,12 +121,13 @@ pub fn ask_on_start() {
             drop(mic);
         }
     }
-    // Meeting recordings hear the other people through the Mac's sound. When macOS can say
-    // whether that is allowed, ask only if it isn't; otherwise starting a tap once is the ask.
+    // Meeting recordings hear the other people through the Mac's sound. Until it is allowed,
+    // ask every start (macOS shows nothing once it has been answered). A terminal app may not
+    // get that prompt, so on the first run, or when the ask can't be made, starting a tap is
+    // the ask too.
     let audio = platform::system_audio_allowed();
-    let wants_audio = audio != Some(true) && (audio.is_some() || first);
     // `ask_system_audio` must run first: it is the ask; the tap is the fallback.
-    if wants_audio && (!platform::ask_system_audio() || first) {
+    if audio != Some(true) && (!platform::ask_system_audio() || first) {
         if let Ok(tap) = platform::AppAudioTap::start_all() {
             std::thread::sleep(Duration::from_secs(1));
             drop(tap);
