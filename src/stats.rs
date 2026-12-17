@@ -84,24 +84,17 @@ pub fn load() -> Vec<Event> {
         .unwrap_or_default()
 }
 
-/// Price per million tokens for a model: the config's entry if any (matched by substring of
-/// the model ID), else Anthropic's list price for known Claude models. Bedrock may differ.
+/// Price per million tokens for a model: your `[prices]` entry if any (the exact ID, else the
+/// longest entry contained in it), else LiteLLM's price list as ccusage reads it (see prices.rs).
+/// The flag says the price came from your settings.
 pub fn price_for(model: &str, configured: &BTreeMap<String, Price>) -> Option<(Price, bool)> {
+    if let Some(p) = configured.get(model) {
+        return Some((p.clone(), true));
+    }
     if let Some((_, p)) = configured.iter().filter(|(k, _)| model.contains(k.as_str())).max_by_key(|(k, _)| k.len()) {
         return Some((p.clone(), true));
     }
-    const LIST: &[(&str, f64, f64)] = &[
-        ("claude-haiku-5-5", 0.10, 0.50),
-        ("claude-sonnet-5-5", 2.0, 10.0),
-        ("claude-opus-5-5", 4.0, 20.0),
-        ("claude-sonnet-5", 2.0, 10.0),
-        ("claude-haiku-4-5", 1.0, 5.0),
-        ("claude-sonnet-4-6", 3.0, 15.0),
-    ];
-    LIST.iter()
-        .filter(|(k, _, _)| model.contains(k))
-        .max_by_key(|(k, _, _)| k.len())
-        .map(|(_, i, o)| (Price { input: *i, output: *o }, false))
+    crate::prices::lookup(model, &crate::prices::table()).map(|(input, output)| (Price { input, output }, false))
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]

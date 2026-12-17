@@ -325,7 +325,11 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             Value::Array(
                 llm.list_models()?
                     .into_iter()
-                    .map(|m| json!({"id": m.id, "name": m.name, "provider": m.provider, "kind": m.kind}))
+                    .map(|m| {
+                        // USD per million tokens, as the cost estimates count it (ccusage's method).
+                        let price = crate::stats::price_for(&m.id, &c.prices).map(|(p, _)| [p.input, p.output]);
+                        json!({"id": m.id, "name": m.name, "provider": m.provider, "kind": m.kind, "price": price})
+                    })
                     .collect(),
             )
         }
@@ -429,6 +433,13 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             let saved = config::save_setting_item(None, section, key, toml_item(value)?)?;
             // Read it back, so a bad value is refused here rather than at the next start.
             let fresh = Config::load(Some(&saved)).context("the setting was saved but the file no longer reads")?;
+            config::set_live(Arc::new(fresh));
+            json!({"saved": saved})
+        }
+        // Takes a setting out of the file, so its default applies again (or a price is dropped).
+        "unset" => {
+            let saved = config::remove_setting(None, str_arg(req, "section")?, str_arg(req, "key")?)?;
+            let fresh = Config::load(Some(&saved)).context("the setting was removed but the file no longer reads")?;
             config::set_live(Arc::new(fresh));
             json!({"saved": saved})
         }

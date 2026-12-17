@@ -5,7 +5,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var m: AppModel
     @State private var section = "General"
-    private let sections = ["General", "Shortcuts", "Dictation", "Meetings", "Agent", "Models", "Privacy & data", "Updates"]
+    private let sections = ["General", "Shortcuts", "Dictation", "Meetings", "Agent", "Models", "Privacy & data", "Advanced", "Updates"]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -32,7 +32,20 @@ struct SettingsView: View {
 
     @ViewBuilder private var page: some View {
         switch section {
-        case "General":
+        case "General": general
+        case "Shortcuts": shortcuts
+        case "Dictation": dictation
+        case "Meetings": meetings
+        case "Agent": agent
+        case "Models": models
+        case "Privacy & data": privacy
+        case "Advanced": advanced
+        default: updates
+        }
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 20) {
             Group_ {
                 Row("Open at login", "whisp starts in the menu bar when you log in") {
                     Toggle("", isOn: Binding(get: { m.launchAtLogin }, set: { m.launchAtLogin = $0 })).labelsHidden()
@@ -42,83 +55,134 @@ struct SettingsView: View {
                         selection: Binding(get: { Dock.mode }, set: { UserDefaults.standard.set($0, forKey: "dockIcon"); Dock.apply(windowOpen: true); m.objectWillChange.send() }))
                 }
                 Row("Pill while dictating", "The floating pill with your words as you speak") {
-                    flag("dictation", "overlay")
+                    FlagSetting(section: "dictation", key: "overlay", fallback: true)
                 }
                 Row("Captions during calls", "Hidden on their own while you share your screen") {
-                    flag("meeting", "captions")
+                    FlagSetting(section: "meeting", key: "captions", fallback: true)
                 }
             }
             memory
-        case "Shortcuts":
+        }
+    }
+
+    private var shortcuts: some View {
+        VStack(alignment: .leading, spacing: 20) {
             Group_ {
-                Row("Dictate", "Hold, speak, let go to paste. Tap for hands-free.") { keyPicker("dictation", "hotkey") }
-                Row("Ask whisp", "Or say “wisp”") { keyPicker("agent", "hotkey") }
-                Row("Start or stop meeting notes", "Teams calls start on their own") {
-                    TextField("", text: text("meeting", "hotkey")).textFieldStyle(.roundedBorder).frame(width: 140).font(Night.font(12))
+                Row("Dictate", "Hold, speak, let go to paste. Tap for hands-free.") {
+                    ChoiceSetting(section: "dictation", key: "hotkey", options: keyOptions, width: 130)
+                }
+                Row("Ask whisp", "Or say “wisp”") {
+                    ChoiceSetting(section: "agent", key: "hotkey", options: keyOptions, width: 130, agent: true)
+                }
+                Row("Start or stop meeting notes", "A key combination such as ctrl+option+m. Teams calls start on their own.") {
+                    CommitField(section: "meeting", key: "hotkey", width: 140, placeholder: "ctrl+option+m")
                 }
             }
-            note("Shortcuts take effect after the engine restarts. whisp asks for Input Monitoring the first time.")
-        case "Dictation":
+            note("A combination such as ctrl+option+d works for every shortcut; type it in the file or the terminal's Shortcuts tab. whisp asks for Input Monitoring the first time.")
+        }
+    }
+
+    private var dictation: some View {
+        VStack(alignment: .leading, spacing: 20) {
             Group_ {
-                Row("Language", "Dictation is English unless you change it") {
-                    Picker("", selection: text("dictation", "language")) {
-                        Text("English").tag("en"); Text("Hindi").tag("hi"); Text("Detect").tag("auto")
-                    }.labelsHidden().frame(width: 140)
+                Row("Language", "What you speak while dictating") {
+                    ChoiceSetting(section: "dictation", key: "language", options: languages)
                 }
-                Row("Tidy with the model", "Fixes punctuation and filler words with your organization's model") { flag("dictation", "cleanup") }
-                Row("Only my voice", "Drops voices behind you (uses your voiceprint)") { flag("dictation", "only_my_voice") }
-                Row("Sounds", "A soft tick when the mic opens and closes") { flag("dictation", "sounds") }
-                Row("Hands-free stops after", "Seconds of silence") {
-                    Stepper(value: number("dictation", "auto_stop_seconds", 2), in: 0.5...10, step: 0.5) {
-                        Text(String(format: "%.1f s", (m.setting("dictation", "auto_stop_seconds") as? Double) ?? 2)).font(Night.font(12)).foregroundStyle(Night.innerTitle)
-                    }
+                Row("Tidy with the model", "Fixes punctuation and filler words with your organization's model") {
+                    FlagSetting(section: "dictation", key: "cleanup", fallback: true)
+                }
+                Row("Words as you speak", "Shows the words in the pill while you talk (re-reads the last seconds about once a second)") {
+                    FlagSetting(section: "dictation", key: "live_preview", fallback: true)
+                }
+                Row("Sounds", "A soft tick when the mic opens and closes") {
+                    FlagSetting(section: "dictation", key: "sounds", fallback: true)
+                }
+                Row("Hands-free stops after", "Seconds of silence once you've said something. 0 waits for the key.") {
+                    NumberSetting(section: "dictation", key: "auto_stop_seconds", range: 0...10, step: 0.5, fallback: 2, unit: "s", whole: false)
                 }
             }
-        case "Meetings":
             Group_ {
-                Row("Record Teams calls", "Starts when a call starts, writes notes when it ends") { flag("meeting", "auto_record") }
+                Row("Only my voice", "Drops voices behind you and background noise (uses your voiceprint once learnt)") {
+                    FlagSetting(section: "dictation", key: "only_my_voice", fallback: true)
+                }
+                Row("Background voices", "How much quieter than you a voice must be to be dropped") {
+                    let opts: [(Double, String)] = [(8, "Strict"), (12, "Normal"), (18, "Gentle")]
+                    let cur = (m.setting("dictation", "background_db") as? NSNumber)?.doubleValue ?? 12
+                    Seg(options: opts.contains { $0.0 == cur } ? opts : opts + [(cur, "\(Int(cur)) dB")],
+                        selection: Binding(get: { cur }, set: { m.set("dictation", "background_db", $0) }))
+                }
+            }
+            Group_ {
+                Row("Dictionary", "Names, terms and “heard → written” fixes") {
+                    Button("Open Dictionary") { m.screen = .dictionary }.buttonStyle(GhostButton())
+                }
+            }
+        }
+    }
+
+    private var meetings: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Group_ {
+                Row("Record calls", "Starts when a call starts, writes notes when it ends") {
+                    FlagSetting(section: "meeting", key: "auto_record", fallback: true)
+                }
+                Row("Calling apps", "Bundle IDs (or their start) of the apps to watch") {
+                    ListSetting(section: "meeting", key: "apps", placeholder: "Add an app, e.g. us.zoom.xos")
+                }
+                Row("Language", "Detect works per turn for English and Hindi calls") {
+                    ChoiceSetting(section: "meeting", key: "language", options: [("auto", "Detect"), ("en", "English"), ("hi", "Hindi")])
+                }
+                Row("Ends after", "Seconds the app must stay off the mic") {
+                    NumberSetting(section: "meeting", key: "end_after_seconds", range: 5...300, step: 5, fallback: 20, unit: "s")
+                }
+                Row("Transcribe every", "Seconds of call audio at a time while it runs") {
+                    NumberSetting(section: "meeting", key: "chunk_seconds", range: 5...60, step: 1, fallback: 15, unit: "s")
+                }
+                Row("Notes folder", "") { FolderSetting(section: "meeting", key: "notes_dir") }
+            }
+            Group_ {
                 Row("Your name", "How you appear in notes, and the name alerts listen for") {
-                    TextField("", text: text("meeting", "my_name")).textFieldStyle(.roundedBorder).frame(width: 180).font(Night.font(12))
+                    CommitField(section: "meeting", key: "my_name", width: 180)
                 }
-                Row("Alert when my name comes up", "With a catch-up of what was said") { flag("meeting", "alert_on_name") }
-                Row("Tell speakers apart", "Names from Teams captions and voiceprints") { flag("meeting", "speakers") }
-                Row("Notes folder", ((m.setting("meeting", "notes_dir") as? String) ?? "").replacingOccurrences(of: NSHomeDirectory(), with: "~")) {
-                    Button("Choose…") { chooseFolder() }.buttonStyle(GhostButton())
+                Row("Also heard as", "Nicknames, and how Whisper writes your name") {
+                    ListSetting(section: "meeting", key: "name_heard_as", placeholder: "Add a spelling")
+                }
+                Row("Alert when my name comes up", "With a catch-up of what was said") {
+                    FlagSetting(section: "meeting", key: "alert_on_name", fallback: true)
+                }
+                Row("Catch-up covers", "Minutes before your name was said") {
+                    NumberSetting(section: "meeting", key: "catch_up_minutes", range: 1...30, fallback: 5, unit: "min")
+                }
+                Row("Tell speakers apart", "Names from Teams captions and voiceprints") {
+                    FlagSetting(section: "meeting", key: "speakers", fallback: true)
+                }
+                Row("Live captions", "A small panel with what's being said") {
+                    FlagSetting(section: "meeting", key: "captions", fallback: true)
                 }
             }
-        case "Agent":
+        }
+    }
+
+    private var agent: some View {
+        VStack(alignment: .leading, spacing: 20) {
             Group_ {
                 Row("Agent", "Acts on your Mac when you ask") {
                     Toggle("", isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })).labelsHidden()
                 }
-                Row("Wake word", "Say “wisp” instead of holding the key") { flag("agent", "wake_word") }
-                Row("Talk back", "Answers out loud") { flag("agent", "speak") }
-                Row("Ask before", "What it checks with you first") {
-                    Picker("", selection: text("agent", "confirm")) {
-                        Text("Risky things").tag("risky"); Text("Every change").tag("all"); Text("Nothing").tag("never")
-                    }.labelsHidden().frame(width: 150)
-                }
                 Row("Brain", "Bedrock, or Claude Code when it's signed in") {
-                    Picker("", selection: text("agent", "brain")) {
-                        Text("Automatic").tag("auto"); Text("Bedrock").tag("bedrock"); Text("Claude Code").tag("claude-code")
-                    }.labelsHidden().frame(width: 150)
+                    ChoiceSetting(section: "agent", key: "brain", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code")], agent: true)
                 }
-                Row("Quiet in calls", "Only acts on clear requests while you're unmuted") { flag("agent", "quiet_in_calls") }
-            }
-            Group_ {
                 Row("Model", m.llmModelsError ?? "What it thinks with") {
-                    Menu {
-                        ForEach(m.llmModels) { model in
-                            Button { m.setAgentModel(model) } label: {
-                                if model.id == m.agentModelID { Label(model.name, systemImage: "checkmark") } else { Text(model.name) }
-                            }
-                        }
-                    } label: {
-                        Text(m.llmModels.first { $0.id == m.agentModelID }?.name ?? (m.agentModelID.isEmpty ? "Choose…" : m.agentModelID))
-                            .font(Night.font(11)).lineLimit(1)
-                    }
-                    .menuStyle(.borderlessButton).fixedSize()
-                    .onAppear { if m.llmModels.isEmpty { m.refreshLLMModels() } }
+                    ModelChooser(current: m.agentModelID) { m.setAgentModel($0) }
+                }
+                Row("Claude Code model", "When the brain is Claude Code: haiku, sonnet, opus or a full name") {
+                    CommitField(section: "agent", key: "claude_code_model", width: 160, agent: true)
+                }
+                Row("Your Claude Code settings", "Start Claude Code with your hooks and plugins. Slower; only if it needs them to reach its model.") {
+                    FlagSetting(section: "agent", key: "claude_code_user_settings", agent: true)
+                }
+                Row("Thinking", "Slower, more careful. Off is faster.") {
+                    FlagSetting(section: "agent", key: "think", agent: true)
                 }
                 Row("See the screen", "When an app can't be read as text, a screenshot goes to your model (Bedrock or Claude Code). Needs Screen Recording for Whisp.") {
                     Toggle("", isOn: Binding(get: { (m.setting("agent", "screenshots") as? Bool) ?? true }, set: { on in
@@ -127,8 +191,33 @@ struct SettingsView: View {
                         m.setAgentSetting("screenshots", on)
                     })).labelsHidden()
                 }
-                Row("Thinking", "Slower, more careful. Off is faster.") {
-                    Toggle("", isOn: Binding(get: { (m.setting("agent", "think") as? Bool) ?? false }, set: { m.setAgentSetting("think", $0) })).labelsHidden()
+            }
+            Group_ {
+                Row("Wake word", "Say “wisp” instead of holding the key") {
+                    FlagSetting(section: "agent", key: "wake_word", fallback: true, agent: true)
+                }
+                Row("Wake words", "What it sounds like, as plain words") {
+                    ListSetting(section: "agent", key: "wake_words", placeholder: "Add a word", agent: true)
+                }
+                Row("Wake word microphone", "The built-in one keeps AirPods in music quality") {
+                    ChoiceSetting(section: "agent", key: "wake_mic", options: micOptions, width: 190, agent: true)
+                }
+                Row("Keep listening after", "Seconds to wait for a reply without the key. 0 turns it off.") {
+                    NumberSetting(section: "agent", key: "follow_up_seconds", range: 0...30, step: 1, fallback: 6, unit: "s", whole: false, agent: true)
+                }
+                Row("Ask before", "What it checks with you first") {
+                    ChoiceSetting(section: "agent", key: "confirm", options: [("risky", "Risky things"), ("all", "Every change"), ("never", "Nothing")], agent: true)
+                }
+                Row("Quiet in calls", "Answers in the overlay only during a call") {
+                    FlagSetting(section: "agent", key: "quiet_in_calls", fallback: true, agent: true)
+                }
+                Row("Forget after", "Idle minutes before the conversation starts fresh") {
+                    NumberSetting(section: "agent", key: "idle_minutes", range: 1...120, fallback: 10, unit: "min", agent: true)
+                }
+            }
+            Group_ {
+                Row("Talk back", "Answers out loud") {
+                    FlagSetting(section: "agent", key: "speak", fallback: true, agent: true)
                 }
                 Row("Voice", voiceDetail) {
                     Seg(options: [("natural", "Natural"), ("system", "macOS")],
@@ -139,10 +228,68 @@ struct SettingsView: View {
                         Button("Download") { m.downloadVoice() }.buttonStyle(PrimaryButton()).disabled(m.voiceDownload != nil)
                     }
                 }
+                Row("macOS voice", "Used when the natural voice isn't") {
+                    ChoiceSetting(section: "agent", key: "voice", options: voiceOptions, width: 190, agent: true)
+                }
+                Row("Speaking rate", "Words per minute, for the macOS voice") {
+                    NumberSetting(section: "agent", key: "rate", range: 120...400, step: 10, fallback: 230, unit: "wpm", agent: true)
+                }
             }
             .onAppear { m.refreshVoice() }
-        case "Models":
             Group_ {
+                Row("Project folders", "Where “start <project>” looks") {
+                    FolderListSetting(section: "agent", key: "project_roots", empty: "The usual places", agent: true)
+                }
+                Row("May change files in", "The only folders it may delete or overwrite files in") {
+                    FolderListSetting(section: "agent", key: "write_roots", empty: "None", agent: true)
+                }
+            }
+        }
+    }
+
+    private var models: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Group_ {
+                Row("Text model", "Who tidies dictation and writes notes") {
+                    ChoiceSetting(section: "llm", key: "provider", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code"), ("none", "Off")])
+                }
+                Row("Dictation cleanup", "Also catch-ups when your name comes up: pick a fast one") {
+                    ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }
+                }
+                Row("Meeting notes", "Writes the notes after a call") {
+                    ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }
+                }
+                Row("Agent", "What the agent thinks with") {
+                    ModelChooser(current: m.agentModelID) { m.setAgentModel($0) }
+                }
+                Row("Fast cleanup", "Turns the model's thinking off for cleanup where it allows") {
+                    FlagSetting(section: "llm", key: "fast_cleanup", fallback: true)
+                }
+                Row("Wait for cleanup", "Then pastes the raw words instead") {
+                    NumberSetting(section: "llm", key: "cleanup_timeout_seconds", range: 1...30, fallback: 4, unit: "s")
+                }
+            }
+            Group_ {
+                Row("AWS profile", "From ~/.aws/config, for Bedrock") {
+                    CommitField(section: "llm", key: "aws_profile", width: 160)
+                }
+                Row("AWS Region", "Empty uses the profile's own") {
+                    CommitField(section: "llm", key: "aws_region", width: 160, placeholder: "ap-south-1")
+                }
+            }
+            Group_ {
+                Row("Speech model", "Whisper, on this Mac. A new one downloads below.") {
+                    ChoiceSetting(section: "models", key: "whisper", options: [
+                        ("ggml-large-v3-turbo-q5_0.bin", "Large turbo (best)"),
+                        ("ggml-large-v3-turbo.bin", "Large turbo, full size"),
+                        ("ggml-medium.bin", "Medium"),
+                        ("ggml-small.bin", "Small (faster)"),
+                        ("ggml-base.bin", "Base (fastest)"),
+                    ], width: 190)
+                }
+                Row("Free it after", "Idle minutes before the speech model leaves memory. 0 keeps it.") {
+                    NumberSetting(section: "models", key: "unload_after_minutes", range: 0...120, fallback: 10, unit: "min")
+                }
                 ForEach(m.models, id: \.self) { f in
                     Row(f.name, f.present ? "Downloaded" : "Missing") {
                         Badge(text: f.present ? "Ready" : "Missing", kind: f.present ? .ready : .live)
@@ -154,37 +301,76 @@ struct SettingsView: View {
                     }
                 }
             }
-            Group_ {
-                Row("Text model", "Cleanup, notes and catch-ups") {
-                    Picker("", selection: text("llm", "provider")) {
-                        Text("Automatic").tag("auto"); Text("Bedrock").tag("bedrock"); Text("Claude Code").tag("claude-code"); Text("Off").tag("none")
-                    }.labelsHidden().frame(width: 150)
-                }
-                Row("AWS profile", "For Bedrock") {
-                    TextField("", text: text("llm", "aws_profile")).textFieldStyle(.roundedBorder).frame(width: 160).font(Night.font(12))
-                }
+            .onAppear { m.refreshModels() }
+        }
+    }
+
+    private var privacy: some View {
+        Group_ {
+            Row("Speech stays on this Mac", "Whisper runs locally. Only text goes to your organization's model.") { EmptyView() }
+            Row("whisp's data folder", "Voiceprints, stats, the agent's record") {
+                Button("Show in Finder") { NSWorkspace.shared.open(Engine.dataDir) }.buttonStyle(GhostButton())
             }
-        case "Privacy & data":
-            Group_ {
-                Row("Speech stays on this Mac", "Whisper runs locally. Only text goes to your organization's model.") { EmptyView() }
-                Row("whisp's data folder", "Voiceprints, stats, the agent's record") {
-                    Button("Show in Finder") { NSWorkspace.shared.open(Engine.dataDir) }.buttonStyle(GhostButton())
-                }
-                Row("Engine log", "What the engine wrote") {
-                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
-                }
-                Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
-                    Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
-                }
+            Row("Engine log", "What the engine wrote") {
+                Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
             }
-        default: // Updates
-            Group_ {
-                Row("Version", m.version.isEmpty ? "—" : m.version) { if let u = m.update { Text(u).font(Night.font(11)).foregroundStyle(Night.innerMeta) } }
-                Row("Updates", "New versions come through npm") {
-                    Seg(options: [("install", "Install"), ("notify", "Tell me"), ("off", "Off")], selection: text("update", "auto"))
-                }
+            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
+                Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
             }
         }
+    }
+
+    private var advanced: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            Group_ {
+                Row("Prices", "USD per million tokens. Models not listed here are priced from LiteLLM's list, the way ccusage does, refreshed daily.") {
+                    PricesEditor()
+                }
+            }
+            Group_ {
+                Row("Models folder", "") { FolderSetting(section: "models", key: "dir") }
+                Row("Silence model", "Voice activity file (ggml Silero)") {
+                    CommitField(section: "models", key: "vad", width: 220)
+                }
+                Row("Speaker segmentation", "sherpa-onnx pyannote folder") {
+                    CommitField(section: "models", key: "segmentation", width: 220)
+                }
+                Row("Speaker voiceprints", "sherpa-onnx embedding model") {
+                    CommitField(section: "models", key: "speaker_embedding", width: 220)
+                }
+            }
+            note("Everything here is saved to ~/.config/whisp/config.toml, which the terminal app reads too.")
+        }
+    }
+
+    private var updates: some View {
+        Group_ {
+            Row("Version", m.version.isEmpty ? "—" : m.version) { if let u = m.update { Text(u).font(Night.font(11)).foregroundStyle(Night.innerMeta) } }
+            Row("Updates", "New versions come through npm") {
+                Seg(options: [("install", "Install"), ("notify", "Tell me"), ("off", "Off")], selection: Binding(
+                    get: { (m.setting("update", "auto") as? String) ?? "install" }, set: { m.set("update", "auto", $0) }))
+            }
+            Row("Check every", "Hours between checks") {
+                NumberSetting(section: "update", key: "check_hours", range: 1...168, fallback: 24, unit: "h")
+            }
+        }
+    }
+
+    private var keyOptions: [(String, String)] {
+        ["right_option", "right_command", "right_control", "right_shift", "fn"].map { ($0, describe($0)) } + [("", "Off")]
+    }
+
+    private var languages: [(String, String)] {
+        [("en", "English"), ("hi", "Hindi"), ("auto", "Detect"), ("mr", "Marathi"), ("es", "Spanish"), ("fr", "French"),
+         ("de", "German"), ("pt", "Portuguese"), ("it", "Italian"), ("ja", "Japanese"), ("zh", "Chinese")]
+    }
+
+    private var micOptions: [(String, String)] {
+        [("built-in", "Built-in microphone")] + microphones().filter { !$0.localizedCaseInsensitiveContains("built-in") && !$0.contains("MacBook") }.map { ($0, $0) }
+    }
+
+    private var voiceOptions: [(String, String)] {
+        [("", "System voice")] + systemVoices().map { ($0, $0) }
     }
 
     private var voiceDetail: String {
@@ -229,33 +415,6 @@ struct SettingsView: View {
         Text(t).font(Night.font(11)).foregroundStyle(Night.innerMeta)
     }
 
-    private func flag(_ section: String, _ key: String) -> some View {
-        Toggle("", isOn: Binding(get: { (m.setting(section, key) as? Bool) ?? false }, set: { m.set(section, key, $0) })).labelsHidden()
-    }
-
-    private func text(_ section: String, _ key: String) -> Binding<String> {
-        Binding(get: { (m.setting(section, key) as? String) ?? "" }, set: { m.set(section, key, $0) })
-    }
-
-    private func number(_ section: String, _ key: String, _ fallback: Double) -> Binding<Double> {
-        Binding(get: { (m.setting(section, key) as? Double) ?? fallback }, set: { m.set(section, key, $0) })
-    }
-
-    private func keyPicker(_ section: String, _ key: String) -> some View {
-        Picker("", selection: text(section, key)) {
-            ForEach(["right_option", "right_command", "right_control", "right_shift", "fn"], id: \.self) { k in
-                Text(describe(k)).tag(k)
-            }
-        }.labelsHidden().frame(width: 120)
-    }
-
-    private func chooseFolder() {
-        let p = NSOpenPanel()
-        p.canChooseDirectories = true
-        p.canChooseFiles = false
-        p.canCreateDirectories = true
-        if p.runModal() == .OK, let u = p.url { m.set("meeting", "notes_dir", u.path) }
-    }
 }
 
 /// This app's own footprint (Activity Monitor's Memory column).
