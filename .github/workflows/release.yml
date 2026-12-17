@@ -159,7 +159,14 @@ jobs:
           security import "$RUNNER_TEMP/whisp.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
           rm "$RUNNER_TEMP/whisp.p12"
-          echo "WHISP_SIGN_IDENTITY=Whisp Self-Signed" >> "$GITHUB_ENV"
+          # codesign looks the key up through the user's keychain search list, so put ours on it
+          # (as GitHub's guide does), and name the identity by its hash: a self-signed
+          # certificate isn't trusted, and a hash can't match the wrong one.
+          security list-keychains -d user -s "$kc" $(security list-keychains -d user | tr -d '"')
+          security find-identity -p codesigning "$kc"
+          hash="$(security find-certificate -c "Whisp Self-Signed" -Z "$kc" | awk '/SHA-1 hash:/ {print $3; exit}')"
+          test -n "$hash" || { echo "::error::No \"Whisp Self-Signed\" certificate in WHISP_SIGN_P12"; exit 1; }
+          echo "WHISP_SIGN_IDENTITY=$hash" >> "$GITHUB_ENV"
           echo "WHISP_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
       - name: Whisp.app
         run: ARCH="${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" app/build.sh target/release/whisp target/app
