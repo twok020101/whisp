@@ -329,7 +329,7 @@ impl App {
             Screen::Insights => vec![("←→", "period")],
             Screen::Settings => {
                 if self.section == Section::Models {
-                    return vec![("Tab", "section"), ("c", "use for cleanup"), ("n", "for notes"), ("t", "time it"), ("/", "filter"), ("i", "type an ID")];
+                    return vec![("Tab", "section"), ("c", "use for cleanup"), ("n", "for notes"), ("a", "agent"), ("h", "thinking"), ("t", "time it"), ("/", "filter"), ("i", "type an ID")];
                 }
                 let mut v = vec![("Tab", "section"), ("↑↓", "choose"), ("Enter", "change")];
                 let rows = self.setting_rows();
@@ -1184,8 +1184,11 @@ impl App {
     fn draw_models(&mut self, f: &mut Frame, area: Rect) {
         let cleanup = self.llm.model(Role::Cleanup);
         let notes = self.llm.model(Role::Notes);
-        let [top, table_area, detail] =
-            Layout::vertical([Constraint::Length(1), Constraint::Min(5), Constraint::Length(6)]).spacing(1).areas(area);
+        let agent = self.agent_model();
+        let think = self.cfg.agent.think;
+        let [head, table_area, detail] =
+            Layout::vertical([Constraint::Length(2), Constraint::Min(5), Constraint::Length(6)]).spacing(1).areas(area);
+        let [top, agent_line] = Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(head);
         let none = |m: &str| if m.is_empty() || m == "none" { "not set".to_owned() } else { short_model(m) };
         f.render_widget(
             Paragraph::new(Line::from(vec![
@@ -1196,6 +1199,17 @@ impl App {
                 dim("     select a model, then c or n"),
             ])),
             top,
+        );
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                label("Agent    "),
+                chip(&none(&agent), ACCENT2),
+                label("     Thinking  "),
+                if think { chip("on", WARN) } else { chip("off", OK) },
+                dim(if think { "  slower, more careful" } else { "  faster" }),
+                dim("     a · h"),
+            ])),
+            agent_line,
         );
         let list = self.visible_models();
         let rows: Vec<TableRow> = list
@@ -1208,6 +1222,10 @@ impl App {
                 }
                 if m.id == notes {
                     role.push(badge("NOTES", ACCENT));
+                    role.push(Span::raw(" "));
+                }
+                if m.id == agent {
+                    role.push(badge("AGENT", ACCENT2));
                 }
                 let test = match self.tests.get(&m.id) {
                     Some(Ok((_, ms))) => Span::styled(format!("{ms} ms"), Style::new().fg(theme::speed(*ms)).add_modifier(Modifier::BOLD)),
@@ -1226,7 +1244,7 @@ impl App {
             })
             .collect();
         let count = list.len();
-        let role_w = list.iter().map(|m| u16::from(m.id == cleanup) * 10 + u16::from(m.id == notes) * 8).max().unwrap_or(0).max(7);
+        let role_w = list.iter().map(|m| u16::from(m.id == cleanup) * 10 + u16::from(m.id == notes) * 8 + u16::from(m.id == agent) * 8).max().unwrap_or(0).max(7);
         drop(list);
         let title = if self.models_loading {
             format!("{} Listing models from Bedrock…", spinner(self.tick))

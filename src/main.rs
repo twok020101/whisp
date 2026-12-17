@@ -2,6 +2,8 @@
 //! text goes to your organization's model.
 
 mod agent;
+mod app;
+mod attach;
 mod audio;
 mod background;
 mod config;
@@ -14,6 +16,7 @@ mod heard;
 mod eval;
 mod focus;
 mod live;
+mod logfile;
 mod llm;
 mod meeting;
 mod myvoice;
@@ -26,6 +29,7 @@ mod permissions;
 mod platform;
 mod profiles;
 mod roster;
+mod serve;
 mod shortcut;
 #[cfg(test)]
 mod snapshot;
@@ -36,6 +40,7 @@ mod theme;
 mod transcript;
 mod update;
 mod ui;
+mod voice;
 mod voices;
 mod watch;
 
@@ -64,6 +69,20 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum VoiceAction {
+    /// Whether it is downloaded and where (the default).
+    Status,
+    /// Download it now (about 1 GB is kept; it otherwise downloads itself when the agent starts).
+    Download,
+    /// Say a sentence with it. --out writes a WAV file instead of playing it.
+    Say {
+        text: Vec<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum Command {
     /// The terminal UI: status, model picker, notes and stats (the default in a terminal).
     Ui,
@@ -72,6 +91,10 @@ enum Command {
         /// Don't record calls; dictation only.
         #[arg(long)]
         no_meetings: bool,
+        /// Be the engine behind Whisp.app: answer on a socket in whisp's data folder (the app
+        /// starts this itself).
+        #[arg(long)]
+        serve: bool,
     },
     /// Record a meeting now, until Ctrl+C. Captures Teams audio when Teams is running.
     Meeting {
@@ -120,6 +143,11 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Whisp.app, the Mac app: `whisp app install` puts it in Applications and opens it.
+    App {
+        #[command(subcommand)]
+        action: AppAction,
+    },
     /// Write the default config file and print its path.
     InitConfig,
     /// Ask the agent something by typing: it acts and prints its answer (Bedrock or Claude Code).
@@ -154,8 +182,22 @@ enum Command {
     },
     /// Run whisp in the background, without a terminal (dictation, meetings, agent).
     Start,
+    /// Where whisp's log files are; --bundle zips the last days to share for debugging.
+    Logs {
+        /// Make a zip of the last 3 days of logs and your settings, on the Desktop.
+        #[arg(long)]
+        bundle: bool,
+        /// Also print the last N lines of today's log.
+        #[arg(long, short = 'n', default_value_t = 20)]
+        lines: usize,
+    },
     /// Stop whisp running in the background.
     Stop,
+    /// The agent's natural voice: status, download, or say something.
+    Voice {
+        #[command(subcommand)]
+        action: Option<VoiceAction>,
+    },
     /// Read your meeting notes and transcripts: list, show, search.
     Notes {
         #[command(subcommand)]
@@ -173,6 +215,32 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+}
+
+impl Command {
+    /// The name lines in the log file carry, so the UI's lines can be told from the agent's.
+    fn log_name(&self) -> &'static str {
+        match self {
+            Command::Ui => "ui",
+            Command::Run { .. } => "run",
+            Command::Ask { .. } | Command::Agent { .. } | Command::AgentMcp { .. } => "agent",
+            Command::Meeting { .. } => "meeting",
+            Command::Overlay => "overlay",
+            _ => "cli",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum AppAction {
+    /// Put Whisp.app in Applications (or update it) and open it.
+    Install {
+        /// Only install, don't open it.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Quit Whisp.app and move it to the Trash. Notes and settings stay.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -276,19 +344,32 @@ fn main() {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
         use std::io::IsTerminal;
-        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false } });
+        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false, serve: false } });
     }
-    if matches!(cli.command, Some(Command::Ui)) {
-        let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
-        let _ = log::set_boxed_logger(Box::new(status::UiLogger { level }));
-        log::set_max_level(level);
+    let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+    let background = std::env::var_os(background::CHILD_ENV).is_some();
+    let inner: Box<dyn log::Log> = if matches!(cli.command, Some(Command::Run { serve: true, .. })) {
+        // Whisp.app's engine: lines go to the app over the socket (and stderr).
+        Box::new(serve::Logger { level })
+    } else if matches!(cli.command, Some(Command::Ui)) {
+        Box::new(status::UiLogger { level })
     } else {
-        let level = if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-            .format_timestamp(None)
-            .format_target(false)
-            .init();
+        // In the background the day file has everything; its terminal output (whisp.log)
+        // keeps only warnings and crashes.
+        let filter = if background { "whisp=warn" } else if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
+        Box::new(
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
+                .format_timestamp(None)
+                .format_target(false)
+                .build(),
+        )
+    };
+    let who = if background { "background" } else { cli.command.as_ref().map_or("cli", Command::log_name) };
+    if log::set_boxed_logger(Box::new(logfile::Tee::new(inner, level, who))).is_ok() {
+        log::set_max_level(level);
     }
+    logfile::log_panics();
+    log::info!("whisp {} started ({who})", env!("CARGO_PKG_VERSION"));
     whisper_rs::install_logging_hooks();
     let result = real_main(cli);
     // A Whisper model still loaded at exit makes the Metal backend abort ("Abort trap: 6").
@@ -397,8 +478,21 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }
+        Command::App { action: AppAction::Install { no_open } } => app::install(!no_open),
+        Command::App { action: AppAction::Uninstall } => app::uninstall(),
+        Command::Start if attach::wanted() => {
+            attach::connect()?;
+            println!("whisp is running in Whisp.app (menu bar). Quit it from there, or `whisp stop`.");
+            Ok(())
+        }
         Command::Start => background::start(cli.config.as_deref()),
+        Command::Logs { bundle, lines } => logfile::command(bundle, lines),
+        Command::Stop if attach::wanted() => {
+            let _ = std::process::Command::new("osascript").args(["-e", "quit app \"Whisp\""]).status();
+            background::stop()
+        }
         Command::Stop => background::stop(),
+        Command::Voice { action } => voice_command(action.unwrap_or(VoiceAction::Status)),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
         Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
@@ -420,11 +514,34 @@ fn real_main(cli: Cli) -> Result<()> {
             stt.unload();
             result.map(|_| ())
         }
-        Command::Run { no_meetings } => run(cfg, !no_meetings),
+        Command::Run { no_meetings, serve } => {
+            if serve {
+                run_serve(cfg, !no_meetings)
+            } else {
+                run(cfg, !no_meetings)
+            }
+        }
+        Command::Ui if attach::wanted() => {
+            // Whisp.app does the listening, with its permissions; this window shows and steers it.
+            let remote = attach::connect()?;
+            let (stt, llm) = engines(&cfg)?;
+            let (shortcuts, _) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+            let (shortcuts, _) = shortcuts.with_agent(&cfg.agent.hotkey);
+            let shortcuts = Arc::new(shortcuts);
+            let quit = Arc::new(AtomicBool::new(false));
+            remote.mirror(shortcuts.clone(), quit.clone());
+            let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+            let ui = ui::Parts { stt: stt.clone(), llm, shortcuts, manual, agent: None, remote: Some(remote) };
+            let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
+            quit.store(true, Ordering::Relaxed);
+            stt.unload();
+            crate::stt::unload_all();
+            result
+        }
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()) };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()), remote: None };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -475,6 +592,8 @@ struct Started {
     shortcuts: Arc<shortcut::Shortcuts>,
     manual: Arc<meeting::Manual>,
     agent: Arc<agent::Switch>,
+    /// Dictation key events, for requests that start or stop a dictation (Whisp.app's pill).
+    keys: std::sync::mpsc::Sender<platform::KeyEvent>,
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
@@ -503,6 +622,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let switch = agent.clone();
+    let keys = key_tx.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
         let shortcuts = shortcuts.clone();
@@ -567,7 +687,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
+    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch, keys })
 }
 
 /// Ends the process at once, without running C++ exit-time destructors: the speech model may
@@ -677,6 +797,50 @@ fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
     }
 }
 
+/// `whisp run --serve`: the same work as `run`, driven by Whisp.app over a socket. During the
+/// app's first-run setup the speech models may still be missing; the engine then starts once
+/// they are downloaded.
+fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
+    static STARTED: std::sync::Mutex<Option<Started>> = std::sync::Mutex::new(None);
+    {
+        let cfg = cfg.clone();
+        serve::listen(move || {
+            let cfg = config::live_or(&cfg);
+            let bg = start_background(&cfg, meetings)?;
+            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone() };
+            STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
+            Ok(engine)
+        })?;
+    }
+    let quit = ctrl_c()?;
+    // Started by Whisp.app: go when the app goes, even if it was killed without a word. An
+    // engine left behind would lose the app as its "responsible" process, and macOS would then
+    // judge Input Monitoring and the rest by the engine alone, which nobody can allow.
+    let app_parent = std::env::var_os("WHISP_APP").map(|_| std::os::unix::process::parent_id());
+    while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
+        if app_parent.is_some_and(|p| std::os::unix::process::parent_id() != p) {
+            log::info!("Whisp.app has gone; stopping");
+            break;
+        }
+        if STARTED.lock().ok().and_then(|g| g.as_ref().map(|b| b.quit.load(Ordering::Relaxed))).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = std::fs::remove_file(serve::socket_path());
+    if let Some(bg) = STARTED.lock().ok().and_then(|mut g| g.take()) {
+        bg.quit.store(true, Ordering::Relaxed);
+        if let Some(Err(e)) = bg.manual.finish() {
+            log::error!("meeting not saved: {e:#}");
+        }
+        finish_watcher();
+        bg.agent.stop();
+        bg.stt.unload();
+    }
+    crate::stt::unload_all();
+    Ok(())
+}
+
 fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: bool) -> Result<()> {
     let (stt, llm) = engines(cfg)?;
     let audio = audio::decode_file(file)?;
@@ -744,4 +908,68 @@ fn doctor(cfg: &Config) -> Result<()> {
         println!("{mark} {} ({}) for {}{note}", p.name.to_lowercase(), p.why, permissions::host_app());
     }
     Ok(())
+}
+
+fn voice_command(action: VoiceAction) -> Result<()> {
+    match action {
+        VoiceAction::Status => {
+            if !voice::supported() {
+                println!("  The natural voice needs a Mac with Apple silicon; the macOS voice is used here.");
+            } else if voice::ready() {
+                println!("  Natural voice: ready ({})", voice::model_dir().display());
+            } else {
+                println!("  Natural voice: not downloaded yet. `whisp voice download`, or it downloads itself when the agent starts.");
+            }
+            Ok(())
+        }
+        VoiceAction::Download => runtime().block_on(voice::fetch(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
+        VoiceAction::Say { text, out } => say_natural(&text.join(" "), out.as_deref()),
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn say_natural(text: &str, out: Option<&std::path::Path>) -> Result<()> {
+    if !voice::ready() {
+        anyhow::bail!("the natural voice isn't downloaded yet: run `whisp voice download`");
+    }
+    voice::use_metallib();
+    let t = std::time::Instant::now();
+    let engine = voice::engine::Engine::load(&voice::model_dir())?;
+    println!("  loaded in {:.1}s", t.elapsed().as_secs_f32());
+    let mut samples = Vec::new();
+    let t = std::time::Instant::now();
+    let mut first = None;
+    if let Some(path) = out {
+        engine.speak(text, 1, &mut |s| {
+            first.get_or_insert_with(|| t.elapsed());
+            samples.extend_from_slice(s);
+            true
+        })?;
+        audio::save_wav(path, voice::player::RATE, &samples)?;
+        println!("  wrote {}", path.display());
+    } else {
+        let queue = voice::player::Queue::default();
+        let mut player = voice::player::Player::open(queue.clone())?;
+        engine.speak(text, 1, &mut |s| {
+            first.get_or_insert_with(|| t.elapsed());
+            samples.extend_from_slice(s);
+            player.push(s);
+            true
+        })?;
+        while queue.len() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let secs = samples.len() as f32 / voice::player::RATE as f32;
+    println!(
+        "  {secs:.1}s of speech; first sound after {:.2}s, all made in {:.2}s",
+        first.map_or(0.0, |f| f.as_secs_f32()),
+        t.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn say_natural(_text: &str, _out: Option<&std::path::Path>) -> Result<()> {
+    anyhow::bail!("the natural voice needs a Mac with Apple silicon")
 }

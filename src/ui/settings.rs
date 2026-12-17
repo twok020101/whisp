@@ -46,7 +46,7 @@ impl Section {
     pub fn blurb(self) -> &'static str {
         match self {
             Section::General => "Your shortcuts, and what happens to what you dictate.",
-            Section::Models => "The organization's models that tidy dictation and write meeting notes. Text only: audio never leaves this Mac.",
+            Section::Models => "The organization's models that tidy dictation, write meeting notes and think for the agent. Text only: audio never leaves this Mac.",
             Section::You => "Your name, how it sounds, and the voices whisp has learned.",
             Section::Dictionary => "Names and terms Whisper should expect, and fixes for what it keeps getting wrong.",
             Section::Meetings => "Teams calls: recording, telling voices apart, language, and where the notes go.",
@@ -787,9 +787,27 @@ impl App {
         }
         self.capturing = Some(action);
         let tx = self.tx.clone();
+        if let Some(r) = self.remote.clone() {
+            // Whisp.app's engine watches the keyboard; it hands back the next shortcut pressed.
+            std::thread::spawn(move || {
+                let pressed = r.capture().unwrap_or_else(|e| {
+                    log::warn!("recording the shortcut: {e:#}");
+                    None
+                });
+                let _ = tx.send(Msg::Captured(action, pressed));
+            });
+            return;
+        }
         self.shortcuts.start_capture(move |pressed| {
             let _ = tx.send(Msg::Captured(action, pressed));
         });
+    }
+
+    pub(super) fn cancel_capture(&self) {
+        self.shortcuts.cancel_capture();
+        if let Some(r) = &self.remote {
+            let _ = r.request("capture_cancel", serde_json::json!({}));
+        }
     }
 
     fn save_flag(&mut self, section: &str, key: &str, on: bool, what: &str, when: &str, set: impl FnOnce(&mut Config)) {
@@ -851,6 +869,11 @@ impl App {
         if let Err(e) = self.shortcuts.set(action, shortcut) {
             self.notify_tone(format!("{e:#}"), Tone::Bad);
             return;
+        }
+        if let Some(r) = &self.remote {
+            if let Err(e) = r.set_shortcut(action, shortcut) {
+                self.notify_tone(format!("Whisp.app did not take the shortcut: {e:#}"), Tone::Bad);
+            }
         }
         let text = shortcut.map(|s| s.to_string()).unwrap_or_default();
         let shown = shortcut.map(|s| key_label(&s)).unwrap_or_else(|| "off".into());
@@ -998,6 +1021,8 @@ impl App {
             }
             KeyCode::Char('c') | KeyCode::Enter => self.pick(Role::Cleanup),
             KeyCode::Char('n') => self.pick(Role::Notes),
+            KeyCode::Char('a') => self.pick_for_agent(),
+            KeyCode::Char('h') => self.toggle_agent_thinking(),
             KeyCode::Char('t') => {
                 if let Some(id) = self.selected_model() {
                     self.speed_test(id);
@@ -1016,6 +1041,54 @@ impl App {
             Err(e) => self.notify_tone(format!("Using {id} now, but not saved: {e:#}"), Tone::Bad),
         }
         self.refresh_summary();
+    }
+
+    /// The selected model becomes the agent's brain. A Claude Code model (on a Mac without the
+    /// AWS profile) switches the agent to Claude Code; any other is called through Bedrock.
+    fn pick_for_agent(&mut self) {
+        let Some(m) = self.selected_model_info() else { return };
+        let claude = m.kind == "claude-code";
+        let (key, brain) = if claude { ("claude_code_model", "claude-code") } else { ("model", "bedrock") };
+        let saved = crate::config::save_setting(self.cfg_path.as_deref(), "agent", key, &m.id)
+            .and_then(|_| crate::config::save_setting(self.cfg_path.as_deref(), "agent", "brain", brain));
+        let id = m.id.clone();
+        self.cfg = crate::config::update_live(&self.cfg, |c| {
+            if claude {
+                c.agent.claude_code_model = id.clone();
+            } else {
+                c.agent.model = id.clone();
+            }
+            c.agent.brain = brain.to_owned();
+        });
+        match saved {
+            Ok(_) => self.notify_tone(format!("Agent model: {} (saved)", short_model(&id)), Tone::Good),
+            Err(e) => self.notify_tone(format!("Agent uses {id} now, but not saved: {e:#}"), Tone::Bad),
+        }
+        self.restart_agent();
+    }
+
+    /// Thinking on (slower, more careful) or off (faster) for the agent.
+    fn toggle_agent_thinking(&mut self) {
+        let on = !self.cfg.agent.think;
+        let saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "agent", "think", toml_edit::value(on));
+        self.cfg = crate::config::update_live(&self.cfg, |c| c.agent.think = on);
+        let what = if on { "Agent thinking on: slower, more careful" } else { "Agent thinking off: faster" };
+        match saved {
+            Ok(_) => self.notify_tone(format!("{what} (saved)"), Tone::Good),
+            Err(e) => self.notify_tone(format!("{what}, but not saved: {e:#}"), Tone::Bad),
+        }
+        self.restart_agent();
+    }
+
+    /// The model the agent uses with the current settings, for the Models screen.
+    pub(super) fn agent_model(&self) -> String {
+        let a = &self.cfg.agent;
+        let claude = match a.brain.trim().to_lowercase().as_str() {
+            "bedrock" => false,
+            "claude-code" | "claude_code" | "claude" => true,
+            _ => crate::agent::claude_code::find_exe().is_some() && !crate::llm::bedrock_configured(&self.cfg.llm),
+        };
+        if claude { a.claude_code_model.clone() } else { a.model.clone() }
     }
 
     /// The model's kind, for the table.

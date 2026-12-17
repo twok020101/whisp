@@ -1,8 +1,9 @@
 //! Speaking the answer aloud, sentence by sentence, as the model writes it.
 //!
-//! The voice is macOS's own (`say`): nothing to download, no memory held while silent, and a
-//! sentence can be cut off the instant the user starts talking. Each sentence starts as soon as
-//! it is complete, so the first words are heard while the rest is still being written.
+//! The voice is the natural one (Chatterbox Turbo, see `crate::voice`) on Apple silicon once it
+//! is downloaded, else macOS's own (`say`). Either can be cut off the instant the user starts
+//! talking. Each sentence starts as soon as it is complete, so the first words are heard while
+//! the rest is still being written, and the natural voice starts within a sentence as it is made.
 
 use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
@@ -135,10 +136,33 @@ struct Inner {
     quit: AtomicBool,
     /// The sentence being said now.
     current: Mutex<String>,
+    /// Use the natural voice when it is ready.
+    natural: bool,
+    /// The natural voice's samples waiting for the speaker (emptied by `stop`).
+    audio: crate::voice::player::Queue,
+    /// Unload the natural voice after this long without speaking.
+    idle: Duration,
 }
 
 impl Speaker {
+    /// The macOS voice only.
+    #[allow(dead_code)]
     pub fn new(voice: &str, rate: u32) -> Self {
+        Self::build(voice, rate, false, Duration::from_secs(600))
+    }
+
+    /// The agent's voice as configured: natural when `voice_engine` allows and the Mac can run
+    /// it (fetched in the background the first time), else the macOS voice.
+    pub fn for_agent(cfg: &crate::config::Agent) -> Self {
+        let natural = cfg.voice_engine != "system" && crate::voice::supported();
+        if natural {
+            crate::voice::fetch_in_background();
+        }
+        let idle = Duration::from_secs(u64::from(cfg.idle_minutes.max(1)) * 60);
+        Self::build(&cfg.voice, cfg.rate, natural, idle)
+    }
+
+    fn build(voice: &str, rate: u32, natural: bool, idle: Duration) -> Self {
         let inner = Arc::new(Inner {
             queue: Mutex::new(VecDeque::new()),
             wake: Condvar::new(),
@@ -149,6 +173,9 @@ impl Speaker {
             rate: rate.clamp(90, 400),
             quit: AtomicBool::new(false),
             current: Mutex::new(String::new()),
+            natural,
+            audio: Default::default(),
+            idle,
         });
         let worker = inner.clone();
         let _ = std::thread::Builder::new().name("whisp-voice".into()).spawn(move || worker.run());
@@ -173,6 +200,7 @@ impl Speaker {
         if let Ok(mut q) = self.inner.queue.lock() {
             q.clear();
         }
+        self.inner.audio.clear();
         if let Ok(mut c) = self.inner.child.lock() {
             if let Some(child) = c.as_mut() {
                 let _ = child.kill();
@@ -218,6 +246,7 @@ impl Inner {
         } else {
             self.voice.clone()
         };
+        let mut natural = crate::voice::Voice::new(self.audio.clone(), self.idle);
         loop {
             let next = {
                 let Ok(mut q) = self.queue.lock() else { return };
@@ -228,8 +257,17 @@ impl Inner {
                     if let Some(s) = q.pop_front() {
                         break s;
                     }
-                    self.speaking.store(false, Ordering::SeqCst);
-                    q = match self.wake.wait_timeout(q, Duration::from_millis(500)) {
+                    // The natural voice runs ahead of the speaker: still speaking until it drains.
+                    let playing = natural.playing();
+                    if !playing {
+                        self.speaking.store(false, Ordering::SeqCst);
+                        if let Ok(mut c) = self.current.lock() {
+                            c.clear();
+                        }
+                        natural.tidy();
+                    }
+                    let wait = if playing { Duration::from_millis(30) } else { Duration::from_millis(500) };
+                    q = match self.wake.wait_timeout(q, wait) {
                         Ok((g, _)) => g,
                         Err(_) => return,
                     };
@@ -238,6 +276,22 @@ impl Inner {
             let epoch = self.epoch.load(Ordering::SeqCst);
             if let Ok(mut c) = self.current.lock() {
                 c.clone_from(&next);
+            }
+            if self.natural {
+                let go_on = || self.epoch.load(Ordering::SeqCst) == epoch && !self.quit.load(Ordering::SeqCst);
+                match natural.speak(&next, &go_on) {
+                    Ok(true) => {
+                        if !go_on() {
+                            self.audio.clear();
+                        }
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(e) => log::warn!("natural voice: {e:#}; using the macOS voice"),
+                }
+                if !go_on() {
+                    continue;
+                }
             }
             match voice_command(&voice, self.rate, &next) {
                 Some(mut cmd) => match cmd.spawn() {

@@ -140,7 +140,36 @@ impl Core {
 fn system(cfg: &Config, tools: &Toolbox) -> String {
     let apps = tools.apps.read().map(|a| a.render()).unwrap_or_default();
     let names: Vec<String> = projects::list(&tools.project_roots).into_iter().take(60).map(|p| p.name).collect();
-    brain::system_prompt(&cfg.meeting.my_name, &apps, &tools.memory.render(), &names.join(", "), tools.screenshots)
+    let mut p = brain::system_prompt(&cfg.meeting.my_name, &apps, &tools.memory.render(), &names.join(", "), tools.screenshots);
+    let people = known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 80);
+    if !people.is_empty() {
+        p.push_str(&format!(
+            "\nPeople they work with (from their meetings). A name you hear is often one of these misheard: take the \
+             closest.\n{}\n",
+            people.join(", ")
+        ));
+    }
+    p
+}
+
+/// Names of the people the user meets, those met most first: Teams-named colleagues from
+/// `people.json`, then the voices whisp knows. Only names (no team or company), never
+/// placeholders like "Speaker 2".
+fn known_people(profiles: &crate::profiles::Profiles, voices: &crate::voices::Voices, limit: usize) -> Vec<String> {
+    let mut by_meetings: Vec<(&String, u32)> = profiles.people.iter().map(|(n, p)| (n, p.meetings)).collect();
+    by_meetings.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut out: Vec<String> = Vec::new();
+    for name in by_meetings.into_iter().map(|(n, _)| n).chain(voices.voices.keys()) {
+        let name = name.split(" (").next().unwrap_or(name).trim();
+        if name.is_empty() || crate::voices::is_placeholder(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.push(name.to_owned());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 fn bedrock(cfg: &Config, tools: Arc<Toolbox>, system: String, rt: &'static Runtime) -> Box<dyn Brain> {
@@ -175,21 +204,34 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
     let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
     let has = |list: &[&str]| words.iter().any(|w| list.contains(w));
     let phrase = |list: &[&str]| list.iter().any(|p| t.contains(p));
-    let no = has(&["no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nahi", "mat", "never"]) || phrase(&["not now", "hold on"]);
-    let yes = has(&["yes", "yeah", "yep", "yup", "sure", "ok", "okay", "haan", "ha", "correct", "confirm", "absolutely", "please"])
-        || phrase(&["go ahead", "do it", "send it", "sounds good", "that's right", "of course", "kar do"]);
-    match (yes, no) {
+    let no = has(&["no", "nope", "nah", "don't", "dont", "stop", "cancel", "wait", "nahi", "nahin", "mat", "never", "abort", "ruko", "hold"])
+        || phrase(&["not now", "hold on", "not yet"]);
+    // The action's own verb is a yes too ("Send it?" "Send."), as are the usual Hindi ones,
+    // spelled the ways Whisper writes them in English.
+    let yes = has(&[
+        "yes", "yeah", "yep", "yup", "yah", "ya", "sure", "ok", "okay", "alright", "fine", "correct", "confirm",
+        "confirmed", "absolutely", "please", "send", "post", "submit", "proceed", "continue", "go", "done", "haan",
+        "han", "ha", "haanji", "ji", "theek", "thik", "chalo", "bhej", "bhejo", "bhejdo",
+    ]) || phrase(&["go ahead", "do it", "send it", "sounds good", "that's right", "of course", "kar do"]);
+    // A question back ("what do I send?") is not an answer.
+    let asks = t.contains('?')
+        || words.first().is_some_and(|w| ["what", "which", "who", "where", "why", "how", "is", "are", "can", "could", "did", "does"].contains(w));
+    match (yes && !asks, no) {
         (true, false) => Some(true),
         (_, true) => Some(false),
         _ => None,
     }
 }
 
-/// Records until a pause after speech, or until `limit` seconds, from the default microphone.
-fn record_answer(limit: f32, cancel: &AtomicBool) -> Result<Vec<f32>> {
-    let rec = MicRecorder::start()?;
+/// Records from an open microphone until a pause after speech, or until `limit` seconds. Only
+/// what comes after this call counts (the microphone was opened before the question, so a
+/// headset has switched over by now; the question itself is left out).
+fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool) -> Vec<f32> {
+    // A moment for the end of the question to fade from the room.
+    std::thread::sleep(Duration::from_millis(120));
+    let from = rec.buffer.len();
     let mut pause = Pause::new(None);
-    let mut read = 0;
+    let mut read = from;
     let mut levels = Vec::new();
     let started = Instant::now();
     loop {
@@ -212,7 +254,7 @@ fn record_answer(limit: f32, cancel: &AtomicBool) -> Result<Vec<f32>> {
             break;
         }
     }
-    Ok(rec.finish())
+    rec.take_from(from)
 }
 
 fn push_level(levels: &mut Vec<f32>, level: f32) {
@@ -249,6 +291,16 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
     if called {
         words.insert(0, "Hey Wisp".to_owned());
     }
+    // Requests name colleagues ("message Asha on Teams"): the people the user meets most are
+    // hints too, within what Whisper's prompt holds.
+    for name in known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 40) {
+        if words.len() >= crate::profiles::MAX_HINTS {
+            break;
+        }
+        if !words.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            words.push(name);
+        }
+    }
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
@@ -257,6 +309,41 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
         log::info!("agent: not a request, only \"{text}\"");
     }
     Ok(kept)
+}
+
+/// A spoken answer to a yes/no question. Short answers ("Send.") are where Whisper slips most,
+/// so it is told the likely words, and kept to English when the language is automatic (a lone
+/// word can otherwise come back in another script). Only the user's voice counts: a "yes" from
+/// the call or the room must never confirm a send. When the voice filter left nothing, the
+/// whole recording goes in the log so a missed answer can be traced.
+fn hear_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
+    let mine = crate::dictation::my_voice(cfg, audio);
+    if mine.is_empty() {
+        let all = transcribe_answer(cfg, stt, audio).unwrap_or_default();
+        log::info!("agent: no answer in your voice (whole recording: \"{all}\")");
+        return Ok(String::new());
+    }
+    transcribe_answer(cfg, stt, &mine)
+}
+
+fn transcribe_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
+    if audio.is_empty() {
+        return Ok(String::new());
+    }
+    let mut words: Vec<String> = ["Yes.", "No.", "Send it.", "Go ahead.", "Cancel.", "Haan."].iter().map(|w| (*w).to_owned()).collect();
+    words.extend(dictionary::dictation_vocabulary(cfg));
+    let language = answer_language(&cfg.dictation.language);
+    let opts = Options { language, words: &words, vad: false };
+    let pieces = stt.transcribe(audio, &opts)?;
+    Ok(without_noise(stt::join_text(&pieces).trim()))
+}
+
+/// The language yes/no answers are heard in: English unless one was chosen.
+fn answer_language(dictation: &str) -> &str {
+    match dictation.trim() {
+        "" | "auto" => "en",
+        other => other,
+    }
 }
 
 /// The request in a recording the wake word started, or `None` when the name isn't in it after
@@ -505,6 +592,15 @@ impl Front for VoiceFront {
         while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(40));
         }
+        // The microphone opens before the question, so a headset (AirPods) has switched over
+        // by the time the answer comes; opened after, it would cut off a quick "Send."
+        let rec = match MicRecorder::start_ready() {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!("agent: could not hear the answer: {e:#}");
+                return false;
+            }
+        };
         if !self.quiet.load(Ordering::Relaxed) {
             self.speaker.say(question);
             while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
@@ -515,7 +611,10 @@ impl Front for VoiceFront {
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            let heard = record_answer(ANSWER_S, &self.cancel).and_then(|a| hear(&self.cfg, &self.stt, &a));
+            let heard = hear_answer(&self.cfg, &self.stt, &record_answer(&rec, ANSWER_S, &self.cancel));
+            if let Ok(text) = &heard {
+                log::info!("agent: the answer was \"{text}\"");
+            }
             match heard.as_deref().map(yes_or_no) {
                 Ok(Some(answer)) => {
                     log::info!("agent heard {}", if answer { "yes" } else { "no" });
@@ -567,7 +666,7 @@ pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Res
     let (notes_tx, notes) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let core = Core::new(cfg.clone(), Arc::new(TerminalFront), notes_tx, cancel.clone(), rt)?;
-    let speaker = say.then(|| Speaker::new(&cfg.agent.voice, cfg.agent.rate));
+    let speaker = say.then(|| Speaker::for_agent(&cfg.agent));
     let result = if text.trim().is_empty() {
         // A typed conversation: one request per line, until the input ends.
         core.brain.lock().unwrap_or_else(|e| e.into_inner()).prepare();
@@ -849,8 +948,9 @@ impl Call {
             (Call::None, _) => None,
             (Call::Open, Kind::Wake | Kind::FollowUp | Kind::CutIn) => Some(
                 "They are in a meeting and the meeting can hear their microphone, so this may have been said to the \
-                 people in the meeting, not to you. Act only if it is clearly a request for you; otherwise reply with \
-                 nothing and do nothing. Your reply is shown on screen, not spoken: keep it very short.",
+                 people in the meeting, not to you. Act only if it is clearly a request for you, or a short reply that \
+                 continues what you just did or asked (a name, a correction, an answer); otherwise reply with nothing \
+                 and do nothing. Your reply is shown on screen, not spoken: keep it very short.",
             ),
             _ => Some("They are in a meeting. Your reply is shown on screen, not spoken: keep it very short."),
         }
@@ -949,7 +1049,7 @@ struct Session {
 pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> Result<Handle> {
     let (tx, rx) = mpsc::channel::<Event>();
     let (notes_tx, notes_rx) = mpsc::channel::<Note>();
-    let speaker = Arc::new(Speaker::new(&cfg.agent.voice, cfg.agent.rate));
+    let speaker = Arc::new(Speaker::for_agent(&cfg.agent));
     let quiet = Arc::new(AtomicBool::new(false));
     // One flag for the life of the session: each request clears it as it starts.
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1274,7 +1374,8 @@ impl Session {
     fn start_recording(&mut self, kind: Kind, capture: Option<wake::Capture>) {
         let source = match capture {
             Some(c) => Source::Wake(c),
-            None => match MicRecorder::start() {
+            // Listening starts (and Tink plays) once the microphone really hears.
+            None => match MicRecorder::start_ready() {
                 Ok(r) => Source::Mic(r),
                 Err(e) => {
                     log::error!("microphone: {e:#}");
@@ -1627,6 +1728,7 @@ impl Worker {
             return Ok(false);
         }
         self.cancel.store(false, Ordering::Relaxed);
+        let asked = matches!(&input, Input::Heard { text, .. } if asks_for_answer(text));
         let request = match input {
             Input::Heard { kind, text, call } => {
                 activity::log().begin(kind.source(), &text);
@@ -1665,7 +1767,13 @@ impl Worker {
             }
             self.show(overlay::Phase::Speaking, &shown.replace('\n', " "));
         };
-        let said = self.core.turn(&request, &mut out, &self.cancel)?;
+        let mut said = self.core.turn(&request, &mut out, &self.cancel)?;
+        if asked && said.trim().is_empty() && !self.cancel.load(Ordering::Relaxed) && self.still_wanted() {
+            // A question answered with silence ("check if I have unread mail" → Outlook opens,
+            // nothing said): opening the app was a step, not the answer. Asked once more.
+            log::info!("agent: a question got no answer; asking the brain for one");
+            said = self.core.turn(UNANSWERED_NOTE, &mut out, &self.cancel)?;
+        }
         let stopped = self.cancel.load(Ordering::Relaxed) || !self.still_wanted();
         if !stopped {
             activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
@@ -1694,6 +1802,35 @@ impl Worker {
         // A reply is likely after a question; after a plain report it is still welcome.
         Ok(!self.cancel.load(Ordering::Relaxed) && !said.trim().is_empty())
     }
+}
+
+/// Sent to the brain when the user asked something and the reply said nothing.
+const UNANSWERED_NOTE: &str = "<note>They asked a question and heard nothing back. Answer it now in one short sentence with what \
+you found. If you have not found it yet, find it (when AppleScript fails or comes back empty, read the window with \
+`look`), or say plainly that you could not and why. This note is from whisp, not the user.</note>";
+
+/// Whether a request wants something told back ("check if I have unread mail", "how many
+/// tabs are open?", "is the build done"), not only done. Such a request never ends in silence.
+fn asks_for_answer(text: &str) -> bool {
+    let t = text.to_lowercase();
+    if t.contains('?') {
+        return true;
+    }
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let has = |w: &str| words.contains(&w);
+    let pair = |a: &str, b: &str| words.windows(2).any(|p| p[0] == a && p[1] == b);
+    ["how", "what", "what's", "whats", "which", "who", "who's", "when", "where", "whether", "why", "any", "anything", "anyone"].iter().any(|w| has(w))
+        || pair("check", "if")
+        || pair("is", "there")
+        || pair("are", "there")
+        || pair("tell", "me")
+        || pair("find", "out")
+        || pair("do", "i")
+        || pair("did", "i")
+        || pair("have", "i")
+        || pair("am", "i")
+        || pair("is", "it")
+        || words.first().is_some_and(|w| ["is", "are", "did", "does", "do", "has", "have", "was", "were", "can", "could"].contains(w))
 }
 
 /// Which brain the agent uses with these settings, in a few words.
@@ -1846,5 +1983,43 @@ mod tests {
         assert_eq!(yes_or_no("Not now"), Some(false));
         assert_eq!(yes_or_no("what was the question"), None);
         assert_eq!(yes_or_no(""), None);
+        // The action's own word, as people answer "Send it?".
+        assert_eq!(yes_or_no("Send."), Some(true));
+        assert_eq!(yes_or_no("Yeah send"), Some(true));
+        assert_eq!(yes_or_no("Go."), Some(true));
+        assert_eq!(yes_or_no("Haan ji, bhej do"), Some(true));
+        assert_eq!(yes_or_no("Don't send"), Some(false));
+        assert_eq!(yes_or_no("No, don't send it yet"), Some(false));
+        assert_eq!(yes_or_no("What do I send?"), None);
+        assert_eq!(yes_or_no("where does it go"), None);
+        assert_eq!(answer_language("auto"), "en");
+        assert_eq!(answer_language("hi"), "hi");
+    }
+
+    #[test]
+    fn questions_want_an_answer() {
+        assert!(asks_for_answer("open outlook and check if there are any unread in my inbox"));
+        assert!(asks_for_answer("How many tabs are open"));
+        assert!(asks_for_answer("is the build done"));
+        assert!(asks_for_answer("Asha sent me a message on Teams, check what it is about."));
+        assert!(asks_for_answer("did Rohan reply?"));
+        assert!(!asks_for_answer("open outlook"));
+        assert!(!asks_for_answer("play some music"));
+        assert!(!asks_for_answer("on Teams send Asha hi"));
+        assert!(!asks_for_answer("start Wakanda"));
+        assert!(!asks_for_answer("open WhatsApp"));
+    }
+
+    #[test]
+    fn known_people_are_names_only_most_met_first() {
+        let mut profiles = crate::profiles::Profiles::default();
+        for (name, meetings) in [("Rohan Das (Payments, Acme)", 2), ("Asha Verma", 9), ("Speaker 2", 30)] {
+            profiles.people.insert(name.into(), crate::profiles::Profile { meetings, ..Default::default() });
+        }
+        let mut voices = crate::voices::Voices::default();
+        voices.voices.insert("asha verma".into(), Default::default());
+        voices.voices.insert("Meera Iyer".into(), Default::default());
+        assert_eq!(known_people(&profiles, &voices, 10), ["Asha Verma", "Rohan Das", "Meera Iyer"]);
+        assert_eq!(known_people(&profiles, &voices, 1), ["Asha Verma"]);
     }
 }

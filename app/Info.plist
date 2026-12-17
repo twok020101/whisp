@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key><string>Whisp</string>
+    <key>CFBundleDisplayName</key><string>Whisp</string>
+    <key>CFBundleIdentifier</key><string>dev.whisp.app</string>
+    <key>CFBundleExecutable</key><string>Whisp</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>VERSION</string>
+    <key>CFBundleVersion</key><string>VERSION</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>14.0</string>
+    <key>LSUIElement</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    <key>NSMicrophoneUsageDescription</key><string>whisp listens while you dictate, talk to the agent, or record a meeting. Speech is turned into text on this Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>whisp records the other side of your calls for meeting notes.</string>
+    <key>NSAppleEventsUsageDescription</key><string>The agent scripts apps you ask it to use, like Outlook or Music.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>whisp turns speech into text on this Mac.</string>
+</dict>
+</plist>

@@ -1,9 +1,11 @@
 //! Live state shown by the terminal UI, plus the recent log lines.
 
 use std::collections::VecDeque;
+use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LastDictation {
     pub raw: String,
     pub text: String,
@@ -13,7 +15,7 @@ pub struct LastDictation {
 }
 
 /// Where the dictation in progress is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Phase {
     #[default]
     Idle,
@@ -26,10 +28,11 @@ pub enum Phase {
 }
 
 /// The dictation in progress, for the live views (terminal UI and overlay).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Live {
     pub phase: Phase,
     /// When the current phase began.
+    #[serde(skip)]
     pub since: Option<std::time::Instant>,
     /// Hands-free (tapped) rather than held.
     pub hands_free: bool,
@@ -44,7 +47,7 @@ pub struct Live {
 }
 
 /// whisp's own updates.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Update {
     /// A newer version is out (its version).
     Available(String),
@@ -54,12 +57,13 @@ pub enum Update {
     Failed(String),
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Status {
     pub dictating: bool,
     pub live: Live,
     pub meeting: Option<(String, String)>,
     /// When the meeting recording began.
+    #[serde(skip)]
     pub meeting_started: Option<std::time::Instant>,
     /// Words being said in the call right now, before their chunk is transcribed ("Others: …").
     pub meeting_partial: Option<String>,
@@ -72,10 +76,11 @@ pub struct Status {
     pub update: Option<Update>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Alert {
     pub title: String,
     pub body: String,
+    #[serde(skip, default = "std::time::Instant::now")]
     pub at: std::time::Instant,
 }
 
@@ -89,6 +94,37 @@ fn with<R>(f: impl FnOnce(&mut Status) -> R) -> R {
 
 pub fn snapshot() -> Status {
     with(|s| s.clone())
+}
+
+/// Puts another process's status in place of this one's (the terminal mirroring Whisp.app).
+pub fn replace(s: Status) {
+    with(|mine| *mine = s);
+}
+
+/// The status as JSON for another process. Instants travel as ages in milliseconds.
+pub fn to_wire(s: &Status) -> serde_json::Value {
+    let age = |i: Instant| i.elapsed().as_millis() as u64;
+    serde_json::json!({
+        "status": s,
+        "since_ms": s.live.since.map(age),
+        "meeting_ms": s.meeting_started.map(age),
+        "alert_ms": s.alerts.iter().map(|a| age(a.at)).collect::<Vec<_>>(),
+    })
+}
+
+pub fn from_wire(v: serde_json::Value) -> Option<Status> {
+    let back = |key: &str| v.get(key).and_then(serde_json::Value::as_u64).and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms)));
+    let mut s: Status = serde_json::from_value(v.get("status")?.clone()).ok()?;
+    s.live.since = back("since_ms");
+    s.meeting_started = back("meeting_ms");
+    if let Some(ages) = v.get("alert_ms").and_then(serde_json::Value::as_array) {
+        for (a, ms) in s.alerts.iter_mut().zip(ages) {
+            if let Some(at) = ms.as_u64().and_then(|ms| Instant::now().checked_sub(Duration::from_millis(ms))) {
+                a.at = at;
+            }
+        }
+    }
+    Some(s)
 }
 
 const HISTORY: usize = 100;
@@ -216,4 +252,29 @@ impl log::Log for UiLogger {
         }
     }
     fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod wire_tests {
+    use super::*;
+
+    #[test]
+    fn travels_between_processes() {
+        let mut s = Status { dictating: true, ..Default::default() };
+        s.live.phase = Phase::Transcribing;
+        s.live.since = Some(Instant::now() - Duration::from_secs(3));
+        s.meeting = Some(("Weekly sync".into(), "10:00".into()));
+        s.meeting_started = Some(Instant::now() - Duration::from_secs(90));
+        s.alerts.push(Alert { title: "Your name".into(), body: "Sam: can Alex take this?".into(), at: Instant::now() - Duration::from_secs(20) });
+        s.update = Some(Update::Available("9.9.9".into()));
+        let back = from_wire(serde_json::from_str(&to_wire(&s).to_string()).unwrap()).unwrap();
+        assert!(back.dictating);
+        assert_eq!(back.live.phase, Phase::Transcribing);
+        assert_eq!(back.meeting, s.meeting);
+        assert_eq!(back.update, s.update);
+        let secs = |i: Instant| i.elapsed().as_secs();
+        assert_eq!(secs(back.live.since.unwrap()), 3);
+        assert_eq!(secs(back.meeting_started.unwrap()), 90);
+        assert_eq!(secs(back.alerts[0].at), 20);
+    }
 }
