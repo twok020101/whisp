@@ -186,6 +186,7 @@ impl Screen for MacScreen {
                 set(el, "AXValue", value.as_CFTypeRef(), "set the value of")
             }
             Act::Click => click(el),
+            Act::Scroll(lines) => scroll(el, *lines),
         }
     }
 
@@ -366,6 +367,50 @@ fn ax_error(code: i32, what: &str) -> anyhow::Error {
 
 /// A real left click at the element's centre.
 fn click(el: accessibility_sys::AXUIElementRef) -> Result<()> {
+    let at = centre(el, "click")?;
+    for (kind, pause) in [(CGEventType::MouseMoved, 20), (CGEventType::LeftMouseDown, 30), (CGEventType::LeftMouseUp, 0)] {
+        let ev = CGEvent::new_mouse_event(source()?, kind, at, CGMouseButton::Left)
+            .map_err(|_| anyhow!("could not create a mouse event"))?;
+        ev.post(CGEventTapLocation::HID);
+        std::thread::sleep(Duration::from_millis(pause));
+    }
+    Ok(())
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventCreateScrollWheelEvent2(source: *const c_void, units: u32, wheel_count: u32, wheel1: i32, wheel2: i32, wheel3: i32) -> *mut c_void;
+    fn CGEventSetLocation(event: *mut c_void, location: CGPoint);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+}
+
+/// Turns the scroll wheel over an element, `lines` down (up when negative). Nothing is selected.
+fn scroll(el: accessibility_sys::AXUIElementRef, lines: i32) -> Result<()> {
+    let at = centre(el, "scroll")?;
+    // The wheel goes to whatever is under the pointer.
+    let moved = CGEvent::new_mouse_event(source()?, CGEventType::MouseMoved, at, CGMouseButton::Left).map_err(|_| anyhow!("could not create a mouse event"))?;
+    moved.post(CGEventTapLocation::HID);
+    std::thread::sleep(Duration::from_millis(40));
+    // In steps, as a hand would: one large jump is ignored by some lists.
+    let step = if lines < 0 { 3 } else { -3 };
+    for _ in 0..(lines.unsigned_abs().div_ceil(3)) {
+        // Unit 1 is lines; a positive wheel value scrolls up.
+        let ev = unsafe { CGEventCreateScrollWheelEvent2(std::ptr::null(), 1, 1, step, 0, 0) };
+        if ev.is_null() {
+            bail!("could not create a scroll event");
+        }
+        unsafe {
+            CGEventSetLocation(ev, at);
+            CGEventPost(0, ev);
+            core_foundation::base::CFRelease(ev as *const c_void);
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(())
+}
+
+/// The middle of an element on screen.
+fn centre(el: accessibility_sys::AXUIElementRef, what: &str) -> Result<CGPoint> {
     let mut pos = CGPoint::new(0.0, 0.0);
     let mut size = CGSize::new(0.0, 0.0);
     let read = |attr: &str, kind: u32, out: *mut c_void| -> bool {
@@ -376,19 +421,12 @@ fn click(el: accessibility_sys::AXUIElementRef) -> Result<()> {
     if !read("AXPosition", kAXValueTypeCGPoint, &mut pos as *mut _ as *mut c_void)
         || !read("AXSize", kAXValueTypeCGSize, &mut size as *mut _ as *mut c_void)
     {
-        bail!("could not click it: it has no place on screen");
+        bail!("could not {what} it: it has no place on screen");
     }
     if size.width < 1.0 || size.height < 1.0 {
-        bail!("could not click it: it is not visible");
+        bail!("could not {what} it: it is not visible");
     }
-    let at = CGPoint::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0);
-    for (kind, pause) in [(CGEventType::MouseMoved, 20), (CGEventType::LeftMouseDown, 30), (CGEventType::LeftMouseUp, 0)] {
-        let ev = CGEvent::new_mouse_event(source()?, kind, at, CGMouseButton::Left)
-            .map_err(|_| anyhow!("could not create a mouse event"))?;
-        ev.post(CGEventTapLocation::HID);
-        std::thread::sleep(Duration::from_millis(pause));
-    }
-    Ok(())
+    Ok(CGPoint::new(pos.x + size.width / 2.0, pos.y + size.height / 2.0))
 }
 
 fn key_press(code: u16, flags: CGEventFlags) -> Result<()> {

@@ -39,6 +39,10 @@ pub trait Brain: Send {
     fn shutdown(&mut self) {}
 }
 
+/// Words held back at the start of a reply until it is known whether a tool call follows them.
+/// A real answer runs longer than this and is let through as it comes.
+const HOLD_CHARS: usize = 220;
+
 /// The instructions both brains run under.
 pub fn system_prompt(user_name: &str, apps: &str, memory: &str, projects: &str, screenshots: bool) -> String {
     let name = if user_name.trim().is_empty() || user_name == "Me" { "the user".to_owned() } else { user_name.trim().to_owned() };
@@ -80,9 +84,8 @@ address, control playback. Some apps (the new Outlook among them) answer little 
 or comes back empty, read the window with `look` rather than giving up.
 - To answer from what an app shows (emails, chats, mentions, a page, a document), `look` with what:\"read\": it \
 gives the window's text without its buttons. A list holds only the rows on screen, so for more than that (\"the \
-top 100\", \"anything from Asha this week\") send a `ui` plan that clicks into the list and presses pagedown, read \
-again, and repeat until you have enough or nothing new appears; an app's own search box is quicker for one \
-sender or subject. Summarise what you did read and say how far you got.
+top 50\", \"anything from Asha this week\") give `rows` and the list is scrolled and read for you; an app's \
+own search box is quicker for one sender or subject. Summarise what you did read and say how far you got.
 - A web page in a browser reads the same way. If only the tabs and toolbar come back, the page was still being \
 described: read once more, then ask the browser itself with `applescript` (Safari: `text of document 1`; any \
 browser gives the address and title of its tabs), then take a screenshot. A terminal reads as its text, newest \
@@ -253,7 +256,23 @@ impl<M: Model> Brain for Conversation<M> {
         let specs = self.tools.specs();
         let mut said = String::new();
         for _ in 0..MAX_ROUNDS {
-            let reply = match self.model.reply(&self.system, &self.history, &specs, out, cancel) {
+            // What the model writes ahead of a tool call is it thinking aloud ("I'll read the
+            // window"), whatever it was told: hold the first words until it is clear whether a
+            // tool follows, and speak them only when none does.
+            let mut held = String::new();
+            let mut live = false;
+            let mut gate = |piece: &str| {
+                if live {
+                    out(piece);
+                    return;
+                }
+                held.push_str(piece);
+                if held.chars().count() > HOLD_CHARS {
+                    live = true;
+                    out(&std::mem::take(&mut held));
+                }
+            };
+            let reply = match self.model.reply(&self.system, &self.history, &specs, &mut gate, cancel) {
                 Ok(r) => r,
                 Err(e) => {
                     // Leave the conversation in a state the next request can continue from.
@@ -262,7 +281,13 @@ impl<M: Model> Brain for Conversation<M> {
                 }
             };
             let text: String = reply.blocks.iter().filter_map(|b| if let Block::Text(t) = b { Some(t.as_str()) } else { None }).collect();
-            if !text.trim().is_empty() {
+            let calls_follow = reply.blocks.iter().any(|b| matches!(b, Block::ToolUse { .. })) && !reply.interrupted;
+            // Short words before a tool were never spoken: they are not part of the answer.
+            let unspoken = calls_follow && !live;
+            if !unspoken && !held.is_empty() {
+                out(&std::mem::take(&mut held));
+            }
+            if !text.trim().is_empty() && !unspoken {
                 if !said.is_empty() {
                     said.push(' ');
                 }
@@ -280,7 +305,7 @@ impl<M: Model> Brain for Conversation<M> {
                 break;
             }
             let mut blocks = reply.blocks;
-            blocks.retain(|b| !matches!(b, Block::Text(t) if t.trim().is_empty()));
+            blocks.retain(|b| !matches!(b, Block::Text(t) if t.trim().is_empty() || unspoken));
             if blocks.is_empty() {
                 blocks.push(Block::Text("(nothing to say)".into()));
             }
@@ -295,7 +320,13 @@ impl<M: Model> Brain for Conversation<M> {
                 .map(|(id, name, input)| {
                     let started = Instant::now();
                     let output = self.tools.call(&name, &input);
-                    log::info!("agent tool {name}: {} in {} ms", if output.error { "failed" } else { "ok" }, started.elapsed().as_millis());
+                    // What was asked of the tool, and why it failed, are what a bug report needs.
+                    let asked = super::shell::clip(&input.to_string(), 300);
+                    if output.error {
+                        log::info!("agent tool {name} {asked}: failed in {} ms: {}", started.elapsed().as_millis(), super::shell::clip(&output.text, 300));
+                    } else {
+                        log::info!("agent tool {name} {asked}: ok in {} ms", started.elapsed().as_millis());
+                    }
                     log::debug!("agent tool {name} {input} -> {}", output.text);
                     Block::ToolResult { id, output }
                 })
@@ -642,7 +673,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn words_come_before_the_tool_and_the_result_goes_back() {
+    fn words_before_a_tool_are_dropped_and_the_result_goes_back() {
         let b = bench("brain-loop", true, Arc::new(NoScreen));
         let model = Scripted::new(vec![
             vec![Block::Text("Checking the folder.".into()), tool("t1", "run", json!({"command":"echo 3 files"}))],
@@ -652,10 +683,12 @@ mod tests {
         let mut heard = String::new();
         let never = AtomicBool::new(false);
         let said = brain.turn("how many files", &mut |t| heard.push_str(t), &never).unwrap();
-        assert_eq!(said, "Checking the folder. There are three files.");
-        assert_eq!(heard, "Checking the folder.\nThere are three files.", "a line break lets the first sentence be spoken while the tool runs");
+        // Words ahead of a tool call are the model thinking aloud: never spoken, never kept.
+        assert_eq!(said, "There are three files.");
+        assert_eq!(heard.trim(), "There are three files.");
         let h = brain.history();
         assert_eq!(h.len(), 4);
+        assert!(matches!(&h[1].blocks[..], [Block::ToolUse { .. }]));
         assert!(matches!(&h[2].blocks[0], Block::ToolResult { id, output } if id == "t1" && output.text.contains("3 files") && !output.error));
         std::fs::remove_dir_all(&b.dir).unwrap();
     }

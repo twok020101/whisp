@@ -48,6 +48,9 @@ pub enum Act {
     Set(String),
     /// A real mouse click at its centre, for elements that ignore Press.
     Click,
+    /// The scroll wheel turned over it by this many lines (down is positive): more of a list
+    /// comes into view without anything being selected or opened.
+    Scroll(i32),
 }
 
 /// What whisp needs from the screen. The Mac implements it with Accessibility; tests fake it.
@@ -446,6 +449,40 @@ const READ_LINE: usize = 400;
 /// What a window says, for reading rather than pressing: emails in a list, a chat, a document.
 /// Buttons and menus are left out, a sidebar (folders, channels) is folded into one line so it
 /// cannot crowd out the content, and text an element repeats from its children is given once.
+/// The list a window is mostly about (the inbox, the chat, the table of files): the element to
+/// scroll for more of it, and the text of the rows in view. Sidebars do not count.
+pub fn main_list(nodes: &[Node]) -> Option<(usize, Vec<String>)> {
+    let mut best: Option<(usize, usize, Vec<String>)> = None;
+    let mut outline: Option<usize> = None;
+    for (i, n) in nodes.iter().enumerate() {
+        if outline.is_some_and(|d| n.depth <= d) {
+            outline = None;
+        }
+        if n.role == "Outline" {
+            outline.get_or_insert(n.depth);
+        }
+        let weight = match n.role.as_str() {
+            _ if outline.is_some() => continue,
+            "Table" | "List" | "Grid" => 3,
+            "WebArea" => 2,
+            "ScrollArea" => 1,
+            _ => continue,
+        };
+        let inside: Vec<&Node> = nodes[i + 1..].iter().take_while(|c| c.depth > n.depth).collect();
+        let text = |c: &Node| if c.title.trim().is_empty() { c.value.trim().to_owned() } else { c.title.trim().to_owned() };
+        let mut rows: Vec<String> = inside.iter().filter(|c| matches!(c.role.as_str(), "Cell" | "Row")).map(|c| text(c)).filter(|t| !t.is_empty()).collect();
+        if rows.is_empty() {
+            rows = inside.iter().filter(|c| c.role == "StaticText").map(|c| text(c)).filter(|t| !t.is_empty()).collect();
+        }
+        rows.dedup_by(|b, a| a.contains(b.as_str()));
+        let score = rows.len() * weight;
+        if !rows.is_empty() && best.as_ref().is_none_or(|b| score > b.0) {
+            best = Some((score, n.id, rows));
+        }
+    }
+    best.map(|(_, id, rows)| (id, rows))
+}
+
 pub fn read(nodes: &[Node], only: &Find, max_chars: usize) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut sidebar: Vec<String> = Vec::new();
