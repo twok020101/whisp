@@ -875,6 +875,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "chatterbox-turbo-mlx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures-util",
+ "hound",
+ "log",
+ "mlx-rs",
+ "reqwest",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.46"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4535,6 +4550,7 @@ dependencies = [
  "aws-smithy-types",
  "block2",
  "bzip2 0.4.4",
+ "chatterbox-turbo-mlx",
  "chrono",
  "clap",
  "core-foundation",
@@ -4547,7 +4563,6 @@ dependencies = [
  "futures-util",
  "hound",
  "log",
- "mlx-rs",
  "objc2",
  "objc2-app-kit",
  "objc2-core-audio",
@@ -4564,7 +4579,6 @@ dependencies = [
  "sherpa-onnx",
  "symphonia",
  "tar",
- "tokenizers",
  "tokio",
  "toml",
  "toml_edit 0.22.27",

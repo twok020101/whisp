@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, bail, Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
-pub const RATE: u32 = 24_000;
+pub const RATE: u32 = chatterbox_turbo_mlx::SAMPLE_RATE;
 
 /// Samples waiting to be played, at the device's rate.
 #[derive(Clone, Default)]

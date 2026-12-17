@@ -1012,7 +1012,7 @@ fn say_natural(text: &str, out: Option<&std::path::Path>) -> Result<()> {
     }
     voice::use_metallib();
     let t = std::time::Instant::now();
-    let engine = voice::engine::Engine::load(&voice::model_dir())?;
+    let engine = voice::Engine::load(&voice::model_dir())?;
     println!("  loaded in {:.1}s", t.elapsed().as_secs_f32());
     let mut samples = Vec::new();
     let t = std::time::Instant::now();
