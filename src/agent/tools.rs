@@ -18,13 +18,20 @@ use super::appmap::AppMap;
 use super::memory::Memory;
 use super::policy::{Policy, Verdict};
 use super::tasks::{Asked, Tasks, Until};
-use super::uiplan::{self, Find, Scope, Screen, Step};
+use super::uiplan::{self, Act, Find, Scope, Screen, Step};
 use super::{docs, projects, shell};
 
 /// How much of a document goes to the model at once.
 const DOCUMENT_CHARS: usize = 60_000;
 /// How long a follow-up question goes on in the same Claude Code conversation.
 const ASK_SESSION_KEPT: Duration = Duration::from_secs(2 * 3_600);
+/// The most rows one read goes after, the most screens it scrolls through for them, how far one
+/// scroll goes (lines), how long a list gets to draw, and the most text that comes back.
+const ROWS_MOST: usize = 300;
+const ROWS_SCREENS: usize = 25;
+const ROWS_STEP: i32 = 12;
+const ROWS_SETTLE: Duration = Duration::from_millis(350);
+const ROWS_CHARS: usize = 90_000;
 /// How much of a window's text one `look` hands the model (about 6,000 tokens).
 const READ_CHARS: usize = 24_000;
 /// Fewer lines of text than this and the window probably draws its content without describing it.
@@ -122,10 +129,11 @@ impl Toolbox {
             },
             Spec {
                 name: "look",
-                description: "See what is there, as text. what: read (what an app's window says: the emails in a list, a chat, a page, a document; use it to answer questions about content), front (the app in front and its window), window / menus / status (one app's controls, for pressing; narrow with find), apps (everything installed), clipboard. A list shows only the rows on screen: page down with a ui `keys` step and read again for more.",
+                description: "See what is there, as text. what: read (what an app's window says: the emails in a list, a chat, a page, a document; use it to answer questions about content), front (the app in front and its window), window / menus / status (one app's controls, for pressing; narrow with find), apps (everything installed), clipboard. A list shows only the rows on screen: for more of it (\"the top 50 emails\", \"this week's messages\") give `rows` with read, and the list is scrolled and read for you until that many rows are in. `app` may be a job instead of a name (mail, calendar, chat, browser, terminal): the app this user has for it is used.",
                 schema: json!({"type":"object","properties":{
                     "what":{"type":"string","enum":["read","front","window","menus","status","apps","clipboard"]},
                     "app":{"type":"string"},
+                    "rows":{"type":"integer","description":"With read: how many rows of the window's list to read, scrolling for them."},
                     "find":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"contains":{"type":"string"}}}},
                     "required":["what"]}),
             },
@@ -310,8 +318,12 @@ impl Toolbox {
     }
 
     fn open(&self, input: &Value) -> Result<ToolOutput> {
-        let target = text(input, "target")?;
+        let mut target = text(input, "target")?;
         let with = opt(input, "with");
+        let mut swapped = String::new();
+        if !target.contains("://") && !target.starts_with("mailto:") && !self.path(&target).exists() {
+            (target, swapped) = self.app_for(&target);
+        }
         let is_url = target.contains("://") || target.starts_with("mailto:");
         let as_path = self.path(&target);
         let find_app = |name: &str| -> Option<(String, PathBuf)> {
@@ -361,14 +373,14 @@ impl Toolbox {
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = shell::run_program("/usr/bin/open", &refs, Duration::from_secs(15), &self.cancel)?;
         if out.code == Some(0) {
-            Ok(ToolOutput::ok(said))
+            Ok(ToolOutput::ok(format!("{said}{swapped}")))
         } else {
             Ok(ToolOutput::err(format!("could not open {target}: {}", out.text)))
         }
     }
 
     fn ui(&self, input: &Value) -> Result<ToolOutput> {
-        let app = text(input, "app")?;
+        let (app, swapped) = self.app_for(&text(input, "app")?);
         let steps: Vec<Step> = serde_json::from_value(input.get("steps").cloned().unwrap_or(Value::Null))
             .map_err(|e| anyhow!("steps must be a list of {{do, find, value, in, timeout_ms}}: {e}"))?;
         if steps.is_empty() {
@@ -377,15 +389,20 @@ impl Toolbox {
         self.front.acting(&format!("Working in {app}"));
         let confirm = |q: &str| self.confirm(q);
         let report = uiplan::run(self.screen.as_ref(), &self.policy, &app, &steps, &confirm, &self.cancel);
-        Ok(ToolOutput { text: report.text, image: None, error: !report.done })
+        Ok(ToolOutput { text: format!("{}{swapped}", report.text), image: None, error: !report.done })
     }
 
     fn look(&self, input: &Value) -> Result<ToolOutput> {
         let what = text(input, "what")?.to_lowercase();
         let find: Find = input.get("find").cloned().map(serde_json::from_value).transpose().unwrap_or_default().unwrap_or_default();
+        let swapped = std::cell::RefCell::new(String::new());
         let app = |fallback_front: bool| -> Result<String> {
             match opt(input, "app") {
-                Some(a) => Ok(a),
+                Some(a) => {
+                    let (app, note) = self.app_for(&a);
+                    *swapped.borrow_mut() = note;
+                    Ok(app)
+                }
                 None if fallback_front => self.screen.frontmost(),
                 None => bail!("which app? give `app`"),
             }
@@ -403,12 +420,15 @@ impl Toolbox {
                 };
                 let nodes = self.screen.snapshot(&app, scope)?;
                 let max = if find.is_empty() { 140 } else { 200 };
-                Ok(ToolOutput::ok(format!("{app}:\n{}", uiplan::render(&nodes, &find, max))))
+                Ok(ToolOutput::ok(format!("{app}:\n{}{}", uiplan::render(&nodes, &find, max), swapped.borrow())))
             }
             "read" => {
                 let app = app(true)?;
                 if let Verdict::Deny(why) = self.policy.ui_step(&app, "read", "", "") {
                     bail!("Not allowed: {why}");
+                }
+                if let Some(rows) = input.get("rows").and_then(Value::as_u64).filter(|r| *r > 0) {
+                    return Ok(ToolOutput::ok(format!("{}{}", self.read_rows(&app, rows as usize)?, swapped.borrow())));
                 }
                 let nodes = self.screen.snapshot(&app, Scope::Window)?;
                 let text = uiplan::read(&nodes, &find, READ_CHARS);
@@ -419,7 +439,7 @@ impl Toolbox {
                     (true, false) => "\n(Little text is exposed here, and screenshots are switched off: the user can turn on \"See the screen\" in whisp's settings.)",
                     _ => "",
                 };
-                Ok(ToolOutput::ok(format!("{app}:\n{text}{hint}")))
+                Ok(ToolOutput::ok(format!("{app}:\n{text}{hint}{}", swapped.borrow())))
             }
             "apps" => Ok(ToolOutput::ok(self.apps.read().map(|a| a.render()).unwrap_or_default())),
             "clipboard" => {
@@ -432,6 +452,77 @@ impl Toolbox {
             }
             other => bail!("look at what? \"{other}\" is not one of read, front, window, menus, status, apps, clipboard"),
         }
+    }
+
+    /// The app to use when the model names a job ("mail") or the Mac's own app for one ("Mail"):
+    /// the app this user has open for that job, and a line saying so when it is another.
+    fn app_for(&self, asked: &str) -> (String, String) {
+        let open = super::open_apps();
+        let installed = |name: &str| self.apps.read().map(|a| a.find(name).iter().any(|x| x.name.eq_ignore_ascii_case(name))).unwrap_or(false);
+        match app_for_job(asked, &open, &installed) {
+            Some(app) if !app.eq_ignore_ascii_case(asked) => {
+                let note = format!("\n(Used {app}, not \"{asked}\": it is the app this user has for that. For Apple's own app say \"Apple {asked}\".)");
+                (app, note)
+            }
+            Some(app) => (app, String::new()),
+            None => (asked.to_owned(), String::new()),
+        }
+    }
+
+    /// Reads a window's main list past what is in view: reads, scrolls the list, reads again,
+    /// until `rows` of it have been seen or it ends. Scrolling selects and opens nothing.
+    fn read_rows(&self, app: &str, rows: usize) -> Result<String> {
+        let rows = rows.min(ROWS_MOST);
+        let mut lines: Vec<String> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        let mut list: Vec<String> = Vec::new();
+        let mut listed = std::collections::HashSet::new();
+        let (mut screens, mut scrolled, mut used) = (0, 0i32, 0usize);
+        let mut target = None;
+        let mut ended = "";
+        for _ in 0..ROWS_SCREENS {
+            if self.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            let nodes = self.screen.snapshot(app, Scope::Window)?;
+            screens += 1;
+            let before = (lines.len(), list.len());
+            for line in uiplan::read(&nodes, &Find::default(), READ_CHARS).lines() {
+                if !line.starts_with("… and ") && used < ROWS_CHARS && known.insert(line.to_owned()) {
+                    used += line.len();
+                    lines.push(line.to_owned());
+                }
+            }
+            let Some((id, in_view)) = uiplan::main_list(&nodes) else {
+                ended = "; this window has no list to scroll";
+                break;
+            };
+            target = Some(id);
+            for row in in_view {
+                if listed.insert(row.clone()) {
+                    list.push(row);
+                }
+            }
+            if list.len() >= rows {
+                break;
+            }
+            if screens > 1 && (lines.len(), list.len()) == before {
+                ended = "; that is the end of the list";
+                break;
+            }
+            self.front.acting(&format!("Reading {app}"));
+            self.screen.perform(app, id, &Act::Scroll(ROWS_STEP))?;
+            scrolled += ROWS_STEP;
+            std::thread::sleep(ROWS_SETTLE);
+        }
+        // Leave the list where the user had it.
+        if let (Some(id), true) = (target, scrolled > 0) {
+            let _ = self.screen.snapshot(app, Scope::Window).and_then(|nodes| {
+                let id = uiplan::main_list(&nodes).map(|(i, _)| i).unwrap_or(id);
+                self.screen.perform(app, id, &Act::Scroll(-scrolled))
+            });
+        }
+        Ok(format!("{app}: {} rows of its list read over {screens} screens{ended}\n{}", list.len(), lines.join("\n")))
     }
 
     /// Opens a terminal tab in `dir` and runs `command` there, in Warp when it is installed and
@@ -503,11 +594,25 @@ impl Toolbox {
         if action == "stop" {
             return Ok(ToolOutput::ok(self.tasks.stop(&name)?));
         }
-        let hits = projects::find(&name, &all);
+        let mut hits = projects::find(&name, &all);
+        if hits.is_empty() {
+            // Not where projects usually are: look for a folder of that name anywhere under home.
+            hits = projects::search(&name, std::slice::from_ref(&self.home));
+        }
         let Some(first) = hits.first() else {
             let known = all.iter().map(|p| p.name.as_str()).take(40).collect::<Vec<_>>().join(", ");
-            bail!("no project sounds like \"{name}\". Projects: {}", if known.is_empty() { "none found" } else { &known });
+            bail!(
+                "no folder on this Mac is called anything like \"{name}\". It may be the user's own name for one of these projects, or a part inside one: {}. Ask in one short question which project they call {name}; when they say, save it with `memory` (preference \"project {name}\" → the real name) and carry on with what they asked.",
+                if known.is_empty() { "none found" } else { &known }
+            );
         };
+        if hits.len() > 1 && action == "ask" {
+            // A question about "Wakanda" is about all of it: the back end and the front end are
+            // read together.
+            let question = text(input, "question")?;
+            self.front.acting(&format!("Reading {}'s code", name));
+            return self.ask_code(&hits[0], &hits[1..], &question);
+        }
         if hits.len() > 1 {
             let list = hits.iter().map(|p| format!("- {} ({})", p.name, p.path.display())).collect::<Vec<_>>().join("\n");
             return Ok(ToolOutput::ok(format!("several projects fit \"{name}\"; ask which one, or call again with the exact name:\n{list}")));
@@ -548,7 +653,7 @@ impl Toolbox {
             "ask" => {
                 let question = text(input, "question")?;
                 self.front.acting(&format!("Reading {}'s code", first.name));
-                self.ask_code(first, &question)
+                self.ask_code(first, &[], &question)
             }
             other => bail!("project action \"{other}\" is not find, list, start, stop, ask or claude"),
         }
@@ -556,12 +661,13 @@ impl Toolbox {
 
     /// Hands a question about a project's code to Claude Code, which reads the code (and only
     /// reads) in the background. The answer comes back as a note when it is done.
-    fn ask_code(&self, project: &projects::Project, question: &str) -> Result<ToolOutput> {
+    fn ask_code(&self, project: &projects::Project, also: &[projects::Project], question: &str) -> Result<ToolOutput> {
         let Some(claude) = super::claude_code::find_exe() else {
             return Ok(ToolOutput::ok(format!(
-                "Claude Code is not installed on this Mac, so read the code yourself: {} is at {}. Use `run` there with read-only commands (rg -n -i '<word>' to find where it is, sed -n '<from>,<to>p' <file> to read), follow the flow through a handful of files, then answer in plain sentences. Say what you could not confirm.",
+                "Claude Code is not installed on this Mac, so read the code yourself: {} is at {}{}. Use `run` there with read-only commands (rg -n -i '<word>' to find where it is, sed -n '<from>,<to>p' <file> to read), follow the flow through a handful of files, then answer in plain sentences. Say what you could not confirm.",
                 project.name,
-                project.path.display()
+                project.path.display(),
+                also.iter().map(|p| format!(", and {} at {}", p.name, p.path.display())).collect::<String>()
             )));
         };
         let folder = self.tasks.dir().join("answers");
@@ -586,12 +692,14 @@ impl Toolbox {
         if alone {
             std::fs::write(&session_file, resume.as_deref().unwrap_or(&fresh))?;
         }
-        let command = ask_command(&claude, question, resume.as_deref(), &fresh, &file, &session_file);
-        let asked = Asked { question: question.to_owned(), about: format!("{}'s code", project.name), file };
+        let more: Vec<&std::path::Path> = also.iter().map(|p| p.path.as_path()).collect();
+        let command = ask_command(&claude, question, &more, resume.as_deref(), &fresh, &file, &session_file);
+        let names = std::iter::once(project).chain(also).map(|p| p.name.as_str()).collect::<Vec<_>>().join(" and ");
+        let asked = Asked { question: question.to_owned(), about: format!("the code of {names}"), file };
         let said = self.tasks.ask(&task, &command, &project.path, asked)?;
         Ok(ToolOutput::ok(format!(
-            "Reading through {}'s code for that now ({said}). It takes a minute or two; the answer comes to you when it is ready and you tell the user then. Until then say only that you are looking into it, in a few words. Do not guess the answer.",
-            project.name
+            "Reading through the code of {} for that now ({said}). It takes a minute or two; the answer comes to you when it is ready and you tell the user then. Until then say only that you are looking into it, in a few words. Do not guess the answer.",
+            names
         )))
     }
 
@@ -678,6 +786,29 @@ impl Toolbox {
     }
 }
 
+/// Jobs people name instead of an app, and the apps that do them: the ones people install first,
+/// the one that comes with the Mac last.
+const JOBS: &[(&[&str], &[&str])] = &[
+    (&["mail", "email", "e-mail", "inbox", "emails"], &["Microsoft Outlook", "Spark", "Airmail", "Mail"]),
+    (&["calendar", "meetings", "schedule"], &["Microsoft Outlook", "Fantastical", "Calendar"]),
+    (&["chat", "messages", "messaging"], &["Microsoft Teams", "Slack", "Messages"]),
+    (&["terminal", "shell", "command line"], &["Warp", "iTerm", "Ghostty", "Terminal"]),
+    (&["browser", "web", "internet"], &["Google Chrome", "Arc", "Microsoft Edge", "Firefox", "Brave Browser", "Safari"]),
+];
+
+/// The app for `asked` when it names a job or a built-in app: one that is open now, else one that
+/// is installed, else the built-in. `None` when `asked` is any other app's name. "Apple Mail"
+/// always means the built-in.
+fn app_for_job(asked: &str, open: &[String], installed: &dyn Fn(&str) -> bool) -> Option<String> {
+    let word = asked.trim().to_lowercase();
+    if let Some(own) = word.strip_prefix("apple ") {
+        return JOBS.iter().filter_map(|(_, apps)| apps.last()).find(|a| a.eq_ignore_ascii_case(own)).map(|a| (*a).to_owned());
+    }
+    let (_, apps) = JOBS.iter().find(|(words, _)| words.contains(&word.as_str()))?;
+    let is_open = |app: &&&str| open.iter().any(|o| o.eq_ignore_ascii_case(app));
+    apps.iter().find(is_open).or_else(|| apps.iter().find(|a| installed(a))).or(apps.last()).map(|a| (*a).to_owned())
+}
+
 fn list_files(files: &[PathBuf]) -> String {
     files.iter().map(|f| format!("- {}", f.display())).collect::<Vec<_>>().join("\n")
 }
@@ -704,17 +835,22 @@ fn new_uuid() -> Result<String> {
 }
 
 /// What Claude Code is told about answering a spoken question from the code.
-const ASK_RULES: &str = "A developer asked this by voice and will hear your answer read aloud. Find the answer by reading this project's code: do not guess, and do not change anything. Search first, read only the files that matter, and stop as soon as you can answer with confidence; aim to finish within two minutes. Reply in exactly two parts. First a line `SHORT:` and then the answer as you would say it to a colleague: under 150 words, plain sentences, the flow in the order it happens, no file paths, no code, no lists, no markdown. Then a line `DETAIL:` and then the same flow step by step in markdown with file paths and line numbers, the rules and numbers that apply (rates, limits, conditions) quoted from the code, and plainly what you could not confirm.";
+const ASK_RULES: &str = "A developer asked this by voice and will hear your answer read aloud. Find the answer by reading this project's code (and the other folders you were given, which belong to it, such as its front end): do not guess, and do not change anything. Search first, read only the files that matter, and stop as soon as you can answer with confidence; aim to finish within two minutes. Reply in exactly two parts. First a line `SHORT:` and then the answer as you would say it to a colleague: under 150 words, plain sentences, the flow in the order it happens, no file paths, no code, no lists, no markdown. Then a line `DETAIL:` and then the same flow step by step in markdown with file paths and line numbers, the rules and numbers that apply (rates, limits, conditions) quoted from the code, and plainly what you could not confirm.";
 
 /// The tools Claude Code gets for a question: it may look, never touch.
 const ASK_TOOLS: &str = "Read,Grep,Glob";
 
 /// The shell line that has Claude Code answer `question` into `out`, going on in the conversation
 /// `resume` when there is one and starting `fresh` when not (or when that conversation is gone).
-fn ask_command(claude: &std::path::Path, question: &str, resume: Option<&str>, fresh: &str, out: &std::path::Path, session_file: &std::path::Path) -> String {
+fn ask_command(claude: &std::path::Path, question: &str, also: &[&std::path::Path], resume: Option<&str>, fresh: &str, out: &std::path::Path, session_file: &std::path::Path) -> String {
     let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let dirs = if also.is_empty() {
+        String::new()
+    } else {
+        format!(" --add-dir {}", also.iter().map(|d| sh_quote(&d.to_string_lossy())).collect::<Vec<_>>().join(" "))
+    };
     let base = format!(
-        "{} -p {} --append-system-prompt {} --output-format text --tools {ASK_TOOLS} --allowedTools {ASK_TOOLS} --strict-mcp-config",
+        "{} -p {}{dirs} --append-system-prompt {} --output-format text --tools {ASK_TOOLS} --allowedTools {ASK_TOOLS} --strict-mcp-config",
         sh_quote(&claude.to_string_lossy()),
         sh_quote(&question),
         sh_quote(ASK_RULES)
@@ -904,11 +1040,12 @@ mod tests {
     #[test]
     fn a_code_question_is_one_read_only_line_that_can_go_on_where_it_left_off() {
         let (claude, out, session) = (std::path::Path::new("/opt/bin/claude"), std::path::Path::new("/tmp/a b/x.md"), std::path::Path::new("/tmp/a b/x.session"));
-        let fresh = ask_command(claude, "how does\n brokerage work? don't guess", None, "11111111-2222-4333-8444-555555555555", out, session);
+        let fresh = ask_command(claude, "how does\n brokerage work? don't guess", &[], None, "11111111-2222-4333-8444-555555555555", out, session);
         assert!(fresh.starts_with("'/opt/bin/claude' -p 'how does brokerage work? don'\\''t guess' --append-system-prompt '"), "{fresh}");
         assert!(fresh.ends_with("--output-format text --tools Read,Grep,Glob --allowedTools Read,Grep,Glob --strict-mcp-config --session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'"), "{fresh}");
         assert!(!fresh.contains('\n'));
-        let again = ask_command(claude, "and intraday?", Some("aaaaaaaa-2222-4333-8444-555555555555"), "11111111-2222-4333-8444-555555555555", out, session);
+        let again = ask_command(claude, "and intraday?", &[std::path::Path::new("/p/wakanda fe")], Some("aaaaaaaa-2222-4333-8444-555555555555"), "11111111-2222-4333-8444-555555555555", out, session);
+        assert!(again.starts_with("'/opt/bin/claude' -p 'and intraday?' --add-dir '/p/wakanda fe' --append-system-prompt '"), "{again}");
         assert!(again.contains("--resume aaaaaaaa-2222-4333-8444-555555555555 > '/tmp/a b/x.md' || { printf %s 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.session'; "), "{again}");
         assert!(again.ends_with("--session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'; }"), "{again}");
         let id = new_uuid().unwrap();
@@ -940,6 +1077,48 @@ mod tests {
     }
 
     #[test]
+    fn a_job_names_the_app_this_user_has_for_it() {
+        let open = ["Microsoft Outlook".to_owned(), "Warp".to_owned()];
+        let none: [String; 0] = [];
+        let has_teams = |name: &str| name == "Microsoft Teams";
+        let nothing = |_: &str| false;
+        assert_eq!(app_for_job("Mail", &open, &nothing).as_deref(), Some("Microsoft Outlook"));
+        assert_eq!(app_for_job("email", &open, &nothing).as_deref(), Some("Microsoft Outlook"));
+        assert_eq!(app_for_job("terminal", &open, &nothing).as_deref(), Some("Warp"));
+        assert_eq!(app_for_job("chat", &open, &has_teams).as_deref(), Some("Microsoft Teams"));
+        assert_eq!(app_for_job("mail", &none, &nothing).as_deref(), Some("Mail"));
+        assert_eq!(app_for_job("Apple Mail", &open, &nothing).as_deref(), Some("Mail"));
+        assert_eq!(app_for_job("Microsoft Outlook", &open, &nothing), None);
+        assert_eq!(app_for_job("Notes", &open, &nothing), None);
+    }
+
+    #[test]
+    fn a_long_list_is_scrolled_and_read_until_enough_rows_are_in() {
+        use crate::agent::uiplan::fake::{node, FakeScreen};
+        let frame = |from: usize| {
+            let mut nodes = vec![node(0, "Window", "Inbox"), node(1, "Outline", ""), node(2, "Row", "Sent"), node(1, "Table", "Message List")];
+            nodes.extend((from..from + 4).map(|i| node(2, "Cell", &format!("Unread, sender {i}, subject {i}"))));
+            nodes
+        };
+        // Each frame is seen twice: once to read, and once more on the way back up.
+        let screen = Arc::new(FakeScreen::new(vec![frame(1), frame(4), frame(7), frame(7)], 1));
+        let b = bench("rows", true, screen.clone());
+        let read = b.tools.call("look", &json!({"what":"read","app":"Microsoft Outlook","rows":9}));
+        assert!(!read.error, "{read:?}");
+        assert!(read.text.starts_with("Microsoft Outlook: 10 rows of its list read over 3 screens\n"), "{}", read.text);
+        assert_eq!(read.text.matches("sender 4,").count(), 1, "a row seen on two screens is listed once");
+        assert!(read.text.contains("sender 1,") && read.text.contains("sender 10,") && read.text.contains("Sidebar: Sent"));
+        let log = screen.log();
+        assert_eq!(log.iter().filter(|l| l.starts_with("Scroll(12)") && l.contains("Table")).count(), 2, "{log:?}");
+        assert!(log.last().unwrap().starts_with("Scroll(-24)"), "the list is put back where it was: {log:?}");
+        // A list that ends says so instead of scrolling on.
+        let short = Arc::new(FakeScreen::new(vec![frame(1)], 1));
+        let b = bench("rows-end", true, short);
+        let read = b.tools.call("look", &json!({"what":"read","app":"Microsoft Outlook","rows":50}));
+        assert!(read.text.starts_with("Microsoft Outlook: 4 rows of its list read over 2 screens; that is the end of the list"), "{}", read.text);
+    }
+
+    #[test]
     fn a_project_is_found_by_ear_and_started_in_the_background() {
         let b = bench("project", true, Arc::new(NoScreen));
         let p = b.dir.join("home/Projects/wakanda");
@@ -961,7 +1140,7 @@ mod tests {
             assert!(started.text.contains("failed") || started.error, "{started:?}");
         }
         let none = b.tools.call("project", &json!({"action":"start","name":"atlantis"}));
-        assert!(none.error && none.text.contains("Projects: wakanda"), "{none:?}");
+        assert!(none.error && none.text.contains("inside one: wakanda"), "{none:?}");
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 
