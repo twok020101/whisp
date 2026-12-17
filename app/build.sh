@@ -4,7 +4,8 @@
 #   app/build.sh <path to the whisp binary> [out dir]   (default out: target/app)
 #
 # Signs with the certificate named by WHISP_SIGN_IDENTITY when set (a stable identity keeps
-# macOS permissions across updates), otherwise ad hoc for local testing.
+# macOS permissions across updates), otherwise ad hoc for local testing. WHISP_SIGN_KEYCHAIN
+# names the keychain that holds it, when it isn't in the search list (CI).
 set -euo pipefail
 cd "$(dirname "$0")"
 engine="${1:?path to the whisp binary}"
@@ -22,9 +23,11 @@ cp "$engine" "$app/Contents/Helpers/whisp"
 chmod 755 "$app/Contents/Helpers/whisp"
 if [ -f Resources/AppIcon.icns ]; then cp Resources/AppIcon.icns "$app/Contents/Resources/"; fi
 identity="${WHISP_SIGN_IDENTITY:--}"
+keychain=()
+if [ -n "${WHISP_SIGN_KEYCHAIN:-}" ]; then keychain=(--keychain "$WHISP_SIGN_KEYCHAIN"); fi
 # Inside out: the engine first, then the app, both with the hardened runtime off (the engine
 # loads Metal shaders it compiles at run time).
-codesign --force --sign "$identity" --identifier dev.whisp.engine "$app/Contents/Helpers/whisp"
-codesign --force --sign "$identity" --entitlements entitlements.plist "$app"
+codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} --identifier dev.whisp.engine "$app/Contents/Helpers/whisp"
+codesign --force --sign "$identity" ${keychain[@]+"${keychain[@]}"} --entitlements entitlements.plist "$app"
 codesign --verify --deep --strict "$app"
 echo "$app"
