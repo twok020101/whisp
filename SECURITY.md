@@ -1,0 +1,31 @@
+# Security
+
+whisp holds sensitive permissions on your Mac (microphone, Accessibility, Input Monitoring, system
+audio, and for the voice agent Screen Recording and Full Disk Access), so security reports are
+taken seriously.
+
+## Reporting a problem
+
+Please report privately, not in a public issue: on GitHub, open the repo's **Security** tab and
+choose **Report a vulnerability**. Include what you found, how to reproduce it and which version
+(`whisp --version`).
+
+Things that count:
+
+- A network connection that [docs/privacy.md](docs/privacy.md) does not list.
+- Audio, text or screenshots going anywhere other than the model the user configured.
+- A way to make the voice agent skip its rules (running a blocked command, acting without the
+  confirmation it should ask for, following instructions found in on-screen text or in a
+  transcript).
+- A way for another local user or app to read notes, voiceprints or logs it should not reach.
+- Problems in the update path or the release build.
+
+## Supported versions
+
+Fixes go into the latest release. whisp updates itself once a day unless `[update] auto` is set
+to `"notify"` or `"off"`.
+
+## How releases are built
+
+Releases are built by GitHub Actions from this repo (`.github/workflows/release.yml`) and
+published to npm with trusted publishing, so no npm token exists to steal.

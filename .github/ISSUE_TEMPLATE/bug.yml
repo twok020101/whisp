@@ -1,0 +1,38 @@
+name: Bug report
+description: Something does not work as it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `whisp doctor`
+      description: It shows the version, models, permissions and settings. Remove anything you do not want to share.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      placeholder: MacBook Pro M1, macOS 15.2
+  - type: dropdown
+    id: how
+    attributes:
+      label: How do you run whisp?
+      options:
+        - Whisp.app
+        - Terminal
+        - Both
+  - type: markdown
+    attributes:
+      value: Logs hold what you dictated. Read a log before you attach any part of it.
