@@ -8,6 +8,8 @@ mod config;
 mod diarize;
 mod dictionary;
 mod dictation;
+mod echo;
+mod heard;
 #[cfg(test)]
 mod eval;
 mod focus;
@@ -400,7 +402,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
-    std::thread::Builder::new().name("whisp-permissions".into()).spawn(permissions::ask_on_first_run)?;
+    std::thread::Builder::new().name("whisp-permissions".into()).spawn(permissions::ask_on_start)?;
     let (key_tx, key_rx) = std::sync::mpsc::channel();
     let (shortcuts, problems) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
     for p in problems {
@@ -599,8 +601,8 @@ fn doctor(cfg: &Config) -> Result<()> {
             Some(false) => "✗",
             None => "?",
         };
-        println!("{mark} {} ({}) for {}", p.name.to_lowercase(), p.why, permissions::host_app());
+        let note = if p.allowed.is_none() { ", not asked yet: whisp asks when it starts" } else { "" };
+        println!("{mark} {} ({}) for {}{note}", p.name.to_lowercase(), p.why, permissions::host_app());
     }
-    println!("  System Audio Recording (other people's voices in meetings) can't be read; macOS asks on first use.");
     Ok(())
 }

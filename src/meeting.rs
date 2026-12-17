@@ -15,6 +15,8 @@ use crate::overlay;
 use crate::config::Config;
 use crate::llm::Provider;
 use crate::platform::{self, AppAudioTap};
+use crate::echo::Echo;
+use crate::heard::Heard;
 use crate::focus::{self, Focus};
 use crate::stt::{self, Options, Piece, Transcriber};
 use crate::diarize::{Diarizer, TrackFile};
@@ -82,6 +84,11 @@ struct Tracks {
 
 /// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
 /// Without a calling app (a meeting in the room), only the microphone is recorded.
+/// What to do when whisp gets no sound from the call.
+const NO_CALL_SOUND: &str = "whisp hears no sound from the call, so everyone the microphone picks up is \
+    labelled as you. Allow your terminal app under System Settings → Privacy & Security → Screen & \
+    System Audio Recording, in \"System Audio Recording Only\", quit the terminal (⌘Q) and start whisp again.";
+
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
         return None;
@@ -90,6 +97,7 @@ fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
         Ok(t) => Some(t),
         Err(e) => {
             log::warn!("recording the microphone only; app audio unavailable: {e:#}");
+            status::push_alert("Can't record the call's sound".to_owned(), format!("{NO_CALL_SOUND} ({e:#})"));
             None
         }
     }
@@ -162,6 +170,9 @@ fn record(
     words.retain(|w| mention::find(w, &names).is_none());
     // Your voice, remembered across chunks, so colleagues behind you stay out of your lines.
     let mut mic_focus = Focus::new(cfg.dictation.background_db);
+    // The call played on the speakers and heard again by the microphone.
+    let mut echo = Echo::new();
+    let mut mic_heard_speech = false;
 
     let chunk = Duration::from_secs(u64::from(cfg.meeting.chunk_seconds.max(5)));
     let mut transcript = Transcript::default();
@@ -217,14 +228,16 @@ fn record(
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
         }
-        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(180) {
+        if !mic_heard_speech && !focus::audible(&pending_mic).is_empty() {
+            mic_heard_speech = true;
+        }
+        // A minute of talk in the room and not a sound from the call: the permission is missing
+        // (macOS then hands over silence rather than an error). Three minutes if nobody spoke.
+        let silent_for = if mic_heard_speech { 60 } else { 180 };
+        if tracks.app.is_some() && !app_heard_anything && !warned_silent && started.elapsed() > Duration::from_secs(silent_for) {
             warned_silent = true;
-            let body = "whisp hears no sound from the call. If others are talking, allow your terminal app \
-                        under System Settings → Privacy & Security → Screen & System Audio Recording, in \
-                        \"System Audio Recording Only\", then restart whisp. Until then only your microphone \
-                        is recorded.";
-            log::warn!("{body}");
-            status::push_alert("No sound from the call".to_owned(), body.to_owned());
+            log::warn!("{NO_CALL_SOUND}");
+            status::push_alert("No sound from the call".to_owned(), NO_CALL_SOUND.to_owned());
         }
 
         let mic_audio = std::mem::take(&mut pending_mic);
@@ -239,6 +252,8 @@ fn record(
             // In a room everyone is on the mic: keep every voice.
             focus::audible(&mic_audio)
         };
+        // On speakers the microphone hears the call too; that is the call track's, not yours.
+        let mic_keep = if tracks.app.is_some() { echo.strip(&mic_audio, &app_audio, mic_keep) } else { mic_keep };
         let mic_pieces = transcribe_kept(&stt, &mic_audio, &mic_keep, &opts);
         let app_pieces = transcribe_kept(&stt, &app_audio, &app_keep, &opts);
         for p in mic_pieces.iter().chain(app_pieces.iter()).flatten() {
@@ -253,6 +268,7 @@ fn record(
         let mut mic_lines = lines(mic_pieces, chunk_start_ms, &cfg.meeting.my_name, dict);
         let mut app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
         {
+            let people_watch = &people;
             let people = people.now();
             // Muted in Teams, the microphone is the office around you, not you on the call.
             // What you said to the voice agent is not part of the meeting.
@@ -267,9 +283,15 @@ fn record(
                 dropped_muted += before - mic_lines.len();
                 log::debug!("left out {} microphone line(s): you were muted in Teams", before - mic_lines.len());
             }
-            // With one other person unmuted, whatever the call says is theirs.
+            // Teams' captions say who spoke; without them, with one other person unmuted,
+            // whatever the call says is theirs.
+            let heard = people_watch.heard();
             for l in &mut app_lines {
-                if let Some(name) = people.alone(l.at_ms, l.end_ms) {
+                let captioned = heard
+                    .speaker(l.at_ms, l.end_ms, &l.text)
+                    .map(roster::display_name)
+                    .filter(|n| !n.eq_ignore_ascii_case(&cfg.meeting.my_name));
+                if let Some(name) = captioned.as_deref().or_else(|| people.alone(l.at_ms, l.end_ms)) {
                     l.speaker = name.to_owned();
                 }
             }
@@ -389,6 +411,8 @@ fn record(
 
 /// How often the Teams window is read for who is in the call and who is muted.
 const PEOPLE_EVERY: Duration = Duration::from_secs(3);
+/// How often to look whether you started sharing your screen (Teams is read at most every 2 s).
+const SHARING_EVERY: Duration = Duration::from_secs(1);
 /// Heard this long while one person alone was unmuted, a voice is remembered as theirs.
 const LEARN_ALONE_MS: u64 = 10_000;
 
@@ -517,6 +541,8 @@ fn ms_index(ms: u64) -> usize {
 /// on its own thread, so the readings go on while a chunk is being transcribed.
 struct PeopleWatch {
     timeline: Arc<Mutex<Timeline>>,
+    /// Teams' live captions, when they are on: who said what.
+    heard: Arc<Mutex<Heard>>,
     on_call: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -525,17 +551,34 @@ struct PeopleWatch {
 impl PeopleWatch {
     fn start(started: Instant) -> Self {
         let timeline = Arc::new(Mutex::new(Timeline::default()));
+        let heard = Arc::new(Mutex::new(Heard::default()));
         let on_call = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (timeline, on_call, done) = (timeline.clone(), on_call.clone(), done.clone());
+            let (timeline, heard, on_call, done) = (timeline.clone(), heard.clone(), on_call.clone(), done.clone());
             std::thread::Builder::new()
                 .name("teams-people".into())
                 .spawn(move || {
                     let mut told = false;
+                    let mut next_people = Instant::now();
                     while !done.load(Ordering::Relaxed) {
-                        let next = Instant::now() + PEOPLE_EVERY;
+                        let next = Instant::now() + SHARING_EVERY;
+                        // Captions never show on a shared screen.
+                        overlay::set_sharing(platform::teams_sharing());
                         if on_call.load(Ordering::Relaxed) {
+                            if let Some(shown) = platform::teams_captions() {
+                                let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
+                                if h.is_empty() && !shown.is_empty() {
+                                    log::info!("naming speakers from Teams' live captions");
+                                }
+                                h.observe(started.elapsed().as_millis() as u64, &shown);
+                            }
+                        }
+                        let people_due = Instant::now() >= next_people;
+                        if people_due {
+                            next_people = Instant::now() + PEOPLE_EVERY;
+                        }
+                        if people_due && on_call.load(Ordering::Relaxed) {
                             let at = started.elapsed().as_millis() as u64;
                             if let Some(tiles) = platform::teams_tiles() {
                                 let seen: Vec<_> = tiles.iter().filter_map(|t| roster::parse_tile(t)).collect();
@@ -555,12 +598,16 @@ impl PeopleWatch {
                 .map_err(|e| log::warn!("who is unmuted in Teams won't be read: {e}"))
                 .ok()
         };
-        Self { timeline, on_call, done, thread }
+        Self { timeline, heard, on_call, done, thread }
     }
 
     /// Reads the window only while the call's own audio is being recorded.
     fn on_call(&self, on: bool) {
         self.on_call.store(on, Ordering::Relaxed);
+    }
+
+    fn heard(&self) -> std::sync::MutexGuard<'_, Heard> {
+        self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn now(&self) -> std::sync::MutexGuard<'_, Timeline> {
@@ -569,6 +616,7 @@ impl PeopleWatch {
 
     fn finish(mut self) -> Timeline {
         self.done.store(true, Ordering::Relaxed);
+        overlay::set_sharing(false);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

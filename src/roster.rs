@@ -32,8 +32,8 @@ pub struct Person {
 }
 
 /// Reads a participant tile's accessible title, as new Teams writes it:
-/// `diwakar mishra (Product, KSL), Has control of production tools, muted, Context menu is
-/// available`, or for your own tile `Myself video, kshitij kurandwad (IT Apps, KSL), …, Muted,
+/// `neha kapoor (Product, Acme), Has control of production tools, muted, Context menu is
+/// available`, or for your own tile `Myself video, alex lee (Team, Acme), …, Muted,
 /// Has context menu`. Anything else is not a tile.
 pub fn parse_tile(title: &str) -> Option<Person> {
     let lower = title.to_ascii_lowercase();
@@ -66,9 +66,9 @@ pub fn parse_tile(title: &str) -> Option<Person> {
     Some(Person { name, muted, me })
 }
 
-/// "diwakar mishra (Product, KSL)" → "Diwakar Mishra": the team in brackets goes, and a name
+/// "neha kapoor (Product, Acme)" → "Neha Kapoor": the team in brackets goes, and a name
 /// written all in lower case gets capitals.
-fn display_name(raw: &str) -> String {
+pub fn display_name(raw: &str) -> String {
     let base = match raw.find(" (") {
         Some(i) if raw.trim_end().ends_with(')') => &raw[..i],
         _ => raw,
@@ -278,7 +278,7 @@ impl Timeline {
     }
 }
 
-/// "Diwakar" from an earlier call and "Diwakar Mishra" on the roster are the same person.
+/// "Neha" from an earlier call and "Neha Kapoor" on the roster are the same person.
 fn same_person(roster: &str, known: &str) -> bool {
     let (r, k) = (roster.to_lowercase(), known.to_lowercase());
     r == k || (r.split_whitespace().next() == k.split_whitespace().next() && !k.contains(' '))
@@ -293,7 +293,7 @@ mod tests {
     }
 
     fn me(muted: bool) -> Person {
-        Person { name: "Kshitij Kurandwad".into(), muted, me: true }
+        Person { name: "Alex Lee".into(), muted, me: true }
     }
 
     fn name(named: &BTreeMap<usize, (String, Basis)>, voice: usize) -> Option<&str> {
@@ -316,71 +316,71 @@ mod tests {
     #[test]
     fn tiles_read_as_teams_writes_them() {
         let other = parse_tile(
-            "diwakar mishra (Product, KSL), Has control of production tools, muted, Context menu is available",
+            "neha kapoor (Product, Acme), Has control of production tools, muted, Context menu is available",
         )
         .unwrap();
-        assert_eq!(other, p("Diwakar Mishra", true));
-        let open = parse_tile("prasad subramanian (Product, KSL), Has control of production tools, Context menu is available").unwrap();
-        assert_eq!(open, p("Prasad Subramanian", false));
+        assert_eq!(other, p("Neha Kapoor", true));
+        let open = parse_tile("vikram rao (Product, Acme), Has control of production tools, Context menu is available").unwrap();
+        assert_eq!(open, p("Vikram Rao", false));
         let mine = parse_tile(
-            "Myself video, kshitij kurandwad (IT Apps, KSL), Has control of production tools, Muted, Has context menu",
+            "Myself video, alex lee (Team, Acme), Has control of production tools, Muted, Has context menu",
         )
         .unwrap();
         assert_eq!(mine, me(true));
         let guest = parse_tile("Sam O'Neil (Guest), Context menu is available").unwrap();
         assert_eq!(guest, p("Sam O'Neil", false));
         assert_eq!(parse_tile("Unmute mic"), None);
-        assert_eq!(parse_tile("Transcription started by diwakar mishra (Product, KSL)."), None);
+        assert_eq!(parse_tile("Transcription started by neha kapoor (Product, Acme)."), None);
     }
 
     #[test]
     fn your_mute_and_the_one_unmuted_person() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 10, &[me(true), p("Diwakar", false), p("Amit", true)]);
-        fill(&mut t, 12, 20, &[me(false), p("Diwakar", false), p("Amit", false)]);
+        fill(&mut t, 0, 10, &[me(true), p("Neha", false), p("Sam", true)]);
+        fill(&mut t, 12, 20, &[me(false), p("Neha", false), p("Sam", false)]);
         assert!(t.me_muted(1_000, 9_000));
         assert!(!t.me_muted(9_000, 13_000), "you unmuted at 12 s");
         assert!(!t.me_muted(15_000, 18_000));
-        assert_eq!(t.alone(1_000, 9_000), Some("Diwakar"));
+        assert_eq!(t.alone(1_000, 9_000), Some("Neha"));
         assert_eq!(t.alone(15_000, 18_000), None, "two unmuted: not told by mute state");
-        assert_eq!(t.alone(9_000, 13_000), None, "Amit unmuted at 12 s");
+        assert_eq!(t.alone(9_000, 13_000), None, "Sam unmuted at 12 s");
         let late = Timeline::default();
         assert!(!late.me_muted(0, 1_000), "nothing read: not muted");
-        assert_eq!(t.names(), vec!["Diwakar", "Amit"]);
+        assert_eq!(t.names(), vec!["Neha", "Sam"]);
     }
 
     #[test]
     fn a_voice_heard_while_one_person_was_unmuted_is_theirs() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 30, &[me(true), p("Diwakar", false), p("Amit", true)]);
+        fill(&mut t, 0, 30, &[me(true), p("Neha", false), p("Sam", true)]);
         let named = t.name_voices(&[turn(2, 20, 0)], &BTreeMap::new());
-        assert_eq!(name(&named, 0), Some("Diwakar"));
+        assert_eq!(name(&named, 0), Some("Neha"));
         assert_eq!(named[&0].1, Basis::Alone(18_000));
     }
 
     #[test]
     fn two_unmuted_and_both_talking_are_told_apart() {
         let mut t = Timeline::default();
-        // Diwakar alone for a while, then Prasad unmutes too and they talk over each other.
-        fill(&mut t, 0, 10, &[me(true), p("Diwakar", false), p("Prasad", true), p("Amit", true)]);
-        fill(&mut t, 12, 60, &[me(true), p("Diwakar", false), p("Prasad", false), p("Amit", true)]);
+        // Neha alone for a while, then Vikram unmutes too and they talk over each other.
+        fill(&mut t, 0, 10, &[me(true), p("Neha", false), p("Vikram", true), p("Sam", true)]);
+        fill(&mut t, 12, 60, &[me(true), p("Neha", false), p("Vikram", false), p("Sam", true)]);
         let turns = [
-            turn(1, 9, 0),   // Diwakar, alone
+            turn(1, 9, 0),   // Neha, alone
             turn(14, 20, 1), // the other voice
             turn(18, 26, 0), // overlapping
             turn(26, 40, 1),
             turn(40, 50, 0),
         ];
         let named = t.name_voices(&turns, &BTreeMap::new());
-        assert_eq!(name(&named, 0), Some("Diwakar"));
-        assert_eq!(name(&named, 1), Some("Prasad"), "the only other person unmuted");
+        assert_eq!(name(&named, 0), Some("Neha"));
+        assert_eq!(name(&named, 1), Some("Vikram"), "the only other person unmuted");
         assert_eq!(named[&1].1, Basis::Elimination);
     }
 
     #[test]
     fn two_unmuted_with_nothing_else_to_go_on_stay_unnamed() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 60, &[me(true), p("Diwakar", false), p("Prasad", false), p("Amit", true)]);
+        fill(&mut t, 0, 60, &[me(true), p("Neha", false), p("Vikram", false), p("Sam", true)]);
         let named = t.name_voices(&[turn(2, 20, 0), turn(20, 40, 1)], &BTreeMap::new());
         assert!(named.is_empty(), "either could be either: {named:?}");
     }
@@ -388,28 +388,28 @@ mod tests {
     #[test]
     fn a_voiceprint_settles_who_is_who_when_two_are_unmuted() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 60, &[me(true), p("Diwakar Mishra", false), p("Prasad Subramanian", false), p("Amit", true)]);
-        let known = BTreeMap::from([(1, "Prasad".to_owned())]);
+        fill(&mut t, 0, 60, &[me(true), p("Neha Kapoor", false), p("Vikram Rao", false), p("Sam", true)]);
+        let known = BTreeMap::from([(1, "Vikram".to_owned())]);
         let named = t.name_voices(&[turn(2, 20, 0), turn(20, 40, 1)], &known);
-        assert_eq!(name(&named, 1), Some("Prasad"));
-        assert_eq!(name(&named, 0), Some("Diwakar Mishra"));
+        assert_eq!(name(&named, 1), Some("Vikram"));
+        assert_eq!(name(&named, 0), Some("Neha Kapoor"));
     }
 
     #[test]
     fn a_voiceprint_of_someone_muted_at_the_time_is_not_used() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 60, &[me(true), p("Diwakar", false), p("Amit", true)]);
-        let known = BTreeMap::from([(0, "Amit".to_owned())]);
+        fill(&mut t, 0, 60, &[me(true), p("Neha", false), p("Sam", true)]);
+        let known = BTreeMap::from([(0, "Sam".to_owned())]);
         let named = t.name_voices(&[turn(2, 30, 0)], &known);
-        assert_eq!(name(&named, 0), Some("Diwakar"));
+        assert_eq!(name(&named, 0), Some("Neha"));
     }
 
     #[test]
     fn nothing_is_guessed_across_a_gap_in_the_readings() {
         let mut t = Timeline::default();
-        fill(&mut t, 0, 10, &[me(true), p("Asha", false), p("Prasad", true)]);
+        fill(&mut t, 0, 10, &[me(true), p("Asha", false), p("Vikram", true)]);
         // No readings for 30 s, then the same picture again.
-        fill(&mut t, 40, 60, &[me(true), p("Asha", false), p("Prasad", true)]);
+        fill(&mut t, 40, 60, &[me(true), p("Asha", false), p("Vikram", true)]);
         assert!(t.me_muted(4_000, 8_000));
         assert!(!t.me_muted(20_000, 25_000), "you may have unmuted while nobody looked");
         assert_eq!(t.alone(20_000, 25_000), None);
@@ -422,10 +422,10 @@ mod tests {
     #[test]
     fn a_late_mute_icon_does_not_rule_someone_out() {
         let mut t = Timeline::default();
-        // Prasad unmutes at 10 s, but starts talking at 9.5 s (Teams showed it late).
-        fill(&mut t, 0, 8, &[me(true), p("Diwakar", true), p("Prasad", true)]);
-        fill(&mut t, 10, 60, &[me(true), p("Diwakar", true), p("Prasad", false)]);
+        // Vikram unmutes at 10 s, but starts talking at 9.5 s (Teams showed it late).
+        fill(&mut t, 0, 8, &[me(true), p("Neha", true), p("Vikram", true)]);
+        fill(&mut t, 10, 60, &[me(true), p("Neha", true), p("Vikram", false)]);
         let named = t.name_voices(&[Turn { start_ms: 9_500, end_ms: 40_000, speaker: 0 }], &BTreeMap::new());
-        assert_eq!(name(&named, 0), Some("Prasad"));
+        assert_eq!(name(&named, 0), Some("Vikram"));
     }
 }
