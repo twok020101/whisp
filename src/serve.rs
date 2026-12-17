@@ -37,6 +37,7 @@ pub struct Engine {
     pub keys: Sender<KeyEvent>,
     pub manual: Arc<meeting::Manual>,
     pub agent: Arc<agent::Switch>,
+    pub shortcuts: Arc<crate::shortcut::Shortcuts>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -244,6 +245,54 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             };
             config::save_setting_item(None, "agent", "enabled", toml_edit::value(on))?;
             json!({"on": e.agent.on(), "problem": problem})
+        }
+        // The terminal's whisp, drawing this engine's state (see attach.rs).
+        "snapshot" => {
+            let e = ENGINE.get();
+            json!({
+                "status": status::to_wire(&status::snapshot()),
+                "agent_on": e.is_some_and(|e| e.agent.on()),
+                "keyboard_blocked": e.is_some_and(|e| e.shortcuts.keyboard_blocked()),
+            })
+        }
+        "shortcut" => {
+            let section = str_arg(req, "action")?;
+            let action = crate::shortcut::Action::ALL
+                .into_iter()
+                .find(|a| a.section() == section)
+                .ok_or_else(|| anyhow!("no shortcut called {section:?}"))?;
+            let shortcut = req.get("value").and_then(Value::as_str).filter(|s| !s.is_empty()).map(crate::shortcut::Shortcut::parse).transpose()?;
+            engine()?.shortcuts.set(action, shortcut)?;
+            json!(true)
+        }
+        "capture" => {
+            // The next shortcut pressed, for the terminal's settings; this connection waits.
+            let e = engine()?;
+            if e.shortcuts.keyboard_blocked() {
+                return Err(anyhow!(crate::shortcut::keyboard_blocked_help()));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            e.shortcuts.start_capture(move |pressed| {
+                let _ = tx.send(pressed);
+            });
+            match rx.recv_timeout(std::time::Duration::from_secs(60)) {
+                Ok(pressed) => json!(pressed.map(|s| s.to_string())),
+                Err(_) => {
+                    e.shortcuts.cancel_capture();
+                    Value::Null
+                }
+            }
+        }
+        "capture_cancel" => {
+            if let Some(e) = ENGINE.get() {
+                e.shortcuts.cancel_capture();
+            }
+            json!(true)
+        }
+        "reload_config" => {
+            let fresh = Config::load(None).context("reading the config file")?;
+            config::set_live(Arc::new(fresh));
+            json!(true)
         }
         "agent_listen" => json!(engine()?.agent.listen()),
         "agent_stop" => {

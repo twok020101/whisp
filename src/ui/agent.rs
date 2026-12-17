@@ -58,7 +58,10 @@ impl App {
     }
 
     pub(super) fn agent_on(&self) -> bool {
-        self.agent.as_ref().is_some_and(|a| a.on())
+        match &self.remote {
+            Some(r) => r.agent_on(),
+            None => self.agent.as_ref().is_some_and(|a| a.on()),
+        }
     }
 
     // ---------- doing ----------
@@ -73,6 +76,22 @@ impl App {
         self.cfg = crate::config::update_live(&self.cfg, |c| c.agent.enabled = on);
         if let Err(e) = saved {
             self.notify_tone(format!("Not saved for next time: {e:#}"), Tone::Warn);
+        }
+        if let Some(r) = self.remote.clone() {
+            // Whisp.app saves it too; it reads the app map and loads the wake word, off this thread.
+            self.agent_starting = on;
+            let tx = self.tx.clone();
+            std::thread::spawn(move || {
+                let r = r.request("agent", serde_json::json!({"on": on})).map_err(|e| format!("{e:#}"));
+                if on {
+                    let problem = r.map(|v| v.get("problem").and_then(serde_json::Value::as_str).map(str::to_owned));
+                    let _ = tx.send(Msg::AgentStarted(problem));
+                }
+            });
+            if !on {
+                self.notify_tone("Agent off: it stopped listening (saved)", Tone::Info);
+            }
+            return;
         }
         let Some(switch) = self.agent.clone() else {
             self.notify_tone(format!("Agent {} (saved): restart whisp for it to take effect", if on { "on" } else { "off" }), Tone::Info);
@@ -114,8 +133,13 @@ impl App {
 
     /// Listens for a request, hands-free, as if its key were tapped.
     pub(super) fn talk_to_agent(&mut self) {
+        let listening = match (&self.remote, &self.agent) {
+            (Some(r), _) => r.request("agent_listen", serde_json::json!({})).ok().and_then(|v| v.as_bool()).unwrap_or(false),
+            (None, Some(a)) => a.listen(),
+            _ => false,
+        };
         match &self.agent {
-            Some(a) if a.listen() => self.notify_tone("Listening: say what you want, it goes when you pause", Tone::Info),
+            _ if listening => self.notify_tone("Listening: say what you want, it goes when you pause", Tone::Info),
             _ if self.agent_starting => self.notify("The agent is still starting"),
             _ => self.notify_tone("The agent is off: press o to switch it on", Tone::Warn),
         }
@@ -144,6 +168,8 @@ impl App {
             KeyCode::Esc => {
                 if !self.activity_filter.is_empty() {
                     self.activity_filter.clear();
+                } else if let Some(r) = &self.remote {
+                    let _ = r.request("agent_stop", serde_json::json!({}));
                 } else if let Some(a) = &self.agent {
                     a.escape();
                 }

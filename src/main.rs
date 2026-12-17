@@ -3,6 +3,7 @@
 
 mod agent;
 mod app;
+mod attach;
 mod audio;
 mod background;
 mod config;
@@ -426,7 +427,16 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::App { action: AppAction::Install { no_open } } => app::install(!no_open),
         Command::App { action: AppAction::Uninstall } => app::uninstall(),
+        Command::Start if attach::wanted() => {
+            attach::connect()?;
+            println!("whisp is running in Whisp.app (menu bar). Quit it from there, or `whisp stop`.");
+            Ok(())
+        }
         Command::Start => background::start(cli.config.as_deref()),
+        Command::Stop if attach::wanted() => {
+            let _ = std::process::Command::new("osascript").args(["-e", "quit app \"Whisp\""]).status();
+            background::stop()
+        }
         Command::Stop => background::stop(),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
@@ -456,10 +466,27 @@ fn real_main(cli: Cli) -> Result<()> {
                 run(cfg, !no_meetings)
             }
         }
+        Command::Ui if attach::wanted() => {
+            // Whisp.app does the listening, with its permissions; this window shows and steers it.
+            let remote = attach::connect()?;
+            let (stt, llm) = engines(&cfg)?;
+            let (shortcuts, _) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+            let (shortcuts, _) = shortcuts.with_agent(&cfg.agent.hotkey);
+            let shortcuts = Arc::new(shortcuts);
+            let quit = Arc::new(AtomicBool::new(false));
+            remote.mirror(shortcuts.clone(), quit.clone());
+            let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+            let ui = ui::Parts { stt: stt.clone(), llm, shortcuts, manual, agent: None, remote: Some(remote) };
+            let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
+            quit.store(true, Ordering::Relaxed);
+            stt.unload();
+            crate::stt::unload_all();
+            result
+        }
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()) };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()), remote: None };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -725,7 +752,7 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         serve::listen(move || {
             let cfg = config::live_or(&cfg);
             let bg = start_background(&cfg, meetings)?;
-            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone() };
+            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone() };
             STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
             Ok(engine)
         })?;
