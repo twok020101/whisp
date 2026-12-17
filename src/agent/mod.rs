@@ -140,7 +140,36 @@ impl Core {
 fn system(cfg: &Config, tools: &Toolbox) -> String {
     let apps = tools.apps.read().map(|a| a.render()).unwrap_or_default();
     let names: Vec<String> = projects::list(&tools.project_roots).into_iter().take(60).map(|p| p.name).collect();
-    brain::system_prompt(&cfg.meeting.my_name, &apps, &tools.memory.render(), &names.join(", "), tools.screenshots)
+    let mut p = brain::system_prompt(&cfg.meeting.my_name, &apps, &tools.memory.render(), &names.join(", "), tools.screenshots);
+    let people = known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 80);
+    if !people.is_empty() {
+        p.push_str(&format!(
+            "\nPeople they work with (from their meetings). A name you hear is often one of these misheard: take the \
+             closest.\n{}\n",
+            people.join(", ")
+        ));
+    }
+    p
+}
+
+/// Names of the people the user meets, those met most first: Teams-named colleagues from
+/// `people.json`, then the voices whisp knows. Only names (no team or company), never
+/// placeholders like "Speaker 2".
+fn known_people(profiles: &crate::profiles::Profiles, voices: &crate::voices::Voices, limit: usize) -> Vec<String> {
+    let mut by_meetings: Vec<(&String, u32)> = profiles.people.iter().map(|(n, p)| (n, p.meetings)).collect();
+    by_meetings.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let mut out: Vec<String> = Vec::new();
+    for name in by_meetings.into_iter().map(|(n, _)| n).chain(voices.voices.keys()) {
+        let name = name.split(" (").next().unwrap_or(name).trim();
+        if name.is_empty() || crate::voices::is_placeholder(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.push(name.to_owned());
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
 }
 
 fn bedrock(cfg: &Config, tools: Arc<Toolbox>, system: String, rt: &'static Runtime) -> Box<dyn Brain> {
@@ -257,6 +286,16 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
     let mut words = dictionary::dictation_vocabulary(cfg);
     if called {
         words.insert(0, "Hey Wisp".to_owned());
+    }
+    // Requests name colleagues ("message Asha on Teams"): the people the user meets most are
+    // hints too, within what Whisper's prompt holds.
+    for name in known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 40) {
+        if words.len() >= crate::profiles::MAX_HINTS {
+            break;
+        }
+        if !words.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            words.push(name);
+        }
     }
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
@@ -896,8 +935,9 @@ impl Call {
             (Call::None, _) => None,
             (Call::Open, Kind::Wake | Kind::FollowUp | Kind::CutIn) => Some(
                 "They are in a meeting and the meeting can hear their microphone, so this may have been said to the \
-                 people in the meeting, not to you. Act only if it is clearly a request for you; otherwise reply with \
-                 nothing and do nothing. Your reply is shown on screen, not spoken: keep it very short.",
+                 people in the meeting, not to you. Act only if it is clearly a request for you, or a short reply that \
+                 continues what you just did or asked (a name, a correction, an answer); otherwise reply with nothing \
+                 and do nothing. Your reply is shown on screen, not spoken: keep it very short.",
             ),
             _ => Some("They are in a meeting. Your reply is shown on screen, not spoken: keep it very short."),
         }
@@ -1904,5 +1944,18 @@ mod tests {
         assert_eq!(yes_or_no("where does it go"), None);
         assert_eq!(answer_language("auto"), "en");
         assert_eq!(answer_language("hi"), "hi");
+    }
+
+    #[test]
+    fn known_people_are_names_only_most_met_first() {
+        let mut profiles = crate::profiles::Profiles::default();
+        for (name, meetings) in [("Rohan Das (Payments, Acme)", 2), ("Asha Verma", 9), ("Speaker 2", 30)] {
+            profiles.people.insert(name.into(), crate::profiles::Profile { meetings, ..Default::default() });
+        }
+        let mut voices = crate::voices::Voices::default();
+        voices.voices.insert("asha verma".into(), Default::default());
+        voices.voices.insert("Meera Iyer".into(), Default::default());
+        assert_eq!(known_people(&profiles, &voices, 10), ["Asha Verma", "Rohan Das", "Meera Iyer"]);
+        assert_eq!(known_people(&profiles, &voices, 1), ["Asha Verma"]);
     }
 }

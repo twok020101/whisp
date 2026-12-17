@@ -14,6 +14,7 @@ mod heard;
 mod eval;
 mod focus;
 mod live;
+mod logfile;
 mod llm;
 mod meeting;
 mod myvoice;
@@ -152,6 +153,15 @@ enum Command {
     },
     /// Run whisp in the background, without a terminal (dictation, meetings, agent).
     Start,
+    /// Where whisp's log files are; --bundle zips the last days to share for debugging.
+    Logs {
+        /// Make a zip of the last 3 days of logs and your settings, on the Desktop.
+        #[arg(long)]
+        bundle: bool,
+        /// Also print the last N lines of today's log.
+        #[arg(long, short = 'n', default_value_t = 20)]
+        lines: usize,
+    },
     /// Stop whisp running in the background.
     Stop,
     /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
@@ -160,6 +170,20 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+}
+
+impl Command {
+    /// The name lines in the log file carry, so the UI's lines can be told from the agent's.
+    fn log_name(&self) -> &'static str {
+        match self {
+            Command::Ui => "ui",
+            Command::Run { .. } => "run",
+            Command::Ask { .. } | Command::Agent { .. } | Command::AgentMcp { .. } => "agent",
+            Command::Meeting { .. } => "meeting",
+            Command::Overlay => "overlay",
+            _ => "cli",
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -199,17 +223,27 @@ fn main() {
         use std::io::IsTerminal;
         cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false } });
     }
-    if matches!(cli.command, Some(Command::Ui)) {
-        let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
-        let _ = log::set_boxed_logger(Box::new(status::UiLogger { level }));
-        log::set_max_level(level);
+    let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
+    let background = std::env::var_os(background::CHILD_ENV).is_some();
+    let inner: Box<dyn log::Log> = if matches!(cli.command, Some(Command::Ui)) {
+        Box::new(status::UiLogger { level })
     } else {
-        let level = if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(level))
-            .format_timestamp(None)
-            .format_target(false)
-            .init();
+        // In the background the day file has everything; its terminal output (whisp.log)
+        // keeps only warnings and crashes.
+        let filter = if background { "whisp=warn" } else if cli.verbose { "whisp=debug,whisper_rs=info" } else { "whisp=info" };
+        Box::new(
+            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(filter))
+                .format_timestamp(None)
+                .format_target(false)
+                .build(),
+        )
+    };
+    let who = if background { "background" } else { cli.command.as_ref().map_or("cli", Command::log_name) };
+    if log::set_boxed_logger(Box::new(logfile::Tee::new(inner, level, who))).is_ok() {
+        log::set_max_level(level);
     }
+    logfile::log_panics();
+    log::info!("whisp {} started ({who})", env!("CARGO_PKG_VERSION"));
     whisper_rs::install_logging_hooks();
     let result = real_main(cli);
     // A Whisper model still loaded at exit makes the Metal backend abort ("Abort trap: 6").
@@ -319,6 +353,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Start => background::start(cli.config.as_deref()),
+        Command::Logs { bundle, lines } => logfile::command(bundle, lines),
         Command::Stop => background::stop(),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Overlay => overlay::run(),

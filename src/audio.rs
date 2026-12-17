@@ -140,6 +140,8 @@ pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> 
     let supported = device.default_input_config().context("reading microphone format")?;
     let channels = supported.channels() as usize;
     let rate = supported.sample_rate().0;
+    // Which microphone each recording used (AirPods and the built-in one hear very differently).
+    log::info!("microphone: {} ({rate} Hz)", device.name().unwrap_or_else(|_| "unnamed".into()));
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
     let buffer = SharedBuffer::new(rate);

@@ -13,6 +13,9 @@ use anyhow::{bail, Context, Result};
 
 use crate::config;
 
+/// Set on the background whisp, so it logs to its day file and keeps its terminal output short.
+pub const CHILD_ENV: &str = "WHISP_BACKGROUND";
+
 fn pid_file() -> PathBuf {
     config::data_dir().join("whisp.pid")
 }
@@ -42,6 +45,7 @@ pub fn start(config_file: Option<&Path>) -> Result<()> {
     if let Some(c) = config_file {
         cmd.arg("--config").arg(c);
     }
+    cmd.env(CHILD_ENV, "1");
     cmd.arg("run").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
     {
@@ -58,7 +62,7 @@ pub fn start(config_file: Option<&Path>) -> Result<()> {
         bail!("whisp stopped right away ({status}); see {}", log_file().display());
     }
     println!("whisp is running in the background (pid {}).", child.id());
-    println!("log: {}", log_file().display());
+    println!("log: {}", crate::logfile::dir().display());
     println!("`whisp stop` ends it.");
     Ok(())
 }
