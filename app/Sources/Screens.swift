@@ -1,0 +1,431 @@
+import AppKit
+import SwiftUI
+
+// MARK: Meetings
+
+struct MeetingsView: View {
+    @EnvironmentObject var m: AppModel
+    @State private var query = ""
+    @State private var contents: MeetingContents?
+    @State private var tab = 0
+    @State private var hits: [String]? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(alignment: .bottom) {
+                PageTitle(title: "Meetings", subtitle: "Notes and transcripts of your calls, saved as Markdown in \(folder).")
+                Spacer()
+                Button { m.toggleMeeting() } label: {
+                    Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
+                }.buttonStyle(PrimaryButton())
+            }
+            HStack(alignment: .top, spacing: 20) {
+                list.frame(width: 260)
+                detail
+            }
+        }
+        .onAppear {
+            m.refreshMeetings()
+            if let id = m.selectedMeeting ?? m.meetings.first?.id { open(id) }
+        }
+        .onChange(of: m.meetings) { _, all in
+            if contents == nil, let id = m.selectedMeeting ?? all.first?.id { open(id) }
+        }
+    }
+
+    private var folder: String {
+        ((m.setting("meeting", "notes_dir") as? String) ?? "~/Notes/whisp").replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    }
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Night.innerMeta)
+                TextField("Search notes and transcripts", text: $query)
+                    .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                    .onSubmit(search)
+                    .onChange(of: query) { _, q in if q.isEmpty { hits = nil } }
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+            VStack(spacing: 2) {
+                let shown = m.meetings.filter { hits == nil || hits!.contains($0.id) }
+                if shown.isEmpty {
+                    Text(hits == nil ? "No meetings yet." : "Nothing found.").font(Night.font(11)).foregroundStyle(Night.innerMeta).padding(10)
+                }
+                ForEach(shown) { meet in
+                    Button { open(meet.id) } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack {
+                                Text(meet.title).font(Night.font(12)).foregroundStyle(Night.innerTitle).lineLimit(1)
+                                Spacer()
+                                if meet.live { Badge(text: "Live", kind: .live) }
+                            }
+                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people"]
+                                .compactMap { $0 }.joined(separator: " · "))
+                                .font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                        }
+                        .padding(.horizontal, 12).padding(.vertical, 9)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(contents?.meeting.id == meet.id ? Night.bubble : .clear))
+                        .contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                }
+            }
+            .padding(6)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if let c = contents {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(c.meeting.title).font(Night.font(16)).foregroundStyle(Night.head)
+                        Text([c.meeting.date, c.meeting.minutes.map { "\($0) min" }].compactMap { $0 }.joined(separator: " · "))
+                            .font(Night.font(11)).foregroundStyle(Night.innerMeta)
+                    }
+                    Spacer()
+                    if let p = c.path {
+                        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+                            .buttonStyle(GhostButton())
+                    }
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(tab == 0 ? c.notes : c.transcript.joined(separator: "\n"), forType: .string)
+                    }.buttonStyle(GhostButton())
+                }
+                if !c.meeting.speakers.isEmpty {
+                    HStack(spacing: 6) {
+                        ForEach(c.meeting.speakers, id: \.self) { s in
+                            HStack(spacing: 6) {
+                                NameChip(name: s).scaleEffect(0.8).frame(width: 20, height: 20)
+                                Text(s).font(Night.font(11)).foregroundStyle(Night.innerTitle)
+                            }
+                            .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
+                            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                        }
+                    }
+                }
+                Seg(options: [(0, "Notes"), (1, "Transcript")], selection: $tab)
+                CardBox {
+                    if tab == 0 {
+                        if c.notes.isEmpty {
+                            Text("No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
+                        } else {
+                            Markdown(text: c.notes)
+                        }
+                    } else {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(c.transcript.enumerated()), id: \.offset) { _, l in TranscriptLine(line: l) }
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            CardBox { Text("Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
+        }
+    }
+
+    private func open(_ id: String) {
+        m.selectedMeeting = id
+        m.engine.call("meeting_read", ["id": id], as: MeetingContents.self) { r in
+            if case .success(let c) = r { contents = c }
+        }
+    }
+
+    private func search() {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { hits = nil; return }
+        m.engine.request("search", ["q": q]) { r in
+            if case .success(let v) = r, let arr = v as? [[String: Any]] {
+                hits = Array(Set(arr.compactMap { $0["id"] as? String }))
+            }
+        }
+    }
+}
+
+/// `[mm:ss] Speaker (lang): text`
+struct TranscriptLine: View {
+    var line: String
+    var body: some View {
+        let (time, rest) = split(line)
+        HStack(alignment: .top, spacing: 10) {
+            Text(time).font(Night.font(10).monospacedDigit()).foregroundStyle(Night.innerMeta).frame(width: 42, alignment: .leading)
+            CaptionLine(line: rest)
+        }
+    }
+    private func split(_ l: String) -> (String, String) {
+        guard l.hasPrefix("["), let close = l.firstIndex(of: "]") else { return ("", l) }
+        let t = String(l[l.index(after: l.startIndex)..<close])
+        var rest = String(l[l.index(after: close)...]).trimmingCharacters(in: .whitespaces)
+        // Drop the language tag after the name: "Priya (en): …" → "Priya: …"
+        if let colon = rest.firstIndex(of: ":"), let paren = rest[..<colon].lastIndex(of: "(") {
+            rest = rest[..<paren].trimmingCharacters(in: .whitespaces) + String(rest[colon...])
+        }
+        return (t, rest)
+    }
+}
+
+/// Just enough Markdown for meeting notes: headings, bullets, checkboxes, bold.
+struct Markdown: View {
+    var text: String
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, raw in
+                let line = String(raw)
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if t.isEmpty {
+                    Color.clear.frame(height: 2)
+                } else if t.hasPrefix("#") {
+                    Text(t.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces))
+                        .font(Night.font(13, .medium)).foregroundStyle(Night.head).padding(.top, 6)
+                } else if t.hasPrefix("- [ ]") || t.hasPrefix("- [x]") {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: t.hasPrefix("- [x]") ? "checkmark.square" : "square").font(.system(size: 11)).foregroundStyle(Night.innerMeta)
+                        inline(String(t.dropFirst(5)))
+                    }
+                } else if t.hasPrefix("- ") || t.hasPrefix("* ") {
+                    HStack(alignment: .top, spacing: 8) {
+                        Text("•").foregroundStyle(Night.innerMeta)
+                        inline(String(t.dropFirst(2)))
+                    }.padding(.leading, CGFloat(line.prefix(while: { $0 == " " }).count) * 6)
+                } else {
+                    inline(t)
+                }
+            }
+        }
+        .textSelection(.enabled)
+    }
+    private func inline(_ s: String) -> some View {
+        Text((try? AttributedString(markdown: s)) ?? AttributedString(s))
+            .font(Night.font(12)).foregroundStyle(Night.innerTitle).lineSpacing(3)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: Agent
+
+struct AgentView: View {
+    @EnvironmentObject var m: AppModel
+    @State private var requests: [AgentRequest] = []
+    @State private var memory: [MemoryEntry] = []
+    @State private var query = ""
+    @State private var open: Int?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            HStack(alignment: .bottom) {
+                PageTitle(title: "Agent", subtitle: m.agentOn
+                          ? "Say “wisp” or hold \(describe(m.setting("agent", "hotkey"))), then ask. Everything it did is listed here."
+                          : "The agent acts on your Mac when you ask: opens apps, drafts mail, starts projects.")
+                Spacer()
+                Toggle(isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })) {
+                    Text(m.agentOn ? "On" : "Off").font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                }.toggleStyle(.switch).controlSize(.small)
+                if m.agentOn {
+                    Button { m.agentListen() } label: { Label("Ask", systemImage: "waveform") }.buttonStyle(PrimaryButton())
+                }
+            }
+            HStack(alignment: .top, spacing: 20) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(Night.innerMeta)
+                        TextField("Search what it did", text: $query).textFieldStyle(.plain).font(Night.font(12))
+                            .onSubmit(load)
+                    }
+                    .padding(.horizontal, 10).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                    VStack(spacing: 4) {
+                        if requests.isEmpty {
+                            Text("Nothing yet.").font(Night.font(12)).foregroundStyle(Night.innerMeta).padding(14)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        ForEach(requests) { r in request(r) }
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
+                }
+                VStack(alignment: .leading, spacing: 0) {
+                    SectionHead(title: "What whisp has learned")
+                    VStack(alignment: .leading, spacing: 10) {
+                        if memory.isEmpty {
+                            Text("When you tell it “remember…”, or it works out which app you use for what, it shows up here.")
+                                .font(Night.font(11)).foregroundStyle(Night.innerMeta)
+                        }
+                        ForEach(memory, id: \.key) { e in
+                            HStack(alignment: .top) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(e.value).font(Night.font(12)).foregroundStyle(Night.innerTitle).fixedSize(horizontal: false, vertical: true)
+                                    Text(e.kind).font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                                }
+                                Spacer()
+                                Button { forget(e.key) } label: { Image(systemName: "xmark").font(.system(size: 9)) }
+                                    .buttonStyle(.plain).foregroundStyle(Night.innerMeta).help("Forget")
+                            }
+                        }
+                    }
+                    .padding(16)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
+                }
+                .frame(width: 280)
+            }
+        }
+        .onAppear(perform: load)
+    }
+
+    private func request(_ r: AgentRequest) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { open = open == r.id ? nil : r.id } label: {
+                HStack(alignment: .top, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("“\(r.asked)”").font(Night.font(12)).foregroundStyle(Night.innerTitle).lineLimit(2)
+                        if let a = r.answer, !a.isEmpty {
+                            Text(a).font(Night.font(11)).foregroundStyle(Night.bubbleText).lineLimit(open == r.id ? nil : 1)
+                        }
+                    }
+                    Spacer()
+                    if r.failed { Badge(text: r.stopped ? "Stopped" : "Failed", kind: .live) }
+                    Text(time(r.at)).font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            if open == r.id {
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(r.entries.filter { $0.kind == "step" || $0.kind == "asked" }.enumerated()), id: \.offset) { _, e in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: e.error == true ? "xmark.circle" : (e.kind == "asked" ? "questionmark.circle" : "checkmark.circle"))
+                                .font(.system(size: 10)).foregroundStyle(e.error == true ? Night.live : Night.ready)
+                            Text(e.text + (e.kind == "asked" && !(e.detail ?? "").isEmpty ? " → \(e.detail!)" : ""))
+                                .font(Night.font(11)).foregroundStyle(Night.bubbleText).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+            }
+        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+
+    private func time(_ rfc: String) -> String {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let d = f.date(from: rfc) ?? ISO8601DateFormatter().date(from: rfc)
+        guard let d else { return "" }
+        let o = DateFormatter()
+        o.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "d MMM"
+        return o.string(from: d)
+    }
+
+    private func load() {
+        var args: [String: Any] = ["limit": 60]
+        if !query.isEmpty { args["q"] = query }
+        m.engine.call("agent_activity", args, as: [AgentRequest].self) { if case .success(let r) = $0 { requests = r } }
+        m.engine.request("agent_memory") { r in
+            guard case .success(let v) = r, let d = v as? [String: [String: Any]] else { return }
+            memory = d.map { MemoryEntry(key: $0.key, kind: $0.value["kind"] as? String ?? "", value: $0.value["value"] as? String ?? "", uses: $0.value["uses"] as? Int ?? 0) }
+                .sorted { $0.uses > $1.uses }
+        }
+    }
+
+    private func forget(_ key: String) {
+        m.engine.request("agent_forget", ["key": key]) { _ in load() }
+    }
+}
+
+// MARK: Dictionary
+
+struct DictionaryView: View {
+    @EnvironmentObject var m: AppModel
+    @State private var word = ""
+    @State private var heard = ""
+    @State private var written = ""
+
+    var words: [String] { (m.setting("dictation", "words") as? [String]) ?? [] }
+    var replacements: [String: String] { (m.setting("dictation", "replacements") as? [String: String]) ?? [:] }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            PageTitle(title: "Dictionary", subtitle: "Words whisp should always hear right. Colleagues' names and terms from Teams calls are picked up on their own.")
+            HStack(spacing: 10) {
+                TextField("Add a word or name…", text: $word)
+                    .textFieldStyle(.plain).font(Night.font(13)).foregroundStyle(Night.innerTitle)
+                    .padding(.horizontal, 11).padding(.vertical, 9)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                    .onSubmit(add)
+                Button("Add", action: add).buttonStyle(PrimaryButton()).disabled(word.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            VStack(spacing: 0) {
+                if words.isEmpty {
+                    Text("No words yet.").font(Night.font(12)).foregroundStyle(Night.innerMeta).padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                ForEach(words, id: \.self) { w in
+                    HStack {
+                        Text(w).font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                        Spacer()
+                        Button { save(words.filter { $0 != w }) } label: { Image(systemName: "xmark").font(.system(size: 9)) }
+                            .buttonStyle(.plain).foregroundStyle(Night.innerMeta)
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 12)
+                }
+            }
+            .padding(.vertical, 4)
+            .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
+
+            VStack(alignment: .leading, spacing: 0) {
+                SectionHead(title: "Replacements")
+                VStack(spacing: 0) {
+                    ForEach(replacements.keys.sorted(), id: \.self) { k in
+                        HStack(spacing: 12) {
+                            Text(k).font(Night.font(11)).foregroundStyle(Night.langInk)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Night.bubble))
+                            Image(systemName: "arrow.right").font(.system(size: 9)).foregroundStyle(Night.innerMeta)
+                            Text(replacements[k] ?? "").font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                            Spacer()
+                            Button { var r = replacements; r[k] = nil; m.set("dictation", "replacements", r, restart: false) } label: {
+                                Image(systemName: "xmark").font(.system(size: 9))
+                            }.buttonStyle(.plain).foregroundStyle(Night.innerMeta)
+                        }
+                        .padding(.horizontal, 18).padding(.vertical, 11)
+                    }
+                    HStack(spacing: 10) {
+                        TextField("Heard as", text: $heard).textFieldStyle(.plain).font(Night.font(12))
+                        Image(systemName: "arrow.right").font(.system(size: 9)).foregroundStyle(Night.innerMeta)
+                        TextField("Write as", text: $written).textFieldStyle(.plain).font(Night.font(12)).onSubmit(addReplacement)
+                        Button("Add", action: addReplacement).buttonStyle(GhostButton())
+                    }
+                    .padding(.horizontal, 18).padding(.vertical, 11)
+                }
+                .padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
+            }
+        }
+    }
+
+    private func add() {
+        let w = word.trimmingCharacters(in: .whitespaces)
+        guard !w.isEmpty, !words.contains(where: { $0.caseInsensitiveCompare(w) == .orderedSame }) else { word = ""; return }
+        save(words + [w])
+        word = ""
+    }
+
+    private func addReplacement() {
+        let h = heard.trimmingCharacters(in: .whitespaces), w = written.trimmingCharacters(in: .whitespaces)
+        guard !h.isEmpty, !w.isEmpty else { return }
+        var r = replacements
+        r[h] = w
+        m.set("dictation", "replacements", r, restart: false)
+        heard = ""; written = ""
+    }
+
+    private func save(_ list: [String]) {
+        // Dictation reads the live settings, so new words count from the next dictation.
+        m.set("dictation", "words", list, restart: false)
+    }
+}
