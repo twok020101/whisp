@@ -115,6 +115,50 @@ pub fn find(spoken: &str, projects: &[Project]) -> Vec<Project> {
     scored.into_iter().take(5).map(|(_, p)| p.clone()).collect()
 }
 
+/// Folders anywhere under `tops` (a few levels down) whose name sounds like `spoken`, for a
+/// project that lives outside the usual places or deeper than [`list`] looks. Best first.
+pub fn search(spoken: &str, tops: &[PathBuf]) -> Vec<Project> {
+    let want = squash(spoken);
+    if want.len() < 3 {
+        return Vec::new();
+    }
+    let mut found: Vec<(u32, Project)> = Vec::new();
+    let mut seen = 0usize;
+    for top in tops {
+        dig(top, 0, &want, &mut found, &mut seen);
+    }
+    // A folder that is a project beats a folder that merely has the name.
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.path.components().count().cmp(&b.1.path.components().count())));
+    found.dedup_by(|a, b| a.1.path == b.1.path);
+    if found.len() > 1 && found[0].0 > found[1].0 {
+        found.truncate(1);
+    }
+    found.into_iter().take(5).map(|(_, p)| p).collect()
+}
+
+/// How deep [`search`] goes, and how many folders it opens before giving up.
+const SEARCH_DEPTH: usize = 5;
+const SEARCH_FOLDERS: usize = 20_000;
+
+fn dig(dir: &Path, depth: usize, want: &str, found: &mut Vec<(u32, Project)>, seen: &mut usize) {
+    if depth > SEARCH_DEPTH || *seen > SEARCH_FOLDERS {
+        return;
+    }
+    for sub in subdirs(dir) {
+        *seen += 1;
+        let name = sub.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if name.ends_with(".app") || matches!(name.as_str(), "Applications" | "Pictures" | "Music" | "Movies" | "Public") {
+            continue;
+        }
+        let fit = score(want, &squash(&name));
+        if fit >= 65 {
+            found.push((fit + if is_project(&sub) { 100 } else { 0 }, project(&sub)));
+            continue;
+        }
+        dig(&sub, depth + 1, want, found, seen);
+    }
+}
+
 /// How well a heard name fits a real one, 0 (not at all) to 100 (the same). Both squashed.
 pub(super) fn score(want: &str, have: &str) -> u32 {
     if want.is_empty() || have.is_empty() {
@@ -301,5 +345,19 @@ mod tests {
         assert_eq!(cmds("infra"), ["dev=docker compose up"]);
         assert_eq!(cmds("django-site"), ["dev=python3 manage.py runserver"]);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_project_outside_the_usual_places_is_found_by_digging() {
+        let home = std::env::temp_dir().join(format!("whisp-projects-dig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let deep = home.join("office/kcp2/services/Wakanda");
+        std::fs::create_dir_all(deep.join(".git")).unwrap();
+        std::fs::create_dir_all(home.join("Documents/wakanda notes")).unwrap();
+        std::fs::create_dir_all(home.join("office/node_modules/wakanda")).unwrap();
+        let hits = search("Wakanda.", std::slice::from_ref(&home));
+        assert_eq!(hits.iter().map(|p| p.path.clone()).collect::<Vec<_>>(), [deep]);
+        assert!(search("atlantis", std::slice::from_ref(&home)).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
     }
 }

@@ -503,10 +503,17 @@ impl Toolbox {
         if action == "stop" {
             return Ok(ToolOutput::ok(self.tasks.stop(&name)?));
         }
-        let hits = projects::find(&name, &all);
+        let mut hits = projects::find(&name, &all);
+        if hits.is_empty() {
+            // Not where projects usually are: look for a folder of that name anywhere under home.
+            hits = projects::search(&name, std::slice::from_ref(&self.home));
+        }
         let Some(first) = hits.first() else {
             let known = all.iter().map(|p| p.name.as_str()).take(40).collect::<Vec<_>>().join(", ");
-            bail!("no project sounds like \"{name}\". Projects: {}", if known.is_empty() { "none found" } else { &known });
+            bail!(
+                "no folder on this Mac is called anything like \"{name}\". It may be the user's own name for one of these projects, or a part inside one: {}. Ask in one short question which project they call {name}; when they say, save it with `memory` (preference \"project {name}\" → the real name) and carry on with what they asked.",
+                if known.is_empty() { "none found" } else { &known }
+            );
         };
         if hits.len() > 1 {
             let list = hits.iter().map(|p| format!("- {} ({})", p.name, p.path.display())).collect::<Vec<_>>().join("\n");
@@ -961,7 +968,7 @@ mod tests {
             assert!(started.text.contains("failed") || started.error, "{started:?}");
         }
         let none = b.tools.call("project", &json!({"action":"start","name":"atlantis"}));
-        assert!(none.error && none.text.contains("Projects: wakanda"), "{none:?}");
+        assert!(none.error && none.text.contains("inside one: wakanda"), "{none:?}");
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 
