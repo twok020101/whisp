@@ -56,6 +56,12 @@ core-foundation = "0.10"
 accessibility-sys = "0.2"
 arboard = "3"
 
+# The natural voice (Chatterbox Turbo) runs on the GPU through MLX, which needs Apple silicon.
+# Pinned exactly: the Metal kernel library downloaded at run time must match this build.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs = "=0.34.0"
+tokenizers = { version = "0.21", default-features = false, features = ["fancy-regex"] }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

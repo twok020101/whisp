@@ -666,7 +666,7 @@ pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Res
     let (notes_tx, notes) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let core = Core::new(cfg.clone(), Arc::new(TerminalFront), notes_tx, cancel.clone(), rt)?;
-    let speaker = say.then(|| Speaker::new(&cfg.agent.voice, cfg.agent.rate));
+    let speaker = say.then(|| Speaker::for_agent(&cfg.agent));
     let result = if text.trim().is_empty() {
         // A typed conversation: one request per line, until the input ends.
         core.brain.lock().unwrap_or_else(|e| e.into_inner()).prepare();
@@ -1049,7 +1049,7 @@ struct Session {
 pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> Result<Handle> {
     let (tx, rx) = mpsc::channel::<Event>();
     let (notes_tx, notes_rx) = mpsc::channel::<Note>();
-    let speaker = Arc::new(Speaker::new(&cfg.agent.voice, cfg.agent.rate));
+    let speaker = Arc::new(Speaker::for_agent(&cfg.agent));
     let quiet = Arc::new(AtomicBool::new(false));
     // One flag for the life of the session: each request clears it as it starts.
     let cancel = Arc::new(AtomicBool::new(false));

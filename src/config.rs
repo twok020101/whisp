@@ -64,6 +64,11 @@ pub struct Agent {
     pub think: bool,
     /// Answer aloud. Off shows the answer in the overlay and log only.
     pub speak: bool,
+    /// "natural" (default): a lifelike local voice (Chatterbox Turbo) on Apple silicon. It is
+    /// downloaded the first time (about 1 GB), uses about 1 GB of memory while talking and is
+    /// unloaded when idle; until it is ready, and on Intel Macs, the macOS voice speaks.
+    /// "system": always the macOS voice (`voice` and `rate` below).
+    pub voice_engine: String,
     /// macOS voice to speak with (see `say -v ?`). Empty uses the system voice.
     pub voice: String,
     /// Speaking rate in words per minute.
@@ -108,6 +113,7 @@ impl Default for Agent {
             claude_code_user_settings: false,
             think: false,
             speak: true,
+            voice_engine: "natural".into(),
             voice: String::new(),
             rate: 230,
             wake_word: true,

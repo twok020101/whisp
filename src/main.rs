@@ -35,6 +35,7 @@ mod theme;
 mod transcript;
 mod update;
 mod ui;
+mod voice;
 mod voices;
 mod watch;
 
@@ -60,6 +61,20 @@ struct Cli {
     verbose: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum VoiceAction {
+    /// Whether it is downloaded and where (the default).
+    Status,
+    /// Download it now (about 1 GB is kept; it otherwise downloads itself when the agent starts).
+    Download,
+    /// Say a sentence with it. --out writes a WAV file instead of playing it.
+    Say {
+        text: Vec<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -164,6 +179,11 @@ enum Command {
     },
     /// Stop whisp running in the background.
     Stop,
+    /// The agent's natural voice: status, download, or say something.
+    Voice {
+        #[command(subcommand)]
+        action: Option<VoiceAction>,
+    },
     /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
     #[command(hide = true)]
     AgentMcp {
@@ -355,6 +375,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Start => background::start(cli.config.as_deref()),
         Command::Logs { bundle, lines } => logfile::command(bundle, lines),
         Command::Stop => background::stop(),
+        Command::Voice { action } => voice_command(action.unwrap_or(VoiceAction::Status)),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
@@ -641,4 +662,68 @@ fn doctor(cfg: &Config) -> Result<()> {
         println!("{mark} {} ({}) for {}{note}", p.name.to_lowercase(), p.why, permissions::host_app());
     }
     Ok(())
+}
+
+fn voice_command(action: VoiceAction) -> Result<()> {
+    match action {
+        VoiceAction::Status => {
+            if !voice::supported() {
+                println!("  The natural voice needs a Mac with Apple silicon; the macOS voice is used here.");
+            } else if voice::ready() {
+                println!("  Natural voice: ready ({})", voice::model_dir().display());
+            } else {
+                println!("  Natural voice: not downloaded yet. `whisp voice download`, or it downloads itself when the agent starts.");
+            }
+            Ok(())
+        }
+        VoiceAction::Download => runtime().block_on(voice::fetch(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
+        VoiceAction::Say { text, out } => say_natural(&text.join(" "), out.as_deref()),
+    }
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+fn say_natural(text: &str, out: Option<&std::path::Path>) -> Result<()> {
+    if !voice::ready() {
+        anyhow::bail!("the natural voice isn't downloaded yet: run `whisp voice download`");
+    }
+    voice::use_metallib();
+    let t = std::time::Instant::now();
+    let engine = voice::engine::Engine::load(&voice::model_dir())?;
+    println!("  loaded in {:.1}s", t.elapsed().as_secs_f32());
+    let mut samples = Vec::new();
+    let t = std::time::Instant::now();
+    let mut first = None;
+    if let Some(path) = out {
+        engine.speak(text, 1, &mut |s| {
+            first.get_or_insert_with(|| t.elapsed());
+            samples.extend_from_slice(s);
+            true
+        })?;
+        audio::save_wav(path, voice::player::RATE, &samples)?;
+        println!("  wrote {}", path.display());
+    } else {
+        let queue = voice::player::Queue::default();
+        let mut player = voice::player::Player::open(queue.clone())?;
+        engine.speak(text, 1, &mut |s| {
+            first.get_or_insert_with(|| t.elapsed());
+            samples.extend_from_slice(s);
+            player.push(s);
+            true
+        })?;
+        while queue.len() > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    let secs = samples.len() as f32 / voice::player::RATE as f32;
+    println!(
+        "  {secs:.1}s of speech; first sound after {:.2}s, all made in {:.2}s",
+        first.map_or(0.0, |f| f.as_secs_f32()),
+        t.elapsed().as_secs_f32()
+    );
+    Ok(())
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+fn say_natural(_text: &str, _out: Option<&std::path::Path>) -> Result<()> {
+    anyhow::bail!("the natural voice needs a Mac with Apple silicon")
 }
