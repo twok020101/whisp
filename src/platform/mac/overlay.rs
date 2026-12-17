@@ -1,8 +1,12 @@
 //! The dictation overlay window (run by `whisp overlay`, a child of whisp).
 //!
-//! A borderless, non-activating panel that floats above every app and every Space, ignores the
-//! mouse and never takes focus, so text still goes to the app you are dictating into. It reads
-//! `overlay::State` JSON lines from stdin and exits when stdin closes.
+//! A borderless, non-activating panel that floats above every app and every Space and never takes
+//! focus, so text still goes to the app you are dictating into. It reads `overlay::State` JSON
+//! lines from stdin and exits when stdin closes.
+//!
+//! A call's captions can be dragged anywhere (the place is remembered), shrunk to a small pill
+//! with – (a click on the pill brings them back) and closed with × for the rest of the call.
+//! The dictation panel ignores the mouse and always sits at the bottom centre.
 
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
@@ -12,7 +16,7 @@ use anyhow::{anyhow, Result};
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEventMask, NSFont,
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor, NSEvent, NSEventMask, NSEventType, NSFont,
     NSFontWeightMedium, NSFontWeightSemibold, NSLineBreakMode, NSPanel, NSScreen, NSStatusWindowLevel,
     NSTextAlignment, NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial,
     NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
@@ -26,19 +30,72 @@ const H: f64 = 100.0;
 const PAD: f64 = 20.0;
 const BAR_W: f64 = 4.0;
 const BAR_GAP: f64 = 3.0;
-const BARS_X: f64 = W - PAD - (LEVELS as f64) * (BAR_W + BAR_GAP);
+/// The – and × of the captions, at the top right.
+const BUTTON_W: f64 = 18.0;
+const BUTTONS_W: f64 = 2.0 * BUTTON_W + 8.0;
+const BARS_X: f64 = W - PAD - BUTTONS_W - (LEVELS as f64) * (BAR_W + BAR_GAP);
+/// The captions shrunk to a pill.
+const PILL_W: f64 = 250.0;
+const PILL_H: f64 = 40.0;
+/// Moving the mouse less than this between press and release is a click, not a drag.
+const DRAG_SLOP: f64 = 3.0;
 const BAR_MAX_H: f64 = 22.0;
 /// How fast the panel fades in and out (alpha per second).
 const FADE: f64 = 6.0;
 
 struct Ui {
     panel: Retained<NSPanel>,
+    tint: Retained<NSView>,
     dot: Retained<NSView>,
     title: Retained<NSTextField>,
     info: Retained<NSTextField>,
     text: Retained<NSTextField>,
     bars: Vec<Retained<NSView>>,
+    shrink: Retained<NSTextField>,
+    close: Retained<NSTextField>,
     alpha: f64,
+    /// Showing a call's captions (movable, with – and ×) rather than the dictation panel.
+    captions: bool,
+    /// Where the captions go and whether they are a pill, remembered between calls.
+    spot: CaptionPlace,
+    /// Closed with × until this call ends.
+    closed: bool,
+    /// Mouse position and panel origin when the button went down, and whether it has moved.
+    drag: Option<(NSPoint, NSPoint, bool)>,
+}
+
+/// Saved in `overlay.json` next to whisp's other data.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct CaptionPlace {
+    /// Bottom-left corner of the captions on screen, once dragged.
+    x: Option<f64>,
+    y: Option<f64>,
+    pill: bool,
+}
+
+impl CaptionPlace {
+    fn path() -> std::path::PathBuf {
+        crate::config::data_dir().join("overlay.json")
+    }
+
+    fn load() -> Self {
+        std::fs::read_to_string(Self::path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Ok(text) = serde_json::to_string(self) {
+            let path = Self::path();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(path, text);
+        }
+    }
+}
+
+fn inside(p: NSPoint, r: NSRect) -> bool {
+    p.x >= r.origin.x && p.x <= r.origin.x + r.size.width && p.y >= r.origin.y && p.y <= r.origin.y + r.size.height
 }
 
 fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -88,6 +145,7 @@ impl Ui {
         panel.setBecomesKeyOnlyIfNeeded(true);
         panel.setLevel(NSStatusWindowLevel);
         panel.setIgnoresMouseEvents(true);
+        panel.setMovable(false); // moved by hand below, only while showing captions
         panel.setOpaque(false);
         panel.setHasShadow(true);
         panel.setHidesOnDeactivate(false);
@@ -116,6 +174,7 @@ impl Ui {
         // A slightly darker tint so white text reads on any wallpaper.
         let tint = colored_view(mtm, rect(0.0, 0.0, W, H), &NSColor::colorWithWhite_alpha(0.0, 0.35), 20.0);
         glass.addSubview(&tint);
+        glass.setAutoresizesSubviews(false);
 
         let top = H - PAD - 16.0;
         let dot = colored_view(mtm, rect(PAD, top + 3.0, 10.0, 10.0), &NSColor::systemRedColor(), 5.0);
@@ -129,7 +188,15 @@ impl Ui {
         text.setMaximumNumberOfLines(2);
         text.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
 
-        for v in [&*dot as &NSView, &title, &info, &text] {
+        let button = |sign: &str| {
+            let b = label(mtm, rect(0.0, 0.0, BUTTON_W, 20.0), 16.0, medium, false);
+            b.setStringValue(&NSString::from_str(sign));
+            b.setAlignment(NSTextAlignment::Center);
+            b.setTextColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.7)));
+            b
+        };
+        let (shrink, close) = (button("–"), button("×"));
+        for v in [&*dot as &NSView, &title, &info, &text, &shrink, &close] {
             glass.addSubview(v);
         }
         let bars = (0..LEVELS)
@@ -141,17 +208,147 @@ impl Ui {
             })
             .collect();
         panel.setContentView(Some(&glass));
-        Self { panel, dot, title, info, text, bars, alpha: 0.0 }
+        Self {
+            panel,
+            tint,
+            dot,
+            title,
+            info,
+            text,
+            bars,
+            shrink,
+            close,
+            alpha: 0.0,
+            captions: false,
+            spot: CaptionPlace::load(),
+            closed: false,
+            drag: None,
+        }
     }
 
-    /// Bottom centre of the screen the user is on, above the Dock.
+    fn pill(&self) -> bool {
+        self.captions && self.spot.pill
+    }
+
+    fn size(&self) -> (f64, f64) {
+        if self.pill() { (PILL_W, PILL_H) } else { (W, H) }
+    }
+
+    /// The – and × in panel coordinates.
+    fn button_rects(&self) -> (NSRect, NSRect) {
+        let top = H - PAD - 16.0;
+        let x = W - PAD - BUTTONS_W;
+        (rect(x, top - 2.0, BUTTON_W, 20.0), rect(x + BUTTON_W + 8.0, top - 2.0, BUTTON_W, 20.0))
+    }
+
+    /// Lays the views out for the full panel or the pill.
+    fn layout(&self) {
+        let (w, h) = self.size();
+        self.tint.setFrame(rect(0.0, 0.0, w, h));
+        if self.pill() {
+            let y = (h - 18.0) / 2.0;
+            self.dot.setFrame(rect(14.0, y + 4.0, 10.0, 10.0));
+            self.title.setFrame(rect(32.0, y, w - 32.0 - 64.0, 18.0));
+            self.info.setFrame(rect(w - 14.0 - 48.0, y, 48.0, 18.0));
+        } else {
+            let top = H - PAD - 16.0;
+            self.dot.setFrame(rect(PAD, top + 3.0, 10.0, 10.0));
+            self.title.setFrame(rect(PAD + 18.0, top - 1.0, 170.0, 18.0));
+            self.info.setFrame(rect(PAD + 190.0, top - 1.0, BARS_X - PAD - 200.0, 18.0));
+        }
+        let (shrink, close) = self.button_rects();
+        self.shrink.setFrame(shrink);
+        self.close.setFrame(close);
+        let buttons = self.captions && !self.pill();
+        self.shrink.setHidden(!buttons);
+        self.close.setHidden(!buttons);
+        self.text.setHidden(self.pill());
+    }
+
+    /// Bottom centre of the screen the user is on, above the Dock; the captions where they were
+    /// dragged, if that is still on a screen.
     fn place(&self, mtm: MainThreadMarker) {
+        let (w, h) = self.size();
+        if self.captions {
+            if let (Some(x), Some(y)) = (self.spot.x, self.spot.y) {
+                let on_screen = NSScreen::screens(mtm).iter().any(|s| inside(NSPoint::new(x + 20.0, y + 10.0), s.frame()));
+                if on_screen {
+                    self.panel.setFrame_display(rect(x, y, w, h), true);
+                    return;
+                }
+            }
+        }
         if let Some(screen) = NSScreen::mainScreen(mtm) {
             let f = screen.visibleFrame();
-            let x = f.origin.x + (f.size.width - W) / 2.0;
+            let x = f.origin.x + (f.size.width - w) / 2.0;
             let y = f.origin.y + 72.0;
-            self.panel.setFrame_display(rect(x, y, W, H), false);
+            self.panel.setFrame_display(rect(x, y, w, h), true);
         }
+    }
+
+    /// Switches between the dictation panel and a call's captions.
+    fn set_captions(&mut self, on: bool, mtm: MainThreadMarker) {
+        if self.captions == on {
+            return;
+        }
+        self.captions = on;
+        self.drag = None;
+        self.panel.setIgnoresMouseEvents(!on);
+        self.layout();
+        self.place(mtm);
+    }
+
+    /// Drags, – and × on the captions. Returns true when the event was the captions'.
+    fn mouse(&mut self, event: &NSEvent, mtm: MainThreadMarker) -> bool {
+        if !self.captions || event.windowNumber() != self.panel.windowNumber() {
+            return false;
+        }
+        match event.r#type() {
+            NSEventType::LeftMouseDown => {
+                self.drag = Some((NSEvent::mouseLocation(), self.panel.frame().origin, false));
+            }
+            NSEventType::LeftMouseDragged => {
+                if let Some((start, origin, moved)) = self.drag.as_mut() {
+                    let now = NSEvent::mouseLocation();
+                    let (dx, dy) = (now.x - start.x, now.y - start.y);
+                    if *moved || dx.abs() > DRAG_SLOP || dy.abs() > DRAG_SLOP {
+                        *moved = true;
+                        self.panel.setFrameOrigin(NSPoint::new(origin.x + dx, origin.y + dy));
+                    }
+                }
+            }
+            NSEventType::LeftMouseUp => {
+                let Some((_, _, moved)) = self.drag.take() else { return true };
+                if moved {
+                    let o = self.panel.frame().origin;
+                    (self.spot.x, self.spot.y) = (Some(o.x), Some(o.y));
+                    self.spot.save();
+                } else if self.pill() {
+                    self.spot.pill = false;
+                    self.resize(mtm);
+                } else {
+                    let at = event.locationInWindow();
+                    let (shrink, close) = self.button_rects();
+                    if inside(at, shrink) {
+                        self.spot.pill = true;
+                        self.resize(mtm);
+                    } else if inside(at, close) {
+                        self.closed = true;
+                    }
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Between pill and full size, keeping the bottom-left corner where it is.
+    fn resize(&mut self, _mtm: MainThreadMarker) {
+        let o = self.panel.frame().origin;
+        let (w, h) = self.size();
+        self.layout();
+        self.panel.setFrame_display(rect(o.x, o.y, w, h), true);
+        self.spot.save();
     }
 
     fn apply(&self, s: &State, now: Instant) {
@@ -205,7 +402,7 @@ impl Ui {
         let listening = matches!(s.phase, Phase::Listening | Phase::Meeting | Phase::Asking);
         let show_bars = listening || working;
         for (i, bar) in self.bars.iter().enumerate() {
-            bar.setHidden(!show_bars);
+            bar.setHidden(!show_bars || self.pill());
             let level = if listening {
                 let from_end = LEVELS - 1 - i;
                 s.levels.len().checked_sub(1 + from_end).and_then(|j| s.levels.get(j)).copied().unwrap_or(0.0) as f64
@@ -282,6 +479,7 @@ pub fn run_overlay() -> Result<()> {
     }
 
     let mut ui = Ui::new(mtm);
+    ui.layout();
     // Development aid: WHISP_OVERLAY_SNAPSHOTS=<folder> writes <phase>.png for each phase shown.
     let snapshots = std::env::var_os("WHISP_OVERLAY_SNAPSHOTS").map(std::path::PathBuf::from);
     let mut snapped_at: Option<(Phase, Instant)> = None;
@@ -294,19 +492,27 @@ pub fn run_overlay() -> Result<()> {
         // SAFETY: NSDefaultRunLoopMode is an immutable AppKit constant.
         let mode = unsafe { NSDefaultRunLoopMode };
         while let Some(event) = app.nextEventMatchingMask_untilDate_inMode_dequeue(NSEventMask::Any, Some(&until), mode, true) {
-            app.sendEvent(&event);
+            if !ui.mouse(&event, mtm) {
+                app.sendEvent(&event);
+            }
         }
         if closed.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
         if let Some(s) = latest.lock().ok().and_then(|mut l| l.take()) {
             state = s;
+            // Nothing to show: the call (if any) is over, so closed captions come back next time.
+            if state.phase == Phase::Hidden {
+                ui.closed = false;
+            }
         }
         let now = Instant::now();
         let dt = now.duration_since(last).as_secs_f64().min(Duration::from_millis(100).as_secs_f64());
         last = now;
-        let visible = state.phase != Phase::Hidden;
+        let captions = state.phase == Phase::Meeting;
+        let visible = state.phase != Phase::Hidden && !(captions && ui.closed);
         if visible {
+            ui.set_captions(captions, mtm);
             ui.apply(&state, started);
             if let Some(dir) = &snapshots {
                 match snapped_at {

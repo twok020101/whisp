@@ -25,6 +25,22 @@ pub fn mic_allowed() -> Option<bool> {
 
 pub fn open_privacy_pane(_anchor: &str) {}
 
+pub fn system_audio_allowed() -> Option<bool> {
+    None
+}
+
+pub fn ask_system_audio() -> bool {
+    false
+}
+
+pub fn teams_sharing() -> bool {
+    false
+}
+
+pub fn teams_captions() -> Option<Vec<(String, String)>> {
+    None
+}
+
 pub fn automation_allowed(_bundle_id: &str, _ask: bool) -> Option<bool> {
     None
 }

@@ -10,12 +10,12 @@ mod teams;
 
 pub use calls::call_state;
 pub use hotkey::{keyboard_allowed, listen_shortcuts};
-pub use privacy::{automation_allowed, mic_allowed, open_privacy_pane};
+pub use privacy::{ask_system_audio, automation_allowed, mic_allowed, open_privacy_pane, system_audio_allowed};
 pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;
 pub use tap::AppAudioTap;
-pub use teams::{teams_call_window, teams_tiles};
+pub use teams::{teams_call_window, teams_captions, teams_sharing, teams_tiles};
 
 /// The screen the agent reads and drives: Accessibility on the Mac.
 pub fn screen() -> std::sync::Arc<dyn crate::agent::uiplan::Screen> {

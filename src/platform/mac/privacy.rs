@@ -69,3 +69,51 @@ pub fn open_privacy_pane(anchor: &str) {
         .arg(format!("x-apple.systempreferences:com.apple.preference.security?{anchor}"))
         .status();
 }
+
+// System Audio Recording has no public API to read or ask for it, only the side effect of
+// starting a tap (which says nothing when refused: the tap just hands over silence). The TCC
+// framework's own two calls answer and ask, as AudioCap and other recorders use them. They are
+// private, so each is looked up at run time and whisp carries on without them if they go away.
+extern "C" {
+    fn dlopen(path: *const std::ffi::c_char, mode: i32) -> *mut std::ffi::c_void;
+    fn dlsym(handle: *mut std::ffi::c_void, symbol: *const std::ffi::c_char) -> *mut std::ffi::c_void;
+}
+
+const RTLD_NOW: i32 = 2;
+const AUDIO_CAPTURE: &str = "kTCCServiceAudioCapture";
+
+fn tcc(symbol: &std::ffi::CStr) -> Option<*mut std::ffi::c_void> {
+    static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let handle = *HANDLE.get_or_init(|| unsafe { dlopen(c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC".as_ptr(), RTLD_NOW) } as usize);
+    if handle == 0 {
+        return None;
+    }
+    let f = unsafe { dlsym(handle as *mut _, symbol.as_ptr()) };
+    (!f.is_null()).then_some(f)
+}
+
+/// System Audio Recording (the other people on a call): Some(true) allowed, Some(false)
+/// refused, None not asked yet or unknown.
+pub fn system_audio_allowed() -> Option<bool> {
+    type Preflight = unsafe extern "C" fn(*const NSString, *const std::ffi::c_void) -> i32;
+    let f = tcc(c"TCCAccessPreflight")?;
+    let preflight: Preflight = unsafe { std::mem::transmute(f) };
+    let service = NSString::from_str(AUDIO_CAPTURE);
+    match unsafe { preflight(&*service, std::ptr::null()) } {
+        0 => Some(true),
+        1 => Some(false),
+        _ => None,
+    }
+}
+
+/// Shows macOS's System Audio Recording prompt if it has not been answered yet. Returns at
+/// once; the answer comes later. False when the request could not be made.
+pub fn ask_system_audio() -> bool {
+    type Request = unsafe extern "C" fn(*const NSString, *const std::ffi::c_void, &block2::Block<dyn Fn(objc2::runtime::Bool)>);
+    let Some(f) = tcc(c"TCCAccessRequest") else { return false };
+    let request: Request = unsafe { std::mem::transmute(f) };
+    let service = NSString::from_str(AUDIO_CAPTURE);
+    let done = block2::RcBlock::new(|_granted: objc2::runtime::Bool| {});
+    unsafe { request(&*service, std::ptr::null(), &done) };
+    true
+}

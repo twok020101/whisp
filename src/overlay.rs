@@ -135,8 +135,31 @@ pub fn meeting(state: Option<State>) {
     }
     let dictating = LAST.lock().map(|l| l.as_ref().is_some_and(|s| !matches!(s.phase, Phase::Hidden | Phase::Meeting))).unwrap_or(false);
     if !dictating {
-        send(&state.unwrap_or_default());
+        send(&captions(state));
     }
+}
+
+/// You are sharing your screen: the captions stay off it until you stop. (macOS no longer keeps
+/// windows out of screen shares itself; Teams records everything on screen.)
+static SHARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sharing(on: bool) {
+    if SHARING.swap(on, std::sync::atomic::Ordering::Relaxed) == on {
+        return;
+    }
+    if on {
+        log::info!("you are sharing your screen: captions hidden until you stop");
+    }
+    let back = MEETING.lock().ok().and_then(|m| m.clone());
+    meeting(back);
+}
+
+/// The captions to show, or nothing while the screen is shared.
+fn captions(state: Option<State>) -> State {
+    if SHARING.load(std::sync::atomic::Ordering::Relaxed) {
+        return State::default();
+    }
+    state.unwrap_or_default()
 }
 
 /// The captions to go back to when a dictation's panel closes.
@@ -157,7 +180,7 @@ pub fn flash(state: State, for_how_long: Duration) {
 /// Hides the panel, or goes back to the call's captions if one is being recorded.
 pub fn hide() {
     let back = MEETING.lock().ok().and_then(|m| m.clone());
-    send(&back.unwrap_or_default());
+    send(&captions(back));
 }
 
 /// What was shown last, so `flash` knows whether to hide it.
@@ -204,6 +227,17 @@ mod tests {
         assert_eq!(shown(), Phase::Hidden);
         hide();
         assert_eq!(shown(), Phase::Hidden);
+
+        // Sharing the screen hides the captions and they come back after.
+        meeting(Some(captions("Others: hi")));
+        set_sharing(true);
+        assert_eq!(shown(), Phase::Hidden);
+        meeting(Some(captions("Others: more")));
+        assert_eq!(shown(), Phase::Hidden, "new captions stay off the shared screen");
+        set_sharing(false);
+        assert_eq!(shown(), Phase::Meeting);
+        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: more"));
+        meeting(None);
     }
 
     #[test]
