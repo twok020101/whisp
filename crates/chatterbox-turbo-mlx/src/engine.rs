@@ -1,4 +1,4 @@
-//! The natural voice: text -> speech tokens (T3) -> mel -> waveform (S3Gen), streamed.
+//! The engine: text -> speech tokens (T3) -> mel -> waveform (S3Gen), streamed.
 //!
 //! Audio starts after the first 30 speech tokens (about a second of audio) instead of after the
 //! whole sentence. Speech tokens are made on their own thread while this one turns them into
@@ -14,9 +14,9 @@ use anyhow::{anyhow, Context, Result};
 use mlx_rs::ops::indexing::IndexOp;
 use mlx_rs::{ops, random, transforms, Array, Dtype};
 
-use super::s3gen::{self, S3Gen, SIL, UP, VOCAB};
-use super::t3::{self, Sampler, T3};
-use super::torch_pt;
+use crate::s3gen::{self, S3Gen, SIL, UP, VOCAB};
+use crate::t3::{self, Sampler, T3};
+use crate::torch_pt;
 
 /// First audio after this many speech tokens (25 tokens = 1 s of speech). The last ~0.35 s of a
 /// partial run is held back, so this first piece plays ~0.85 s: long enough to cover the next run.
@@ -137,7 +137,7 @@ impl Engine {
                 }
             }
             drop(rx);
-            worker.join().map_err(|_| anyhow!("natural voice: the speech-token thread crashed"))?
+            worker.join().map_err(|_| anyhow!("chatterbox: the speech-token thread crashed"))?
         })?;
         if stopped || tokens.is_empty() {
             return Ok(());
@@ -146,8 +146,8 @@ impl Engine {
         stream.step(self, &tokens, true, out)?;
         let total = started.elapsed().as_secs_f32();
         let (flow, voc) = (stream.flow.as_secs_f32(), stream.voc.as_secs_f32());
-        log::info!(
-            "natural voice: {} tokens ({:.1}s of speech) in {total:.2}s: speech tokens done at {decoded:.2}s, flow {flow:.2}s and vocoder {voc:.2}s over {} runs; {:.2}s of gaps",
+        log::debug!(
+            "chatterbox: {} tokens ({:.1}s of speech) in {total:.2}s: speech tokens done at {decoded:.2}s, flow {flow:.2}s and vocoder {voc:.2}s over {} runs; {:.2}s of gaps",
             tokens.len(),
             stream.sent as f32 / s3gen::SR as f32,
             stream.runs,

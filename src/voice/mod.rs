@@ -1,28 +1,24 @@
-//! The natural voice (Chatterbox Turbo by Resemble AI, MIT), run on the GPU through MLX.
+//! The natural voice (Chatterbox Turbo by Resemble AI, MIT), run on the GPU through MLX by the
+//! `chatterbox-turbo-mlx` crate in `crates/`.
 //!
 //! Apple silicon only: MLX has no Intel or Linux build here, so elsewhere the agent keeps the
 //! macOS voice. The model is fetched on first use and kept in `data_dir()/voice`.
 
-pub mod download;
+pub mod metallib;
 // Used only where the voice runs (Apple silicon); tested everywhere.
 #[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
 pub mod player;
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
-mod torch_pt;
 
+use chatterbox_turbo_mlx as chatterbox;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub mod engine;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod s3gen;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod t3;
+pub use chatterbox::Engine;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Whether this build can run the natural voice at all.
 pub const fn supported() -> bool {
-    cfg!(all(target_os = "macos", target_arch = "aarch64"))
+    chatterbox::supported()
 }
 
 pub fn model_dir() -> PathBuf {
@@ -30,12 +26,12 @@ pub fn model_dir() -> PathBuf {
 }
 
 pub fn metallib_path() -> PathBuf {
-    crate::config::data_dir().join("voice").join("metal").join(format!("mlx-rs-{}.metallib", download::MLX_RS))
+    crate::config::data_dir().join("voice").join("metal").join(format!("mlx-rs-{}.metallib", metallib::MLX_RS))
 }
 
 /// Everything is on disk and the voice can be loaded.
 pub fn ready() -> bool {
-    supported() && download::ready(&model_dir()) && metallib_path().exists()
+    supported() && chatterbox::download::ready(&model_dir()) && metallib_path().exists()
 }
 
 /// Fetches whatever is missing: the GPU kernels first (small), then the model.
@@ -43,8 +39,8 @@ pub async fn fetch(progress: &(dyn Fn(&str) + Sync)) -> anyhow::Result<()> {
     if !supported() {
         anyhow::bail!("the natural voice needs a Mac with Apple silicon");
     }
-    download::fetch_metallib(&metallib_path(), progress).await?;
-    download::fetch(&model_dir(), progress).await
+    metallib::fetch_metallib(&metallib_path(), progress).await?;
+    chatterbox::download::fetch(&model_dir(), progress).await
 }
 
 static FETCHING: AtomicBool = AtomicBool::new(false);
@@ -69,8 +65,8 @@ pub fn fetch_in_background() {
 pub fn use_metallib() {
     let path = metallib_path();
     if path.exists() {
-        if let Err(e) = mlx_rs::metal::set_metallib_path(path.to_string_lossy()) {
-            log::warn!("natural voice: GPU kernels at {}: {e}", path.display());
+        if let Err(e) = chatterbox::set_metallib_path(&path) {
+            log::warn!("natural voice: GPU kernels: {e}");
         }
     }
 }
@@ -87,7 +83,7 @@ pub struct Voice {
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[derive(Default)]
 struct State {
-    engine: Option<engine::Engine>,
+    engine: Option<Engine>,
     player: Option<player::Player>,
     /// Loading failed once this run: don't keep trying.
     broken: bool,
@@ -126,7 +122,7 @@ impl Voice {
         if st.engine.is_none() {
             use_metallib();
             let t = std::time::Instant::now();
-            match engine::Engine::load(&model_dir()) {
+            match Engine::load(&model_dir()) {
                 Ok(e) => {
                     log::info!("natural voice loaded in {:.1}s", t.elapsed().as_secs_f32());
                     st.engine = Some(e);

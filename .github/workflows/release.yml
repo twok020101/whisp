@@ -92,8 +92,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --locked
-      - run: cargo clippy --locked
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --locked
 
   macos:
     # Mac runners are shared with your other repos and queue up, so a plain push to main
@@ -125,7 +125,7 @@ jobs:
         if: matrix.arch == 'arm64'
         # Newer Xcode ships the Metal toolchain as a separate download.
         run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
-      - run: cargo test --locked
+      - run: cargo test --workspace --locked
       - run: cargo build --release --locked
       - name: MLX GPU kernels
         if: matrix.arch == 'arm64'
