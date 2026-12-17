@@ -1728,6 +1728,7 @@ impl Worker {
             return Ok(false);
         }
         self.cancel.store(false, Ordering::Relaxed);
+        let asked = matches!(&input, Input::Heard { text, .. } if asks_for_answer(text));
         let request = match input {
             Input::Heard { kind, text, call } => {
                 activity::log().begin(kind.source(), &text);
@@ -1766,7 +1767,13 @@ impl Worker {
             }
             self.show(overlay::Phase::Speaking, &shown.replace('\n', " "));
         };
-        let said = self.core.turn(&request, &mut out, &self.cancel)?;
+        let mut said = self.core.turn(&request, &mut out, &self.cancel)?;
+        if asked && said.trim().is_empty() && !self.cancel.load(Ordering::Relaxed) && self.still_wanted() {
+            // A question answered with silence ("check if I have unread mail" → Outlook opens,
+            // nothing said): opening the app was a step, not the answer. Asked once more.
+            log::info!("agent: a question got no answer; asking the brain for one");
+            said = self.core.turn(UNANSWERED_NOTE, &mut out, &self.cancel)?;
+        }
         let stopped = self.cancel.load(Ordering::Relaxed) || !self.still_wanted();
         if !stopped {
             activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
@@ -1795,6 +1802,35 @@ impl Worker {
         // A reply is likely after a question; after a plain report it is still welcome.
         Ok(!self.cancel.load(Ordering::Relaxed) && !said.trim().is_empty())
     }
+}
+
+/// Sent to the brain when the user asked something and the reply said nothing.
+const UNANSWERED_NOTE: &str = "<note>They asked a question and heard nothing back. Answer it now in one short sentence with what \
+you found. If you have not found it yet, find it (when AppleScript fails or comes back empty, read the window with \
+`look`), or say plainly that you could not and why. This note is from whisp, not the user.</note>";
+
+/// Whether a request wants something told back ("check if I have unread mail", "how many
+/// tabs are open?", "is the build done"), not only done. Such a request never ends in silence.
+fn asks_for_answer(text: &str) -> bool {
+    let t = text.to_lowercase();
+    if t.contains('?') {
+        return true;
+    }
+    let words: Vec<&str> = t.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
+    let has = |w: &str| words.contains(&w);
+    let pair = |a: &str, b: &str| words.windows(2).any(|p| p[0] == a && p[1] == b);
+    ["how", "what", "what's", "whats", "which", "who", "who's", "when", "where", "whether", "why", "any", "anything", "anyone"].iter().any(|w| has(w))
+        || pair("check", "if")
+        || pair("is", "there")
+        || pair("are", "there")
+        || pair("tell", "me")
+        || pair("find", "out")
+        || pair("do", "i")
+        || pair("did", "i")
+        || pair("have", "i")
+        || pair("am", "i")
+        || pair("is", "it")
+        || words.first().is_some_and(|w| ["is", "are", "did", "does", "do", "has", "have", "was", "were", "can", "could"].contains(w))
 }
 
 /// Which brain the agent uses with these settings, in a few words.
@@ -1958,6 +1994,20 @@ mod tests {
         assert_eq!(yes_or_no("where does it go"), None);
         assert_eq!(answer_language("auto"), "en");
         assert_eq!(answer_language("hi"), "hi");
+    }
+
+    #[test]
+    fn questions_want_an_answer() {
+        assert!(asks_for_answer("open outlook and check if there are any unread in my inbox"));
+        assert!(asks_for_answer("How many tabs are open"));
+        assert!(asks_for_answer("is the build done"));
+        assert!(asks_for_answer("Asha sent me a message on Teams, check what it is about."));
+        assert!(asks_for_answer("did Rohan reply?"));
+        assert!(!asks_for_answer("open outlook"));
+        assert!(!asks_for_answer("play some music"));
+        assert!(!asks_for_answer("on Teams send Asha hi"));
+        assert!(!asks_for_answer("start Wakanda"));
+        assert!(!asks_for_answer("open WhatsApp"));
     }
 
     #[test]
