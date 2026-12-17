@@ -21,6 +21,8 @@ use super::torch_pt;
 /// First audio after this many speech tokens (25 tokens = 1 s of speech). The last ~0.35 s of a
 /// partial run is held back, so this first piece plays ~0.85 s: long enough to cover the next run.
 const FIRST: usize = 30;
+/// Voice reference tokens kept for the flow (the full reference is 250).
+const PROMPT_TOKENS: usize = 100;
 /// Each later piece waits for at least as many new tokens as came before it (and this many at
 /// least): every run redoes the whole sentence, so fewer, bigger runs cost less.
 const MIN_NEW: usize = 30;
@@ -60,10 +62,11 @@ impl Engine {
         }
         let pt_tok = tensor("gen.prompt_token")?;
         gen.insert("gen.prompt_token".to_owned(), Array::from_slice(&pt_tok.to_i32(), &shape(pt_tok)));
-        // Tuning: keep only the last N reference tokens (and their mel frames) for the flow.
-        if let Some(n) = std::env::var("WHISP_VOICE_PROMPT").ok().and_then(|v| v.parse::<i32>().ok()) {
+        // The flow only needs the end of the voice reference: the last 100 tokens (4 s) and
+        // their mel frames sound the same and halve the flow's work on every run.
+        {
             let ids = pt_tok.to_i32();
-            let n = (n.max(1) as usize).min(ids.len());
+            let n = PROMPT_TOKENS.min(ids.len());
             let t = Array::from_slice(&ids[ids.len() - n..], &[1, n as i32]);
             let f = &gen["gen.prompt_feat"];
             let nf = f.dim(1);

@@ -114,13 +114,11 @@ impl T3 {
             let w = ops::transpose(&w)?;
             Ok(Linear { w, b: Some(get(&format!("{p}.bias"))?), q: None })
         };
-        // 8 bits by default (WHISP_VOICE_BITS=0 keeps half floats, 4 is smaller still).
-        let bits = std::env::var("WHISP_VOICE_BITS").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(8);
-        if bits > 0 {
-            for b in &mut blocks {
-                for l in [&mut b.c_attn, &mut b.c_proj, &mut b.fc, &mut b.fc_proj] {
-                    l.pack(bits)?;
-                }
+        // 4-bit layers: decoding is bound by per-step work, and 4-bit sounded the same as
+        // half floats in the samples while leaving no pauses.
+        for b in &mut blocks {
+            for l in [&mut b.c_attn, &mut b.c_proj, &mut b.fc, &mut b.fc_proj] {
+                l.pack(4)?;
             }
         }
         let t3 = T3 {
