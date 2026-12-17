@@ -10,7 +10,7 @@ mod teams;
 
 pub use calls::call_state;
 pub use hotkey::{keyboard_allowed, listen_shortcuts};
-pub use privacy::{ask_system_audio, automation_allowed, mic_allowed, open_privacy_pane, system_audio_allowed};
+pub use privacy::{ask_system_audio, automation_allowed, mic_allowed, open_privacy_pane, screen_recording_allowed, system_audio_allowed};
 pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::probe_teams;

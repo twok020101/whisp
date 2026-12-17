@@ -1,22 +1,59 @@
 # whisp
 
-Local dictation and meeting notes for macOS, in one terminal program.
+Dictation, meeting notes with real speaker names, and a voice agent for macOS. Speech is
+transcribed on your Mac, and text goes only to the AI account you already have.
+
+<!-- The demo video goes here. -->
 
 - **Dictation:** hold Right Option (or your own shortcut), speak, let go. The text is pasted where
   your cursor is.
-- **Teams calls:** when a call starts, whisp records it, transcribes it as you go, and writes
-  notes in Markdown when the call ends. Ctrl+Option+M starts and stops a recording by hand.
+- **Meeting notes with names:** when a Teams call starts, whisp records it, shows live captions
+  and writes notes in Markdown when the call ends. No bot joins the call and nothing connects to
+  Teams. Each line carries the speaker's real name, worked out on your Mac. Ctrl+Option+M starts
+  and stops a recording by hand, in any call app.
 - **Voice agent (preview, off by default):** hold Right Command, or say "wisp", and ask for
   something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
   out loud and does it: runs projects in the background, opens and drives apps by name, writes
   notes and drafts. See [Voice agent](#voice-agent).
 - **Meeting notes in your coding agent:** Claude Code and Codex can search and read your meeting
   notes and transcripts through a local, read-only MCP server (`whisp mcp setup`).
-- **Your speech stays on the Mac.** Whisper runs locally on the GPU. Only text goes to a model,
-  and only to your organization's own model access (Amazon Bedrock today; Vertex can be added).
+- **A Mac app or a terminal:** Whisp.app lives in the menu bar; `whisp` is the same engine with a
+  full terminal UI.
 
-It is built for workplaces that allow only their own AI accounts. There are no credentials in this
-repo or in the config: whisp uses the AWS profile already on your Mac.
+## Why whisp
+
+whisp is built for workplaces that allow only their own AI accounts.
+
+- **Nothing new to approve.** There is no whisp account, no whisp server and no analytics. whisp
+  uses the AWS profile already on your Mac (Amazon Bedrock) or the Claude Code you are already
+  signed in to. There are no credentials in this repo or in the config.
+- **Your speech stays on the Mac.** Whisper runs locally on the GPU. Voiceprints are numbers,
+  never audio. [What leaves your Mac](docs/privacy.md) lists every host whisp
+  contacts, so you can check it yourself.
+- **Who said what.** whisp reads who is in the call and who is muted from the Teams window, the
+  way a screen reader does, and learns each voice for the next call. See
+  [Names of the other people](#names-of-the-other-people).
+- **Small.** A Rust engine with a SwiftUI app: about 35 MB for the app and 20 MB for the engine
+  when idle. The speech model (about 1 GB) loads on the first dictation or call and is freed
+  after 10 idle minutes.
+- **English, Hindi and Hinglish.** Hindi is written in Devanagari, and the English words of
+  Hinglish stay in English.
+
+How it differs from tools you may know (December 2026; corrections are welcome):
+
+| | whisp | OpenWhispr | Handy | Wispr Flow |
+|---|---|---|---|---|
+| Source | MIT | MIT | MIT | closed |
+| Speech is transcribed | on the Mac | on the Mac or in the cloud | on the Mac | in the cloud |
+| Meeting notes | yes | yes | no | yes |
+| Your company's Bedrock | free, with the AWS profile on the Mac | Enterprise plan, through an OpenWhispr sign-in | not listed | not listed |
+| Built with | Rust, SwiftUI | Electron | Tauri, Rust | Electron |
+
+Limits to know before you install: whisp needs macOS 14.4 or later, speaker names work on Teams
+only (other call apps get `Speaker 1`, `Speaker 2`), and cleanup and notes need Bedrock or Claude
+Code (with `provider = "none"`, whisp pastes what it heard and saves transcripts only). whisp records on your own
+Mac and does not announce itself, so tell the people on the call; see
+[Questions people ask](docs/faq.md).
 
 ## Install
 
@@ -28,7 +65,8 @@ npm install -g whisp-cli      # installs the `whisp` command for your Mac's chip
 whisp models pull             # about 575 MB, once
 whisp init-config             # optional: writes ~/.config/whisp/config.toml
 whisp test-llm                # checks Bedrock access
-whisp                         # start
+whisp                         # start (terminal UI)
+whisp app install             # optional: Whisp.app in the menu bar, using the same engine
 ```
 
 whisp keeps itself up to date: once a day it checks npm and installs a newer version in the
@@ -84,7 +122,8 @@ is missing.
 | `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
 | `whisp ask "what's running?" [--say]` | One request to the agent from the terminal; with no text, a typed conversation |
 | `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
-| `whisp look Notes [--menus] [--status] [--find text]` | Show an app the way the agent reads it (its window as text) |
+| `whisp look Notes [--menus] [--status] [--find text] [--read]` | Show an app the way the agent reads it (its window as text; `--read` gives what it says, without the controls; `whisp look --all` checks every open app) |
+| `whisp doc report.xlsx [--count]` | Show a file the way the agent reads it: Excel, PowerPoint, PDF, Word, CSV or text, as text |
 | `whisp notes list` / `search <words>` / `show <meeting>` | Read meeting notes and transcripts in the terminal (`--json` for scripts) |
 | `whisp mcp setup [claude\|codex]` | Let Claude Code and Codex read your meeting notes (see [Meeting notes in your coding agent](#meeting-notes-in-your-coding-agent)) |
 
@@ -243,7 +282,8 @@ taught it (it remembers "play music means YouTube Music"). It acts through:
 - **Apps, by name:** it reads a window as text through Accessibility ("button Connect", "text field
   Search") and sends one plan with all the steps, which whisp runs without going back to the model
   between clicks. Scriptable apps (Notes, Mail, Outlook, Music…) go through AppleScript.
-- **Screenshots** only if you allow them (`screenshots = true`); they are off by default.
+- **Screenshots** when reading the screen as text is not enough. They go to the agent's brain
+  (Bedrock or Claude Code) and are never saved. On by default; `screenshots = false` turns them off.
 
 **Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
 answer yes or no) before sending, deleting, installing, pushing, paying and the like. It never runs
@@ -363,7 +403,7 @@ wake_words = ["wisp", "whisp", "hey wisp"]
 wake_mic = "built-in"
 follow_up_seconds = 6.0      # keep listening for a reply after it answers
 confirm = "risky"            # "all" asks before any change; "never" never asks
-screenshots = false
+screenshots = true           # look at the screen when text isn't enough
 project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this
@@ -406,3 +446,13 @@ npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishe
 three packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
 no npm token is stored anywhere. Installed copies pick the release up within a day (see
 `[update]`).
+
+## Contributing
+
+Bug reports, speaker names for more call apps, and new model providers are all welcome. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md) and the [roadmap](ROADMAP.md). Report security problems
+privately as [SECURITY.md](SECURITY.md) describes.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

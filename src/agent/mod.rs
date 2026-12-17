@@ -17,6 +17,7 @@ pub mod activity;
 pub mod appmap;
 pub mod brain;
 pub mod claude_code;
+pub mod docs;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
@@ -117,7 +118,9 @@ impl Core {
         let front = self.tools.screen.frontmost().unwrap_or_else(|_| "unknown".into());
         let tasks = self.tools.tasks.running();
         let tasks = if tasks.is_empty() { "none".to_owned() } else { shell::clip(&tasks.join(", "), 300) };
-        format!("<context>Now: {now}. App in front: {front}. Background tasks: {tasks}</context>\n")
+        let open = open_apps();
+        let open = if open.is_empty() { String::new() } else { format!(" Apps open now: {}.", shell::clip(&open.join(", "), 400)) };
+        format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}</context>\n")
     }
 
     /// Runs one request through the brain. Falls back from Claude Code to Bedrock once when
@@ -271,6 +274,32 @@ fn overlay_on() -> bool {
 /// Turns audio into text with the dictation settings (language, words, replacements).
 /// Only your voice is kept (as in dictation), and sounds Whisper writes down that are not
 /// words ("*sad*", "[Music]", "Uh...") come back as nothing.
+/// The apps with a window or a Dock icon right now: what the user is actually working in, which
+/// says more about "my email" than what happens to be installed.
+pub fn open_apps() -> Vec<String> {
+    if !cfg!(target_os = "macos") {
+        return Vec::new();
+    }
+    let never = AtomicBool::new(false);
+    match shell::run_program("/usr/bin/lsappinfo", &["visibleProcessList"], Duration::from_secs(2), &never) {
+        Ok(out) if out.code == Some(0) => visible_names(&out.text),
+        _ => Vec::new(),
+    }
+}
+
+/// The names in `lsappinfo visibleProcessList` ("ASN:0x0-0x1c01c-"Google_Chrome": …"): quoted,
+/// with underscores for spaces.
+fn visible_names(list: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for name in list.split('"').skip(1).step_by(2) {
+        let name = name.replace('_', " ").trim().to_owned();
+        if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
     hear_as(cfg, stt, audio, true, false)
 }
@@ -281,7 +310,56 @@ fn hear_called(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool)
     hear_as(cfg, stt, audio, voice_only, true)
 }
 
+/// How a background status line is passed on.
+const STATUS_NOTE: &str = "This came from a background task, not from the user. Tell them in one short sentence, with the address \
+if a server is up, and the error in a few words if something failed. Do not act unless it is clearly needed.";
+
+/// How an answer found in the background is told.
+const ANSWER_NOTE: &str = "This is the answer to a question the user asked a moment ago, found by reading through the files in the \
+background. Tell it to them now the way you would explain it to a colleague across the desk: the answer itself first, in plain \
+sentences, as long as it needs (usually four to eight sentences), without file paths, line numbers, code or lists. Use the SHORT \
+part as your base and add from DETAIL what makes it clear. If something could not be confirmed, say so. End by saying in a few words \
+that the write-up with the file references is saved and you can open it. For follow-up questions, answer from the detail here when \
+it covers them; ask again with `project` action ask when it does not.";
+
+/// How many requests' recordings are kept for checking what was heard.
+const HEARD_KEPT: usize = 10;
+
+/// Where the last few requests are kept as they were recorded, before any filtering.
+pub fn heard_dir() -> PathBuf {
+    dir().join("heard")
+}
+
+/// Keeps a request's recording on this Mac, so "it dropped a word" can be checked afterwards:
+/// was the word in the audio, and did the voice filter cut it? Only the newest few stay.
+fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>) -> Option<PathBuf> {
+    if audio.is_empty() || std::fs::create_dir_all(folder).is_err() {
+        return None;
+    }
+    let file = folder.join(format!("heard-{}.wav", now.format("%Y%m%d-%H%M%S")));
+    // A recording is listened to twice when the filter left too little: one file all the same.
+    if file.exists() {
+        return Some(file);
+    }
+    crate::audio::save_wav(&file, crate::audio::WHISPER_RATE, audio).ok()?;
+    let mut kept: Vec<PathBuf> = std::fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("heard-")))
+        .collect();
+    kept.sort();
+    let extra = kept.len().saturating_sub(HEARD_KEPT);
+    for old in &kept[..extra] {
+        let _ = std::fs::remove_file(old);
+    }
+    Some(file)
+}
+
 fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, called: bool) -> Result<String> {
+    if let Some(file) = keep_heard(&heard_dir(), audio, chrono::Local::now()) {
+        log::info!("agent recording kept: {}", file.display());
+    }
     let audio = if voice_only { crate::dictation::my_voice(cfg, audio) } else { audio.to_vec() };
     if audio.is_empty() {
         return Ok(String::new());
@@ -1481,6 +1559,7 @@ impl Session {
         }
         let notes = std::mem::take(&mut self.waiting_notes);
         let joined = Note {
+            answer: notes.iter().any(|n| n.answer),
             task: notes.iter().map(|n| n.task.as_str()).collect::<Vec<_>>().join(", "),
             text: notes.into_iter().map(|n| format!("{}: {}", n.task, n.text)).collect::<Vec<_>>().join("\n"),
         };
@@ -1737,13 +1816,8 @@ impl Worker {
             }
             Input::Note(note) => {
                 activity::log().begin("background", &note.text);
-                format!(
-                "{}<background>{}</background>\nThis came from a background task, not from the user. Tell them in one short sentence, \
-                 with the address if a server is up, and the error in a few words if something failed. Do not act unless it is \
-                 clearly needed.",
-                self.core.context(),
-                note.text
-            )
+                let how = if note.answer { ANSWER_NOTE } else { STATUS_NOTE };
+                format!("{}<background>{}</background>\n{how}", self.core.context(), note.text)
             }
         };
         if !self.still_wanted() {
@@ -1919,6 +1993,32 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_newest_recordings_are_kept() {
+        let folder = std::env::temp_dir().join(format!("whisp-heard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let start = chrono::Local::now();
+        let audio = vec![0.1f32; 1600];
+        for i in 0..(HEARD_KEPT as i64 + 3) {
+            assert!(keep_heard(&folder, &audio, start + chrono::Duration::seconds(i)).is_some());
+        }
+        // The same moment again (the unfiltered second listen) adds nothing.
+        keep_heard(&folder, &audio, start + chrono::Duration::seconds(HEARD_KEPT as i64 + 2));
+        let mut names: Vec<String> = std::fs::read_dir(&folder).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names.len(), HEARD_KEPT);
+        assert_eq!(names[0], format!("heard-{}.wav", (start + chrono::Duration::seconds(3)).format("%Y%m%d-%H%M%S")));
+        assert!(keep_heard(&folder, &[], start).is_none());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn open_apps_are_read_from_the_visible_list() {
+        let list = "ASN:0x0-0x1c01c-\"Finder\": ASN:0x0-0x2b02b-\"Microsoft_Outlook\": ASN:0x0-0x3c03c-\"Google_Chrome\": ASN:0x0-0x2b02b-\"Microsoft_Outlook\": ";
+        assert_eq!(visible_names(list), ["Finder", "Microsoft Outlook", "Google Chrome"]);
+        assert!(visible_names("").is_empty());
+    }
 
     #[test]
     fn sounds_whisper_writes_are_not_requests() {

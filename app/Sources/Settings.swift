@@ -120,6 +120,13 @@ struct SettingsView: View {
                     .menuStyle(.borderlessButton).fixedSize()
                     .onAppear { if m.llmModels.isEmpty { m.refreshLLMModels() } }
                 }
+                Row("See the screen", "When an app can't be read as text, a screenshot goes to your model (Bedrock or Claude Code). Needs Screen Recording for Whisp.") {
+                    Toggle("", isOn: Binding(get: { (m.setting("agent", "screenshots") as? Bool) ?? true }, set: { on in
+                        // Puts Whisp in the Screen Recording list (and asks once), so the agent's screenshots work.
+                        if on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+                        m.setAgentSetting("screenshots", on)
+                    })).labelsHidden()
+                }
                 Row("Thinking", "Slower, more careful. Off is faster.") {
                     Toggle("", isOn: Binding(get: { (m.setting("agent", "think") as? Bool) ?? false }, set: { m.setAgentSetting("think", $0) })).labelsHidden()
                 }
@@ -128,7 +135,7 @@ struct SettingsView: View {
                         selection: Binding(get: { (m.setting("agent", "voice_engine") as? String) ?? "natural" }, set: { m.setAgentSetting("voice_engine", $0) }))
                 }
                 if m.voice?.supported == true && m.voice?.ready == false {
-                    Row("Natural voice", m.voiceError ?? m.voiceDownload ?? "About 1 GB, downloaded once. Until then the macOS voice speaks.") {
+                    Row("Natural voice", m.voiceError ?? m.voiceDownload ?? "About 1 GB, downloaded once (it starts by itself with the agent). Until then the macOS voice speaks.") {
                         Button("Download") { m.downloadVoice() }.buttonStyle(PrimaryButton()).disabled(m.voiceDownload != nil)
                     }
                 }
@@ -347,6 +354,11 @@ struct SetupView: View {
                 if !modelsReady && m.download == nil {
                     Button("Download (about 600 MB)") { m.downloadError = nil; m.engine.request("models_pull") }.buttonStyle(PrimaryButton())
                 }
+                if m.voice?.supported == true && m.voice?.ready == false {
+                    // The agent's natural voice follows by itself (about 1 GB); setup doesn't wait for it.
+                    Text("Natural voice: " + (m.voiceError ?? m.voiceDownload ?? "downloads after the speech models, about 1 GB. The macOS voice speaks until then."))
+                        .font(Night.font(10)).foregroundStyle(m.voiceError == nil ? Night.innerMeta : Night.live)
+                }
             }
             .padding(18)
             .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
@@ -370,7 +382,7 @@ struct SetupView: View {
         }
         .frame(width: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { m.refreshPermissions(); m.refreshModels() }
+        .onAppear { m.refreshPermissions(); m.refreshModels(); m.refreshVoice() }
         .onReceive(timer) { _ in m.refreshPermissions() }
     }
 

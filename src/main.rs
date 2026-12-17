@@ -166,10 +166,22 @@ enum Command {
     },
     /// Read the installed apps, command-line tools and Shortcuts again (the agent's app map).
     ProbeApps,
+    /// Show a file the way the agent reads it: an Excel, PowerPoint, PDF or Word file as text.
+    Doc {
+        /// The file to read.
+        file: std::path::PathBuf,
+        /// Only say how much text came out, not the text.
+        #[arg(long)]
+        count: bool,
+    },
     /// Show an app the way the agent reads it: its window as text, element by element.
     Look {
-        /// The app's name, e.g. "Notes" or "GlobalProtect".
+        /// The app's name, e.g. "Notes" or "GlobalProtect". Not needed with --all.
+        #[arg(required_unless_present = "all", default_value = "")]
         app: String,
+        /// Check every app that is open: how much of each the agent can read as text.
+        #[arg(long)]
+        all: bool,
         /// Its menus (File, Edit…) instead of its windows.
         #[arg(long)]
         menus: bool,
@@ -179,6 +191,9 @@ enum Command {
         /// Only elements with these words in their title, value or identifier.
         #[arg(long, default_value = "")]
         find: String,
+        /// What the window says (emails, chats, a page) instead of its controls: what the agent reads.
+        #[arg(long)]
+        read: bool,
     },
     /// Run whisp in the background, without a terminal (dictation, meetings, agent).
     Start,
@@ -187,6 +202,9 @@ enum Command {
         /// Make a zip of the last 3 days of logs and your settings, on the Desktop.
         #[arg(long)]
         bundle: bool,
+        /// With --bundle: also the last few things you said to the agent, as audio (to check what was heard).
+        #[arg(long, requires = "bundle")]
+        recordings: bool,
         /// Also print the last N lines of today's log.
         #[arg(long, short = 'n', default_value_t = 20)]
         lines: usize,
@@ -340,6 +358,35 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+/// `whisp look --all`: every open app, and whether the agent can read it as text or needs a
+/// screenshot. Says nothing of what the windows hold.
+fn look_all() -> Result<()> {
+    use agent::uiplan::{read, Find, Scope};
+    let apps = agent::open_apps();
+    if apps.is_empty() {
+        println!("Could not tell which apps are open.");
+        return Ok(());
+    }
+    println!("{:<28} {:>8} {:>7} {:>6}  verdict", "app", "elements", "lines", "ms");
+    for app in apps {
+        let started = std::time::Instant::now();
+        match platform::screen().snapshot(&app, Scope::Window) {
+            Ok(nodes) => {
+                let text = read(&nodes, &Find::default(), usize::MAX);
+                let lines = if nodes.is_empty() { 0 } else { text.lines().count() };
+                let verdict = match lines {
+                    0 => "no window open, or nothing exposed: screenshot",
+                    1..=5 => "draws its content: the agent needs a screenshot",
+                    _ => "reads as text",
+                };
+                println!("{app:<28} {:>8} {lines:>7} {:>6}  {verdict}", nodes.len(), started.elapsed().as_millis());
+            }
+            Err(e) => println!("{app:<28} {:>8} {:>7} {:>6}  could not read: {e}", "-", "-", started.elapsed().as_millis()),
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
@@ -391,7 +438,14 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Models { action: ModelsAction::Pull { from, force } } => runtime().block_on(async {
             models::pull(&cfg.models, from.as_deref(), force).await?;
-            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await
+            models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await?;
+            // The agent's natural voice is one of the downloads too (Apple silicon, agent on).
+            if voice::wanted(&cfg.agent) && !voice::ready() {
+                println!("Natural voice for the agent (about 1 GB, once):");
+                voice::fetch_here(&|line| println!("  {line}")).await?;
+                println!("  Natural voice: ready");
+            }
+            Ok(())
         }),
         Command::Models { action: ModelsAction::List } => {
             for f in models::wanted(&cfg.models).into_iter().chain(agent::wanted_models(&cfg)) {
@@ -401,6 +455,10 @@ fn real_main(cli: Cli) -> Result<()> {
                     Err(_) => "missing".into(),
                 };
                 println!("{:<36} {state:>10}  {}", f.name, path.display());
+            }
+            if voice::wanted(&cfg.agent) {
+                let state = if voice::ready() { "ready".to_owned() } else { voice::downloading().map_or("missing".into(), |_| "downloading".into()) };
+                println!("{:<36} {state:>10}  {}", "natural voice (agent)", voice::model_dir().display());
             }
             Ok(())
         }
@@ -462,8 +520,21 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\nsaved to {}", file.display());
             Ok(())
         }
-        Command::Look { app, menus, status, find } => {
+        Command::Doc { file, count } => {
+            let started = std::time::Instant::now();
+            let text = agent::docs::read(&file)?;
+            if count {
+                println!("{}: {} characters, {} lines, {} ms", file.display(), text.chars().count(), text.lines().count(), started.elapsed().as_millis());
+            } else {
+                println!("{text}");
+            }
+            Ok(())
+        }
+        Command::Look { app, menus, status, find, read, all } => {
             use agent::uiplan::{render, Find, Scope};
+            if all {
+                return look_all();
+            }
             let scope = if status {
                 Scope::Status
             } else if menus {
@@ -474,7 +545,12 @@ fn real_main(cli: Cli) -> Result<()> {
             let started = std::time::Instant::now();
             let nodes = platform::screen().snapshot(&app, scope)?;
             let took = started.elapsed();
-            println!("{}", render(&nodes, &Find { contains: find, ..Default::default() }, 400));
+            let find = Find { contains: find, ..Default::default() };
+            if read {
+                println!("{}", agent::uiplan::read(&nodes, &find, 24_000));
+            } else {
+                println!("{}", render(&nodes, &find, 400));
+            }
             println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }
@@ -486,7 +562,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Start => background::start(cli.config.as_deref()),
-        Command::Logs { bundle, lines } => logfile::command(bundle, lines),
+        Command::Logs { bundle, lines, recordings } => logfile::command(bundle, lines, recordings),
         Command::Stop if attach::wanted() => {
             let _ = std::process::Command::new("osascript").args(["-e", "quit app \"Whisp\""]).status();
             background::stop()
@@ -917,12 +993,14 @@ fn voice_command(action: VoiceAction) -> Result<()> {
                 println!("  The natural voice needs a Mac with Apple silicon; the macOS voice is used here.");
             } else if voice::ready() {
                 println!("  Natural voice: ready ({})", voice::model_dir().display());
+            } else if let Some(line) = voice::downloading() {
+                println!("  Natural voice: {line}");
             } else {
-                println!("  Natural voice: not downloaded yet. `whisp voice download`, or it downloads itself when the agent starts.");
+                println!("  Natural voice: not downloaded yet. It downloads itself when the agent starts (or now: `whisp voice download`).");
             }
             Ok(())
         }
-        VoiceAction::Download => runtime().block_on(voice::fetch(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
+        VoiceAction::Download => runtime().block_on(voice::fetch_here(&|line| println!("  {line}"))).map(|()| println!("  Natural voice: ready")),
         VoiceAction::Say { text, out } => say_natural(&text.join(" "), out.as_deref()),
     }
 }
@@ -934,7 +1012,7 @@ fn say_natural(text: &str, out: Option<&std::path::Path>) -> Result<()> {
     }
     voice::use_metallib();
     let t = std::time::Instant::now();
-    let engine = voice::engine::Engine::load(&voice::model_dir())?;
+    let engine = voice::Engine::load(&voice::model_dir())?;
     println!("  loaded in {:.1}s", t.elapsed().as_secs_f32());
     let mut samples = Vec::new();
     let t = std::time::Instant::now();

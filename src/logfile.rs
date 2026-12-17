@@ -138,12 +138,16 @@ pub fn log_panics() {
 }
 
 /// `whisp logs`: where the logs are, the newest lines, or a zip of the last days.
-pub fn command(bundle: bool, lines: usize) -> Result<()> {
+pub fn command(bundle: bool, lines: usize, recordings: bool) -> Result<()> {
     let dir = dir();
     if bundle {
-        let zip = make_bundle(&dir)?;
+        let zip = make_bundle(&dir, recordings)?;
         println!("{}", zip.display());
-        println!("Holds the last {BUNDLE_DAYS} days of logs and your settings (no recordings, no voices).");
+        if recordings {
+            println!("Holds the last {BUNDLE_DAYS} days of logs, your settings and the last few things you said to the agent, as audio.");
+        } else {
+            println!("Holds the last {BUNDLE_DAYS} days of logs and your settings (no recordings, no voices).");
+        }
         println!("It includes what you dictated and asked the agent: look it over before sending it.");
         return Ok(());
     }
@@ -163,10 +167,10 @@ pub fn command(bundle: bool, lines: usize) -> Result<()> {
 
 /// Zips the recent logs and settings to the Desktop (Whisp.app's "Send logs").
 pub fn bundle() -> Result<PathBuf> {
-    make_bundle(&dir())
+    make_bundle(&dir(), false)
 }
 
-fn make_bundle(dir: &Path) -> Result<PathBuf> {
+fn make_bundle(dir: &Path, recordings: bool) -> Result<PathBuf> {
     let stamp = Local::now().format("%Y-%m-%d-%H%M");
     let name = format!("whisp-logs-{stamp}");
     let staging = std::env::temp_dir().join(&name);
@@ -184,6 +188,13 @@ fn make_bundle(dir: &Path) -> Result<PathBuf> {
     let bg = crate::background::log_file();
     if bg.exists() {
         std::fs::copy(&bg, staging.join("background.log"))?;
+    }
+    if recordings {
+        if let Ok(heard) = std::fs::read_dir(crate::agent::heard_dir()) {
+            for f in heard.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")) {
+                std::fs::copy(&f, staging.join(f.file_name().unwrap_or_default()))?;
+            }
+        }
     }
     let cfg = config::config_path();
     if cfg.exists() {

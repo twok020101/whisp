@@ -5,7 +5,7 @@
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/twok020101/whisp.git" },
   "homepage": "https://github.com/twok020101/whisp#readme",
-  "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "meeting-notes"],
+  "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "meeting-notes", "microsoft-teams", "speaker-diarization", "voice-assistant", "mcp", "claude-code", "local-first"],
   "bin": { "whisp": "bin/whisp.js" },
   "files": ["bin/whisp.js", "README.md", "LICENSE"],
   "os": ["darwin"],

@@ -1,6 +1,6 @@
-//! Fetches the natural voice on first use: only the tensors it needs from the two model files
-//! (HTTP range requests on Hugging Face), stored as half floats, plus the text tokenizer and the
-//! default voice. About 2 GB is read and about 1 GB kept.
+//! Fetches the model: only the tensors the engine needs from the two weight files (HTTP range
+//! requests on Hugging Face), stored as half floats, plus the text tokenizer and the default
+//! voice. About 2 GB is read and about 1 GB kept.
 
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -39,7 +39,8 @@ pub async fn fetch(dir: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<()> {
         return Ok(());
     }
     std::fs::create_dir_all(dir)?;
-    let client = reqwest::Client::builder().user_agent("whisp").build()?;
+    drop_stale_parts(dir);
+    let client = reqwest::Client::builder().user_agent(concat!("chatterbox-turbo-mlx/", env!("CARGO_PKG_VERSION"))).build()?;
     for name in PLAIN {
         let dest = dir.join(name);
         if dest.exists() {
@@ -57,59 +58,46 @@ pub async fn fetch(dir: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<()> {
         fetch_subset(&client, &format!("{REPO}/{remote}"), &dest, keep, progress).await.with_context(|| remote.to_owned())?;
     }
     std::fs::write(dir.join("READY"), REVISION)?;
-    progress("natural voice downloaded");
+    progress("model downloaded");
     Ok(())
-}
-
-/// MLX's compiled Metal kernels, built with the same mlx-rs as this binary. Release builds
-/// upload it beside the binaries; it is fetched from this version's release, else the latest.
-pub const MLX_RS: &str = "0.34.0";
-
-pub fn metallib_asset() -> String {
-    format!("whisp-mlx-rs-{MLX_RS}.metallib.bz2")
-}
-
-pub async fn fetch_metallib(dest: &Path, progress: &(dyn Fn(&str) + Sync)) -> Result<()> {
-    if dest.exists() {
-        return Ok(());
-    }
-    if let Some(dir) = dest.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let client = reqwest::Client::builder().user_agent("whisp").build()?;
-    let base = "https://github.com/twok020101/whisp/releases";
-    let asset = metallib_asset();
-    let mut last = anyhow!("no release has {asset}");
-    for url in [format!("{base}/download/v{}/{asset}", env!("CARGO_PKG_VERSION")), format!("{base}/latest/download/{asset}")] {
-        match client.get(&url).send().await.and_then(reqwest::Response::error_for_status) {
-            Ok(resp) => {
-                progress("downloading the GPU kernels for the natural voice");
-                let packed = resp.bytes().await?;
-                let mut raw = Vec::with_capacity(packed.len() * 3);
-                std::io::Read::read_to_end(&mut bzip2::read::BzDecoder::new(packed.as_ref()), &mut raw)?;
-                if raw.len() < 1_000_000 {
-                    bail!("{asset} is only {} bytes", raw.len());
-                }
-                write_atomically(dest, &raw)?;
-                return Ok(());
-            }
-            Err(e) => last = anyhow!("{url}: {e}"),
-        }
-    }
-    Err(last)
 }
 
 fn write_atomically(dest: &Path, bytes: &[u8]) -> Result<()> {
     let part = part_path(dest);
     std::fs::write(&part, bytes)?;
-    std::fs::rename(&part, dest)?;
-    Ok(())
+    finish(&part, dest)
 }
 
+/// Each process writes its own partial file, so two whisps fetching at once (the app's engine
+/// and a terminal) never write into or rename away each other's.
 fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".part");
+    name.push(format!(".{}.part", std::process::id()));
     dest.with_file_name(name)
+}
+
+/// Partial files left by a download that stopped (nothing has written to them for 10 minutes).
+fn drop_stale_parts(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let stale = e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 600));
+        if stale && e.file_name().to_string_lossy().ends_with(".part") {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// Moves a finished partial file into place. If another whisp put the same file there first,
+/// that copy is kept and ours is dropped.
+fn finish(part: &Path, dest: &Path) -> Result<()> {
+    match std::fs::rename(part, dest) {
+        Ok(()) => Ok(()),
+        Err(_) if dest.exists() => {
+            let _ = std::fs::remove_file(part);
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("moving {} into place", dest.display())),
+    }
 }
 
 async fn get_range(client: &reqwest::Client, url: &str, start: u64, end: u64) -> Result<reqwest::Response> {
@@ -149,7 +137,7 @@ async fn fetch_subset(client: &reqwest::Client, url: &str, dest: &Path, keep: fn
             let pct = done * 100 / total.max(1);
             if pct >= shown + 10 {
                 shown = pct - pct % 10;
-                progress(&format!("downloading the natural voice: {name} {shown}% of {} MB", total / 1_000_000));
+                progress(&format!("downloading {name}: {shown}% of {} MB", total / 1_000_000));
             }
         }
         if pos != b {
@@ -164,8 +152,7 @@ async fn fetch_subset(client: &reqwest::Client, url: &str, dest: &Path, keep: fn
         bail!("wrote {size} bytes, expected {}", plan.out_len);
     }
     drop(file);
-    std::fs::rename(&part, dest)?;
-    Ok(())
+    finish(&part, dest)
 }
 
 /// One tensor to copy: where it is in the source data, and how it is stored on our side.
@@ -303,7 +290,7 @@ impl<'a> Converter<'a> {
 }
 
 /// IEEE half from single, rounding to nearest even (what numpy and MLX do).
-pub fn f32_to_f16(v: f32) -> u16 {
+pub(crate) fn f32_to_f16(v: f32) -> u16 {
     let x = v.to_bits();
     let sign = ((x >> 16) & 0x8000) as u16;
     let exp = ((x >> 23) & 0xff) as i32;
@@ -335,8 +322,26 @@ pub fn f32_to_f16(v: f32) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_file_another_whisp_finished_first_is_kept() {
+        let dir = std::env::temp_dir().join(format!("whisp-finish-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("t3.safetensors");
+        std::fs::write(&dest, b"theirs").unwrap();
+        // Our partial file was never written (or was moved away): the copy in place counts.
+        super::finish(&super::part_path(&dest), &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"theirs");
+        let part = super::part_path(&dest);
+        std::fs::write(&part, b"ours").unwrap();
+        super::finish(&part, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"ours");
+        assert!(!part.exists());
+        assert!(super::finish(&dir.join("x.part"), &dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     use super::*;
-    use crate::voice::torch_pt::f16_to_f32;
+    use crate::torch_pt::f16_to_f32;
 
     #[test]
     fn halves_round_like_numpy() {

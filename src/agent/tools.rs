@@ -17,9 +17,18 @@ use serde_json::{json, Value};
 use super::appmap::AppMap;
 use super::memory::Memory;
 use super::policy::{Policy, Verdict};
-use super::tasks::{Tasks, Until};
+use super::tasks::{Asked, Tasks, Until};
 use super::uiplan::{self, Find, Scope, Screen, Step};
-use super::{projects, shell};
+use super::{docs, projects, shell};
+
+/// How much of a document goes to the model at once.
+const DOCUMENT_CHARS: usize = 60_000;
+/// How long a follow-up question goes on in the same Claude Code conversation.
+const ASK_SESSION_KEPT: Duration = Duration::from_secs(2 * 3_600);
+/// How much of a window's text one `look` hands the model (about 6,000 tokens).
+const READ_CHARS: usize = 24_000;
+/// Fewer lines of text than this and the window probably draws its content without describing it.
+const THIN_LINES: usize = 6;
 
 /// What a tool hands back to the model.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -113,9 +122,9 @@ impl Toolbox {
             },
             Spec {
                 name: "look",
-                description: "See what is there, as text. what: front (the app in front and its window), window / menus / status (one app's controls; narrow with find), apps (everything installed), clipboard.",
+                description: "See what is there, as text. what: read (what an app's window says: the emails in a list, a chat, a page, a document; use it to answer questions about content), front (the app in front and its window), window / menus / status (one app's controls, for pressing; narrow with find), apps (everything installed), clipboard. A list shows only the rows on screen: page down with a ui `keys` step and read again for more.",
                 schema: json!({"type":"object","properties":{
-                    "what":{"type":"string","enum":["front","window","menus","status","apps","clipboard"]},
+                    "what":{"type":"string","enum":["read","front","window","menus","status","apps","clipboard"]},
                     "app":{"type":"string"},
                     "find":{"type":"object","properties":{"role":{"type":"string"},"title":{"type":"string"},"contains":{"type":"string"}}}},
                     "required":["what"]}),
@@ -142,12 +151,23 @@ impl Toolbox {
             },
             Spec {
                 name: "project",
-                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task. Names are matched loosely, as heard.",
+                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task; ask: answer a `question` about how the project's code works (\"how does brokerage work in Wakanda\", \"where do we validate the OTP\") by reading through the code in the background, which takes a minute or two and comes back to you as the answer to tell; claude: open a new terminal tab in the project and start Claude Code there on `task` (\"on my Claude in Veronica, start a code clean-up\"), where the user can watch it and take over. Names are matched loosely, as heard.",
                 schema: json!({"type":"object","properties":{
-                    "action":{"type":"string","enum":["find","list","start","stop"]},
+                    "action":{"type":"string","enum":["find","list","start","stop","ask","claude"]},
                     "name":{"type":"string"},
+                    "question":{"type":"string","description":"For ask: the whole question in the user's words, with what they said before if it is a follow-up."},
+                    "task":{"type":"string","description":"For claude: what Claude Code should do, as a clear instruction in the user's words."},
                     "command":{"type":"string","description":"For start: run this instead of the detected dev command."}},
                     "required":["action"]}),
+            },
+            Spec {
+                name: "document",
+                description: "Read a file as text, to summarise it or answer from it: Excel (.xlsx), PowerPoint (.pptx), PDF, Word (.docx, .doc), CSV, text. Give `path`, or `name` (words from the file's name as heard) and optionally `kind`; with neither, the file shown in the window in front. Excel comes as sheets of rows, a deck slide by slide with speaker notes, a PDF page by page. Long files come in parts: read every part before summarising the whole.",
+                schema: json!({"type":"object","properties":{
+                    "path":{"type":"string"},
+                    "name":{"type":"string","description":"Words from the file name, e.g. \"brokerage plan\"."},
+                    "kind":{"type":"string","enum":["excel","powerpoint","pdf","word","any"]},
+                    "part":{"type":"integer","description":"Which part of a long file, from 1."}}}),
             },
             Spec {
                 name: "memory",
@@ -197,6 +217,7 @@ impl Toolbox {
             "task" => self.task(input),
             "watch" => self.watch(input),
             "project" => self.project(input),
+            "document" => self.document(input),
             "memory" => self.remember(input),
             "screenshot" if self.screenshots => self.screenshot(),
             other => Err(anyhow!("there is no tool called {other}")),
@@ -384,6 +405,22 @@ impl Toolbox {
                 let max = if find.is_empty() { 140 } else { 200 };
                 Ok(ToolOutput::ok(format!("{app}:\n{}", uiplan::render(&nodes, &find, max))))
             }
+            "read" => {
+                let app = app(true)?;
+                if let Verdict::Deny(why) = self.policy.ui_step(&app, "read", "", "") {
+                    bail!("Not allowed: {why}");
+                }
+                let nodes = self.screen.snapshot(&app, Scope::Window)?;
+                let text = uiplan::read(&nodes, &find, READ_CHARS);
+                // A window that says next to nothing is drawn, not described: the picture has it.
+                let thin = find.is_empty() && text.lines().count() < THIN_LINES;
+                let hint = match (thin, self.screenshots) {
+                    (true, true) => "\n(Little text is exposed here. Take a `screenshot` to see the window before you say you cannot read it.)",
+                    (true, false) => "\n(Little text is exposed here, and screenshots are switched off: the user can turn on \"See the screen\" in whisp's settings.)",
+                    _ => "",
+                };
+                Ok(ToolOutput::ok(format!("{app}:\n{text}{hint}")))
+            }
             "apps" => Ok(ToolOutput::ok(self.apps.read().map(|a| a.render()).unwrap_or_default())),
             "clipboard" => {
                 if !cfg!(target_os = "macos") {
@@ -393,8 +430,40 @@ impl Toolbox {
                 let out = shell::run_program("/usr/bin/pbpaste", &[], Duration::from_secs(5), &never)?;
                 Ok(ToolOutput::ok(if out.text.is_empty() { "(the clipboard has no text)".to_owned() } else { shell::clip(&out.text, 4_000) }))
             }
-            other => bail!("look at what? \"{other}\" is not one of front, window, menus, status, apps, clipboard"),
+            other => bail!("look at what? \"{other}\" is not one of read, front, window, menus, status, apps, clipboard"),
         }
+    }
+
+    /// Opens a terminal tab in `dir` and runs `command` there, in Warp when it is installed and
+    /// in Terminal otherwise. Returns the terminal's name.
+    fn claude_tab(&self, dir: &std::path::Path, command: &str) -> Result<&'static str> {
+        if !cfg!(target_os = "macos") {
+            bail!("opening a terminal tab needs macOS");
+        }
+        let never = AtomicBool::new(false);
+        let has_warp = self.apps.read().map(|a| a.find("Warp").iter().any(|app| app.name.eq_ignore_ascii_case("Warp"))).unwrap_or(false);
+        if has_warp {
+            let opened = shell::run_program("/usr/bin/open", &[&warp_tab_url(dir)], Duration::from_secs(10), &never)?;
+            if opened.code != Some(0) {
+                bail!("Warp did not open a tab: {}", opened.text);
+            }
+            self.screen.activate("Warp")?;
+            // The new tab's shell needs a moment before it takes typing.
+            std::thread::sleep(Duration::from_millis(1_500));
+            if !self.screen.frontmost().map(|f| f.eq_ignore_ascii_case("Warp")).unwrap_or(false) {
+                bail!("Warp opened a tab in {} but is not in front, so nothing was typed. The command to run there: {command}", dir.display());
+            }
+            self.screen.type_text(command)?;
+            self.screen.keys("return")?;
+            return Ok("Warp");
+        }
+        let line = format!("cd {} && {command}", sh_quote(&dir.to_string_lossy()));
+        let script = format!("tell application \"Terminal\"\nactivate\ndo script \"{}\"\nend tell", line.replace('\\', "\\\\").replace('"', "\\\""));
+        let ran = shell::run_program("/usr/bin/osascript", &["-e", &script], Duration::from_secs(15), &never)?;
+        if ran.code != Some(0) {
+            bail!("Terminal did not take the command: {}", ran.text);
+        }
+        Ok("Terminal")
     }
 
     fn task(&self, input: &Value) -> Result<ToolOutput> {
@@ -465,8 +534,112 @@ impl Toolbox {
                 let said = self.tasks.start(&first.name, &command, Some(&first.path), Duration::from_secs(6))?;
                 Ok(ToolOutput::ok(format!("ran `{command}` in {}\n{said}", first.path.display())))
             }
-            other => bail!("project action \"{other}\" is not find, list, start or stop"),
+            "claude" => {
+                let task = text(input, "task")?;
+                let command = claude_command(&task);
+                self.allow(self.policy.shell(&command))?;
+                self.front.acting(&format!("Starting Claude Code in {}", first.name));
+                let terminal = self.claude_tab(&first.path, &command)?;
+                Ok(ToolOutput::ok(format!(
+                    "Claude Code is starting on that in a new {terminal} tab in {}. It works there on its own and asks the user in that tab when it needs something. To tell them later how it went, read the tab with look what:\"read\" (app {terminal}).",
+                    first.path.display()
+                )))
+            }
+            "ask" => {
+                let question = text(input, "question")?;
+                self.front.acting(&format!("Reading {}'s code", first.name));
+                self.ask_code(first, &question)
+            }
+            other => bail!("project action \"{other}\" is not find, list, start, stop, ask or claude"),
         }
+    }
+
+    /// Hands a question about a project's code to Claude Code, which reads the code (and only
+    /// reads) in the background. The answer comes back as a note when it is done.
+    fn ask_code(&self, project: &projects::Project, question: &str) -> Result<ToolOutput> {
+        let Some(claude) = super::claude_code::find_exe() else {
+            return Ok(ToolOutput::ok(format!(
+                "Claude Code is not installed on this Mac, so read the code yourself: {} is at {}. Use `run` there with read-only commands (rg -n -i '<word>' to find where it is, sed -n '<from>,<to>p' <file> to read), follow the flow through a handful of files, then answer in plain sentences. Say what you could not confirm.",
+                project.name,
+                project.path.display()
+            )));
+        };
+        let folder = self.tasks.dir().join("answers");
+        std::fs::create_dir_all(&folder)?;
+        let slug = slug(&project.name);
+        let task = format!("ask-{slug}");
+        let file = folder.join(format!("{slug}-{}.md", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+        // A follow-up soon after goes on in the same conversation, which already knows the code.
+        let session_file = folder.join(format!("{slug}.session"));
+        let earlier = std::fs::metadata(&session_file)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .filter(|age| *age < ASK_SESSION_KEPT)
+            .and_then(|_| std::fs::read_to_string(&session_file).ok())
+            .map(|id| id.trim().to_owned())
+            .filter(|id| is_uuid(id));
+        let fresh = new_uuid()?;
+        // Two questions at once must not write into one conversation.
+        let alone = !self.tasks.is_running(&task);
+        let resume = earlier.filter(|_| alone);
+        if alone {
+            std::fs::write(&session_file, resume.as_deref().unwrap_or(&fresh))?;
+        }
+        let command = ask_command(&claude, question, resume.as_deref(), &fresh, &file, &session_file);
+        let asked = Asked { question: question.to_owned(), about: format!("{}'s code", project.name), file };
+        let said = self.tasks.ask(&task, &command, &project.path, asked)?;
+        Ok(ToolOutput::ok(format!(
+            "Reading through {}'s code for that now ({said}). It takes a minute or two; the answer comes to you when it is ready and you tell the user then. Until then say only that you are looking into it, in a few words. Do not guess the answer.",
+            project.name
+        )))
+    }
+
+    fn document(&self, input: &Value) -> Result<ToolOutput> {
+        let kind = opt(input, "kind").filter(|k| k != "any").unwrap_or_default();
+        let file = match (opt(input, "path"), opt(input, "name")) {
+            (Some(path), _) => self.path(&path),
+            (None, name) if name.is_some() || !kind.is_empty() => {
+                let name = name.unwrap_or_default();
+                let hits = docs::find(&name, &kind, &self.document_folders(), 6);
+                match hits.len() {
+                    0 => bail!(
+                        "no {} file named like \"{name}\" in Downloads, Desktop, Documents or the cloud folders. Ask where it is, or search wider with `run`: mdfind -name '<word>'.",
+                        if kind.is_empty() { "document" } else { &kind }
+                    ),
+                    1 => hits[0].clone(),
+                    _ if name.is_empty() => {
+                        // "Summarise the PDF": the one in front if there is one, else they choose.
+                        match docs::front_document() {
+                            Ok(front) if hits.contains(&front) => front,
+                            _ => return Ok(ToolOutput::ok(format!("which one? The newest {kind} files:\n{}\nAsk, or call again with the `path` if the request made it clear.", list_files(&hits)))),
+                        }
+                    }
+                    _ => return Ok(ToolOutput::ok(format!("several files fit \"{name}\" (newest first):\n{}\nCall again with the `path` of the one meant; ask only if the request does not settle it.", list_files(&hits)))),
+                }
+            }
+            (None, _) => docs::front_document()?,
+        };
+        self.allow(self.policy.shell(&format!("cat {}", sh_quote(&file.to_string_lossy()))))?;
+        self.front.acting(&format!("Reading {}", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+        let all = docs::read(&file)?;
+        let wanted = input.get("part").and_then(Value::as_u64).unwrap_or(1) as usize;
+        let (piece, parts) = docs::part(&all, DOCUMENT_CHARS, wanted);
+        let head = if parts > 1 {
+            format!("{} (part {} of {parts}; call again with part for the rest)", file.display(), wanted.clamp(1, parts))
+        } else {
+            file.display().to_string()
+        };
+        Ok(ToolOutput::ok(format!("{head}\n\n{piece}")))
+    }
+
+    /// Where people keep documents: the usual folders and whatever cloud drives are synced.
+    fn document_folders(&self) -> Vec<PathBuf> {
+        let mut folders: Vec<PathBuf> = ["Downloads", "Desktop", "Documents"].iter().map(|f| self.home.join(f)).collect();
+        if let Ok(cloud) = std::fs::read_dir(self.home.join("Library/CloudStorage")) {
+            folders.extend(cloud.flatten().map(|c| c.path()).filter(|p| p.is_dir()));
+        }
+        folders
     }
 
     fn remember(&self, input: &Value) -> Result<ToolOutput> {
@@ -491,7 +664,11 @@ impl Toolbox {
         let never = AtomicBool::new(false);
         let shot = shell::run_program("/usr/sbin/screencapture", &["-x", "-t", "jpg", &path], Duration::from_secs(10), &never)?;
         if shot.code != Some(0) || !file.exists() {
-            bail!("could not take a screenshot (Screen Recording permission for the terminal app?): {}", shot.text);
+            bail!(
+                "could not take a screenshot: allow {} under System Settings → Privacy & Security → Screen & System Audio Recording, then quit and reopen it ({})",
+                crate::permissions::host_app(),
+                shot.text
+            );
         }
         // Small enough to send quickly, large enough to read.
         let _ = shell::run_program("/usr/bin/sips", &["-Z", "1568", "-s", "formatOptions", "70", &path], Duration::from_secs(10), &never);
@@ -499,6 +676,77 @@ impl Toolbox {
         let _ = std::fs::remove_file(&file);
         Ok(ToolOutput { text: "the screen right now".into(), image: Some(bytes), error: false })
     }
+}
+
+fn list_files(files: &[PathBuf]) -> String {
+    files.iter().map(|f| format!("- {}", f.display())).collect::<Vec<_>>().join("\n")
+}
+
+fn slug(name: &str) -> String {
+    let s: String = name.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+    let s = s.trim_matches('-').to_owned();
+    if s.is_empty() { "project".to_owned() } else { s }
+}
+
+fn is_uuid(text: &str) -> bool {
+    text.len() == 36 && text.chars().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == '-' } else { c.is_ascii_hexdigit() })
+}
+
+/// A random conversation id for Claude Code, which wants a UUID.
+fn new_uuid() -> Result<String> {
+    use std::io::Read;
+    let mut b = [0u8; 16];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Ok(format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]))
+}
+
+/// What Claude Code is told about answering a spoken question from the code.
+const ASK_RULES: &str = "A developer asked this by voice and will hear your answer read aloud. Find the answer by reading this project's code: do not guess, and do not change anything. Search first, read only the files that matter, and stop as soon as you can answer with confidence; aim to finish within two minutes. Reply in exactly two parts. First a line `SHORT:` and then the answer as you would say it to a colleague: under 150 words, plain sentences, the flow in the order it happens, no file paths, no code, no lists, no markdown. Then a line `DETAIL:` and then the same flow step by step in markdown with file paths and line numbers, the rules and numbers that apply (rates, limits, conditions) quoted from the code, and plainly what you could not confirm.";
+
+/// The tools Claude Code gets for a question: it may look, never touch.
+const ASK_TOOLS: &str = "Read,Grep,Glob";
+
+/// The shell line that has Claude Code answer `question` into `out`, going on in the conversation
+/// `resume` when there is one and starting `fresh` when not (or when that conversation is gone).
+fn ask_command(claude: &std::path::Path, question: &str, resume: Option<&str>, fresh: &str, out: &std::path::Path, session_file: &std::path::Path) -> String {
+    let question = question.split_whitespace().collect::<Vec<_>>().join(" ");
+    let base = format!(
+        "{} -p {} --append-system-prompt {} --output-format text --tools {ASK_TOOLS} --allowedTools {ASK_TOOLS} --strict-mcp-config",
+        sh_quote(&claude.to_string_lossy()),
+        sh_quote(&question),
+        sh_quote(ASK_RULES)
+    );
+    let out = sh_quote(&out.to_string_lossy());
+    let start = format!("{base} --session-id {fresh} > {out}");
+    match resume {
+        Some(id) => format!("{base} --resume {id} > {out} || {{ printf %s {fresh} > {}; {start}; }}", sh_quote(&session_file.to_string_lossy())),
+        None => start,
+    }
+}
+
+/// One shell word, whatever it holds.
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Claude Code started on a task, as typed into a shell. One line: a line break would run it early.
+fn claude_command(task: &str) -> String {
+    format!("claude {}", sh_quote(&task.split_whitespace().collect::<Vec<_>>().join(" ")))
+}
+
+/// Warp's own link for "new tab in this folder".
+fn warp_tab_url(dir: &std::path::Path) -> String {
+    let mut path = String::new();
+    for b in dir.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => path.push(b as char),
+            other => path.push_str(&format!("%{other:02X}")),
+        }
+    }
+    format!("warp://action/new_tab?path={path}")
 }
 
 fn text(input: &Value, key: &str) -> Result<String> {
@@ -648,6 +896,50 @@ mod tests {
     }
 
     #[test]
+    fn claude_code_is_started_as_one_quoted_line() {
+        assert_eq!(claude_command("clean up the code,\n don't touch tests"), "claude 'clean up the code, don'\\''t touch tests'");
+        assert_eq!(warp_tab_url(std::path::Path::new("/Users/me/My Projects/veronica")), "warp://action/new_tab?path=/Users/me/My%20Projects/veronica");
+    }
+
+    #[test]
+    fn a_code_question_is_one_read_only_line_that_can_go_on_where_it_left_off() {
+        let (claude, out, session) = (std::path::Path::new("/opt/bin/claude"), std::path::Path::new("/tmp/a b/x.md"), std::path::Path::new("/tmp/a b/x.session"));
+        let fresh = ask_command(claude, "how does\n brokerage work? don't guess", None, "11111111-2222-4333-8444-555555555555", out, session);
+        assert!(fresh.starts_with("'/opt/bin/claude' -p 'how does brokerage work? don'\\''t guess' --append-system-prompt '"), "{fresh}");
+        assert!(fresh.ends_with("--output-format text --tools Read,Grep,Glob --allowedTools Read,Grep,Glob --strict-mcp-config --session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'"), "{fresh}");
+        assert!(!fresh.contains('\n'));
+        let again = ask_command(claude, "and intraday?", Some("aaaaaaaa-2222-4333-8444-555555555555"), "11111111-2222-4333-8444-555555555555", out, session);
+        assert!(again.contains("--resume aaaaaaaa-2222-4333-8444-555555555555 > '/tmp/a b/x.md' || { printf %s 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.session'; "), "{again}");
+        assert!(again.ends_with("--session-id 11111111-2222-4333-8444-555555555555 > '/tmp/a b/x.md'; }"), "{again}");
+        let id = new_uuid().unwrap();
+        assert!(is_uuid(&id) && id.as_bytes()[14] == b'4', "{id}");
+        assert!(!is_uuid("not-a-uuid") && !is_uuid("11111111-2222-4333-8444-55555555555; rm"));
+        assert_eq!(slug("Wakanda API (v2)"), "wakanda-api--v2");
+    }
+
+    #[test]
+    fn a_document_is_read_by_name_by_path_and_in_parts() {
+        let b = bench("document", true, Arc::new(NoScreen));
+        let downloads = b.dir.join("home/Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        std::fs::write(downloads.join("Brokerage plan.csv"), "segment,rate\nequity,0.03\n").unwrap();
+        let read = b.tools.call("document", &json!({"name":"the brokerage plan"}));
+        assert!(!read.error && read.text.ends_with("Brokerage plan.csv\n\nsegment,rate\nequity,0.03"), "{read:?}");
+        std::fs::write(downloads.join("brokerage plan old.csv"), "x\n").unwrap();
+        let which = b.tools.call("document", &json!({"name":"brokerage plan","kind":"excel"}));
+        assert!(which.text.starts_with("several files fit") && which.text.contains("brokerage plan old.csv"), "{which:?}");
+        let long: String = (0..9_000).map(|i| format!("line {i} of the report\n")).collect();
+        std::fs::write(downloads.join("long.txt"), &long).unwrap();
+        let path = downloads.join("long.txt").to_string_lossy().into_owned();
+        let first = b.tools.call("document", &json!({"path": path}));
+        assert!(first.text.contains("(part 1 of 4;") && first.text.contains("line 0 of the report"), "{}", &first.text[..200]);
+        let last = b.tools.call("document", &json!({"path": path, "part": 4}));
+        assert!(last.text.contains("(part 4 of 4;") && last.text.trim_end().ends_with("line 8999 of the report"), "{}", &last.text[..200]);
+        let none = b.tools.call("document", &json!({"name":"atlantis budget"}));
+        assert!(none.error && none.text.contains("no document file named like"), "{none:?}");
+    }
+
+    #[test]
     fn a_project_is_found_by_ear_and_started_in_the_background() {
         let b = bench("project", true, Arc::new(NoScreen));
         let p = b.dir.join("home/Projects/wakanda");
@@ -712,7 +1004,7 @@ mod tests {
         let b = bench("shots", true, Arc::new(NoScreen));
         assert!(!b.tools.specs().iter().any(|s| s.name == "screenshot"));
         assert!(b.tools.call("screenshot", &json!({})).error);
-        assert_eq!(b.tools.specs().len(), 9);
+        assert_eq!(b.tools.specs().len(), 10);
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 }

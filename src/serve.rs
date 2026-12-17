@@ -131,6 +131,13 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     }
     SERVING.store(true, Ordering::Relaxed);
+    crate::voice::on_progress(|step| {
+        broadcast(&match step {
+            crate::voice::Progress::Line(line) => json!({"event": "voice_progress", "line": line}),
+            crate::voice::Progress::Finished => json!({"event": "voice_progress", "finished": true}),
+            crate::voice::Progress::Failed(e) => json!({"event": "voice_progress", "error": e}),
+        })
+    });
     let start: Arc<dyn Fn() -> Result<Engine> + Send + Sync> = Arc::new(start);
     if config::live().is_some_and(|c| c.models.whisper_path().exists()) {
         bring_up(&start);
@@ -164,6 +171,10 @@ fn bring_up(start: &Arc<dyn Fn() -> Result<Engine> + Send + Sync>) {
         Ok(e) => {
             let _ = ENGINE.set(e);
             broadcast(&json!({"event": "ready"}));
+            // The natural voice comes down by itself once the speech models are there.
+            if crate::voice::wanted(&cfg().agent) {
+                crate::voice::fetch_in_background();
+            }
         }
         Err(e) => log::error!("whisp could not start: {e:#}"),
     }
@@ -343,17 +354,13 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             restart_agent()?;
             json!(true)
         }
-        "voice" => json!({"supported": crate::voice::supported(), "ready": crate::voice::ready()}),
+        "voice" => json!({
+            "supported": crate::voice::supported(),
+            "ready": crate::voice::ready(),
+            "downloading": crate::voice::downloading(),
+        }),
         "voice_download" => {
-            std::thread::Builder::new().name("whisp-serve-voice".into()).spawn(|| {
-                let result = crate::runtime().block_on(crate::voice::fetch(&|line| {
-                    broadcast(&json!({"event": "voice_progress", "line": line}));
-                }));
-                match result {
-                    Ok(()) => broadcast(&json!({"event": "voice_progress", "finished": true})),
-                    Err(e) => broadcast(&json!({"event": "voice_progress", "error": format!("{e:#}")})),
-                }
-            })?;
+            crate::voice::fetch_in_background();
             json!(true)
         }
         "logs_bundle" => json!(crate::logfile::bundle()?.display().to_string()),
@@ -456,6 +463,9 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
                 match result {
                     Ok(()) => {
                         broadcast(&json!({"event": "progress", "finished": true}));
+                        if crate::voice::wanted(&cfg().agent) {
+                            crate::voice::fetch_in_background();
+                        }
                         bring_up(&start);
                     }
                     Err(e) => broadcast(&json!({"event": "progress", "error": format!("{e:#}")})),

@@ -88,8 +88,8 @@ pub struct Agent {
     /// "all": ask before anything that changes something. "never": don't ask (the never-list
     /// still applies).
     pub confirm: String,
-    /// Let it look at the screen (a screenshot goes to the model) when reading an app as text
-    /// is not enough.
+    /// Let it look at the screen (a screenshot goes to the model: Bedrock or Claude Code) when
+    /// reading an app as text is not enough. On by default since 2.0.2.
     pub screenshots: bool,
     /// Folders your projects live in, for "start <project>". Empty looks in the usual places.
     pub project_roots: Vec<PathBuf>,
@@ -121,7 +121,7 @@ impl Default for Agent {
             wake_mic: "built-in".into(),
             follow_up_seconds: 6.0,
             confirm: "risky".into(),
-            screenshots: false,
+            screenshots: true,
             project_roots: Vec::new(),
             write_roots: Vec::new(),
             idle_minutes: 10,
@@ -370,13 +370,18 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let own = path.is_none();
         let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
         if !path.exists() {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        let mut cfg: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if own {
+            screenshots_on_once(&path, &mut cfg);
+        }
+        Ok(cfg)
     }
 
     /// Writes the defaults to the config path unless a file is already there.
@@ -396,6 +401,28 @@ impl Config {
 /// Saves one `[llm]` setting in the config file, keeping everything else as written.
 pub fn save_llm_setting(path: Option<&Path>, key: &str, value: &str) -> Result<PathBuf> {
     save_setting(path, "llm", key, value)
+}
+
+/// Screenshots became the default in 2.0.2. Config files written earlier spell out the old
+/// `screenshots = false` default, so it is switched on once; turning it off afterwards sticks.
+fn screenshots_on_once(path: &Path, cfg: &mut Config) {
+    let marker = data_dir().join("screenshots-default-on");
+    if marker.exists() {
+        return;
+    }
+    if !cfg.agent.screenshots {
+        match save_setting_item(Some(path), "agent", "screenshots", toml_edit::value(true)) {
+            Ok(_) => cfg.agent.screenshots = true,
+            Err(e) => {
+                log::warn!("could not switch screenshots on: {e:#}");
+                return;
+            }
+        }
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, "1\n");
 }
 
 /// Saves one setting of a section (`[dictation]`, `[meeting]`, …), keeping everything else as written.
@@ -426,6 +453,7 @@ mod tests {
     #[test]
     fn empty_file_gives_defaults() {
         let c: Config = toml::from_str("").unwrap();
+        assert!(c.agent.screenshots);
         assert_eq!(c.dictation.hotkey, "right_option");
         assert_eq!(c.llm.aws_profile, "claude-code");
     }

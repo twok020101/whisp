@@ -81,6 +81,8 @@ struct LLMModel: Codable, Hashable, Identifiable {
 struct VoiceState: Codable {
     var supported: Bool
     var ready: Bool
+    /// What the engine's download is doing, while it runs (it starts by itself).
+    var downloading: String?
 }
 
 struct AgentEntry: Codable, Hashable {
@@ -255,7 +257,7 @@ final class AppModel: ObservableObject {
     // MARK: requests
 
     func refreshAll() {
-        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig()
+        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice()
     }
 
     func refreshHistory() {
@@ -292,7 +294,12 @@ final class AppModel: ObservableObject {
     }
 
     func refreshVoice() {
-        engine.call("voice", as: VoiceState.self) { if case .success(let v) = $0 { self.voice = v } }
+        engine.call("voice", as: VoiceState.self) {
+            if case .success(let v) = $0 {
+                self.voice = v
+                if let d = v.downloading { self.voiceDownload = d } else if v.ready { self.voiceDownload = nil }
+            }
+        }
     }
 
     /// The agent's model as the settings name it (Claude Code's or Bedrock's).
