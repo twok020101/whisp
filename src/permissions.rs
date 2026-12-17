@@ -35,7 +35,7 @@ pub fn host_app() -> &'static str {
 
 /// Every permission whisp uses, as macOS reports it now.
 pub fn current() -> Vec<Permission> {
-    vec![
+    let mut list = vec![
         Permission { name: "Microphone", why: "dictation", pane: "Privacy_Microphone", allowed: platform::mic_allowed() },
         Permission {
             name: "Input Monitoring",
@@ -56,7 +56,24 @@ pub fn current() -> Vec<Permission> {
             pane: "Privacy_ScreenCapture",
             allowed: platform::system_audio_allowed(),
         },
-    ]
+    ];
+    // In Whisp.app the agent opens projects and files anywhere in the home folder, and macOS
+    // would otherwise ask once per folder (Desktop, Documents, Downloads…). One Full Disk Access
+    // covers them all. macOS has no prompt for it, so it is always "open Settings".
+    if std::env::var_os("WHISP_APP").is_some() {
+        list.push(Permission {
+            name: "Full Disk Access",
+            why: "opening your projects and files without a prompt per folder",
+            pane: "Privacy_AllFiles",
+            allowed: Some(full_disk_access()),
+        });
+    }
+    list
+}
+
+/// Only a process with Full Disk Access can open the system's privacy database.
+fn full_disk_access() -> bool {
+    cfg!(target_os = "macos") && std::fs::File::open("/Library/Application Support/com.apple.TCC/TCC.db").is_ok()
 }
 
 /// The ones not allowed yet.

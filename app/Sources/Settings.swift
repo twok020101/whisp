@@ -353,6 +353,7 @@ struct SetupView: View {
         case "Microphone": "mic"
         case "Accessibility": "figure.stand"
         case "Input Monitoring": "keyboard"
+        case "Full Disk Access": "internaldrive"
         default: "speaker.wave.2"
         }
     }

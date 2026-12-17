@@ -113,6 +113,9 @@ struct MenuBarMenu: View {
             }.padding(.horizontal, 16).padding(.vertical, 8)
             Divider().overlay(Night.rule)
             VStack(spacing: 2) {
+                if m.needsSetup {
+                    item("Finish setup", shortcut: "") { m.showSetup = true; open(.home) }
+                }
                 item("Open whisp", shortcut: "⌘O") { open(.home) }
                 item("Settings…", shortcut: "⌘,") { open(.settings) }
             }.padding(6)

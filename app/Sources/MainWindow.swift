@@ -3,15 +3,14 @@ import SwiftUI
 
 struct MainWindow: View {
     @EnvironmentObject var m: AppModel
-    @State private var showSetup = false
 
     var body: some View {
         VStack(spacing: 0) {
             titlebar
-            if showSetup {
+            if m.showSetup {
                 SetupView(done: {
                     UserDefaults.standard.set(true, forKey: "setupDone")
-                    showSetup = false
+                    m.showSetup = false
                 })
             } else {
                 HStack(spacing: 0) {
@@ -32,7 +31,6 @@ struct MainWindow: View {
         .ignoresSafeArea()
         .onAppear {
             Dock.apply(windowOpen: true)
-            showSetup = !UserDefaults.standard.bool(forKey: "setupDone")
             m.refreshAll()
         }
         .onDisappear { Dock.apply(windowOpen: false) }
@@ -43,7 +41,7 @@ struct MainWindow: View {
 
     private var titlebar: some View {
         ZStack {
-            Text(showSetup ? "Welcome" : m.screen.rawValue).font(Night.font(11)).foregroundStyle(Night.innerMeta)
+            Text(m.showSetup ? "Welcome" : m.screen.rawValue).font(Night.font(11)).foregroundStyle(Night.innerMeta)
             HStack(spacing: 8) {
                 Spacer()
                 if m.needsRestart {

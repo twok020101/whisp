@@ -130,6 +130,8 @@ final class AppModel: ObservableObject {
     @Published var stats: Stats?
     @Published var meetings: [MeetingInfo] = []
     @Published var permissions: [Permission] = []
+    /// Setup shows on the first run, and again from "Finish setup" while something is missing.
+    @Published var showSetup = !UserDefaults.standard.bool(forKey: "setupDone")
     @Published var models: [ModelFile] = []
     @Published var download: (done: Double, total: Double, name: String)?
     @Published var downloadError: String?
@@ -241,7 +243,7 @@ final class AppModel: ObservableObject {
             guard case .success(let p) = $0 else { return }
             // The keyboard listener is set up when the engine starts, so a permission allowed
             // since then only takes effect after a restart.
-            let needsRestart = ["Input Monitoring", "Accessibility"].contains { name in
+            let needsRestart = ["Input Monitoring", "Accessibility", "Full Disk Access"].contains { name in
                 let was = self.permissions.first { $0.name == name }?.allowed
                 let now = p.first { $0.name == name }?.allowed
                 return !self.permissions.isEmpty && was != true && now == true
