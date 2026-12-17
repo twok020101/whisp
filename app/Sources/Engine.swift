@@ -115,9 +115,9 @@ final class Engine {
         var addr = sockaddr_un()
         addr.sun_family = sa_family_t(AF_UNIX)
         let path = Engine.socketPath
+        let cap = MemoryLayout.size(ofValue: addr.sun_path)
         let ok = path.withCString { cpath -> Bool in
             withUnsafeMutablePointer(to: &addr.sun_path) { ptr -> Bool in
-                let cap = MemoryLayout.size(ofValue: addr.sun_path)
                 guard strlen(cpath) < cap else { return false }
                 _ = ptr.withMemoryRebound(to: CChar.self, capacity: cap) { strncpy($0, cpath, cap - 1) }
                 return true
