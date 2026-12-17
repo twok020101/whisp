@@ -105,6 +105,35 @@ struct SettingsView: View {
                 }
                 Row("Quiet in calls", "Only acts on clear requests while you're unmuted") { flag("agent", "quiet_in_calls") }
             }
+            Group_ {
+                Row("Model", m.llmModelsError ?? "What it thinks with") {
+                    Menu {
+                        ForEach(m.llmModels) { model in
+                            Button { m.setAgentModel(model) } label: {
+                                if model.id == m.agentModelID { Label(model.name, systemImage: "checkmark") } else { Text(model.name) }
+                            }
+                        }
+                    } label: {
+                        Text(m.llmModels.first { $0.id == m.agentModelID }?.name ?? (m.agentModelID.isEmpty ? "Choose…" : m.agentModelID))
+                            .font(Night.font(11)).lineLimit(1)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize()
+                    .onAppear { if m.llmModels.isEmpty { m.refreshLLMModels() } }
+                }
+                Row("Thinking", "Slower, more careful. Off is faster.") {
+                    Toggle("", isOn: Binding(get: { (m.setting("agent", "think") as? Bool) ?? false }, set: { m.setAgentSetting("think", $0) })).labelsHidden()
+                }
+                Row("Voice", voiceDetail) {
+                    Seg(options: [("natural", "Natural"), ("system", "macOS")],
+                        selection: Binding(get: { (m.setting("agent", "voice_engine") as? String) ?? "natural" }, set: { m.setAgentSetting("voice_engine", $0) }))
+                }
+                if m.voice?.supported == true && m.voice?.ready == false {
+                    Row("Natural voice", m.voiceError ?? m.voiceDownload ?? "About 1 GB, downloaded once. Until then the macOS voice speaks.") {
+                        Button("Download") { m.downloadVoice() }.buttonStyle(PrimaryButton()).disabled(m.voiceDownload != nil)
+                    }
+                }
+            }
+            .onAppear { m.refreshVoice() }
         case "Models":
             Group_ {
                 ForEach(m.models, id: \.self) { f in
@@ -137,6 +166,9 @@ struct SettingsView: View {
                 Row("Engine log", "What the engine wrote") {
                     Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
                 }
+                Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
+                    Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
+                }
             }
         default: // Updates
             Group_ {
@@ -146,6 +178,12 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private var voiceDetail: String {
+        guard let v = m.voice else { return "How it talks back" }
+        if !v.supported { return "The natural voice needs Apple silicon; the macOS voice speaks here" }
+        return v.ready ? "Natural: a lifelike voice on this Mac" : "Natural once downloaded; macOS until then"
     }
 
     private var memory: some View {

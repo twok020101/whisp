@@ -193,6 +193,18 @@ fn serve_client(stream: UnixStream, client: Arc<Client>, start: Arc<dyn Fn() -> 
     client.alive.store(false, Ordering::Relaxed);
 }
 
+/// Starts the agent again with the live settings, if it is on.
+fn restart_agent() -> Result<()> {
+    let Some(e) = ENGINE.get() else { return Ok(()) };
+    if e.agent.on() {
+        e.agent.stop();
+        if let Some(problem) = e.agent.start(cfg())? {
+            log::warn!("{problem}");
+        }
+    }
+    Ok(())
+}
+
 fn engine() -> Result<&'static Engine> {
     ENGINE.get().ok_or_else(|| anyhow!("whisp is still setting up"))
 }
@@ -294,6 +306,57 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             config::set_live(Arc::new(fresh));
             json!(true)
         }
+        // The models the agent can think with: the organization's Bedrock models, and Claude
+        // Code's when it is installed (the same list as the terminal's Models screen).
+        "llm_models" => {
+            let c = cfg();
+            let llm = crate::llm::from_config(&c.llm, crate::runtime())?;
+            Value::Array(
+                llm.list_models()?
+                    .into_iter()
+                    .map(|m| json!({"id": m.id, "name": m.name, "provider": m.provider, "kind": m.kind}))
+                    .collect(),
+            )
+        }
+        "agent_model" => {
+            // A Claude Code model switches the brain to Claude Code; any other goes through Bedrock.
+            let id = str_arg(req, "id")?.to_owned();
+            let claude = req.get("kind").and_then(Value::as_str) == Some("claude-code");
+            let (key, brain) = if claude { ("claude_code_model", "claude-code") } else { ("model", "bedrock") };
+            config::save_setting(None, "agent", key, &id)?;
+            config::save_setting(None, "agent", "brain", brain)?;
+            config::update_live(&cfg(), |c| {
+                if claude {
+                    c.agent.claude_code_model = id.clone();
+                } else {
+                    c.agent.model = id.clone();
+                }
+                c.agent.brain = brain.to_owned();
+            });
+            restart_agent()?;
+            json!({"brain": brain, "id": id})
+        }
+        // After a setting the agent reads when it starts (thinking, the voice).
+        "agent_restart" => {
+            let fresh = Config::load(None).context("reading the config file")?;
+            config::set_live(Arc::new(fresh));
+            restart_agent()?;
+            json!(true)
+        }
+        "voice" => json!({"supported": crate::voice::supported(), "ready": crate::voice::ready()}),
+        "voice_download" => {
+            std::thread::Builder::new().name("whisp-serve-voice".into()).spawn(|| {
+                let result = crate::runtime().block_on(crate::voice::fetch(&|line| {
+                    broadcast(&json!({"event": "voice_progress", "line": line}));
+                }));
+                match result {
+                    Ok(()) => broadcast(&json!({"event": "voice_progress", "finished": true})),
+                    Err(e) => broadcast(&json!({"event": "voice_progress", "error": format!("{e:#}")})),
+                }
+            })?;
+            json!(true)
+        }
+        "logs_bundle" => json!(crate::logfile::bundle()?.display().to_string()),
         "agent_listen" => json!(engine()?.agent.listen()),
         "agent_stop" => {
             engine()?.agent.escape();

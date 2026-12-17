@@ -70,6 +70,19 @@ struct ModelFile: Codable, Hashable {
     var minBytes: Int
 }
 
+/// A model the agent can think with (Bedrock, or Claude Code's).
+struct LLMModel: Codable, Hashable, Identifiable {
+    var id: String
+    var name: String
+    var provider: String
+    var kind: String
+}
+
+struct VoiceState: Codable {
+    var supported: Bool
+    var ready: Bool
+}
+
 struct AgentEntry: Codable, Hashable {
     var at: String
     var kind: String
@@ -130,6 +143,12 @@ final class AppModel: ObservableObject {
     @Published var stats: Stats?
     @Published var meetings: [MeetingInfo] = []
     @Published var permissions: [Permission] = []
+    @Published var llmModels: [LLMModel] = []
+    @Published var llmModelsError: String?
+    @Published var voice: VoiceState?
+    /// The natural voice's download: its last progress line, while it runs.
+    @Published var voiceDownload: String?
+    @Published var voiceError: String?
     /// Setup shows on the first run, and again from "Finish setup" while something is missing.
     @Published var showSetup = !UserDefaults.standard.bool(forKey: "setupDone")
     @Published var models: [ModelFile] = []
@@ -167,6 +186,16 @@ final class AppModel: ObservableObject {
             applyStatus(e)
         case "overlay":
             applyOverlay(OverlayState(e))
+        case "voice_progress":
+            if e["finished"] as? Bool == true {
+                voiceDownload = nil
+                refreshVoice()
+            } else if let err = e["error"] as? String {
+                voiceDownload = nil
+                voiceError = err
+            } else {
+                voiceDownload = e["line"] as? String ?? voiceDownload
+            }
         case "progress":
             if e["finished"] as? Bool == true {
                 download = nil
@@ -252,6 +281,62 @@ final class AppModel: ObservableObject {
             if needsRestart { self.engine.restart() }
         }
     }
+    func refreshLLMModels() {
+        llmModelsError = nil
+        engine.call("llm_models", as: [LLMModel].self) {
+            switch $0 {
+            case .success(let m): self.llmModels = m
+            case .failure(let e): self.llmModelsError = e.localizedDescription
+            }
+        }
+    }
+
+    func refreshVoice() {
+        engine.call("voice", as: VoiceState.self) { if case .success(let v) = $0 { self.voice = v } }
+    }
+
+    /// The agent's model as the settings name it (Claude Code's or Bedrock's).
+    var agentModelID: String {
+        let brain = (setting("agent", "brain") as? String) ?? "auto"
+        let claude = brain == "claude-code" || (brain == "auto" && llmModels.contains { $0.kind == "claude-code" } && (setting("llm", "aws_profile") as? String ?? "").isEmpty)
+        return (setting("agent", claude ? "claude_code_model" : "model") as? String) ?? ""
+    }
+
+    func setAgentModel(_ m: LLMModel) {
+        engine.request("agent_model", ["id": m.id, "kind": m.kind]) { r in
+            self.report(r)
+            self.refreshConfig()
+        }
+    }
+
+    /// Saves an agent setting it reads when it starts, then starts it again with it.
+    func setAgentSetting(_ key: String, _ value: Any) {
+        engine.request("set", ["section": "agent", "key": key, "value": value]) { r in
+            self.report(r)
+            guard case .success = r else { return }
+            self.engine.request("agent_restart") { r in self.report(r); self.refreshConfig() }
+        }
+    }
+
+    func downloadVoice() {
+        voiceError = nil
+        voiceDownload = "Starting…"
+        engine.request("voice_download") { r in
+            if case .failure(let e) = r { self.voiceDownload = nil; self.voiceError = e.localizedDescription }
+        }
+    }
+
+    /// Zips the recent logs to the Desktop and shows the zip in Finder.
+    func sendLogs() {
+        engine.request("logs_bundle") { r in
+            switch r {
+            case .success(let p):
+                if let p = p as? String { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: p)]) }
+            case .failure: self.report(r)
+            }
+        }
+    }
+
     func refreshModels() {
         engine.call("models", as: [ModelFile].self) { if case .success(let m) = $0 { self.models = m } }
     }

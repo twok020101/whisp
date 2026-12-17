@@ -161,6 +161,11 @@ pub fn command(bundle: bool, lines: usize) -> Result<()> {
     Ok(())
 }
 
+/// Zips the recent logs and settings to the Desktop (Whisp.app's "Send logs").
+pub fn bundle() -> Result<PathBuf> {
+    make_bundle(&dir())
+}
+
 fn make_bundle(dir: &Path) -> Result<PathBuf> {
     let stamp = Local::now().format("%Y-%m-%d-%H%M");
     let name = format!("whisp-logs-{stamp}");
