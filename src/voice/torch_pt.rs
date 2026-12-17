@@ -35,10 +35,6 @@ pub struct Tensor {
 }
 
 impl Tensor {
-    pub fn len(&self) -> usize {
-        self.shape.iter().product()
-    }
-
     pub fn to_f32(&self) -> Vec<f32> {
         let b = &self.bytes;
         match self.dtype {
@@ -102,17 +98,38 @@ pub fn parse(data: &[u8]) -> Result<HashMap<String, Tensor>> {
         let raw = files.iter().find(|(n, _)| *n == name).map(|(_, b)| *b).ok_or_else(|| anyhow!("missing storage {name}"))?;
         let es = t.dtype.size();
         let n: usize = t.shape.iter().product();
-        // Only plain row-major tensors (what torch.save of a fresh tensor writes).
-        let mut want = 1usize;
-        for (i, &dim) in t.shape.iter().enumerate().rev() {
-            if dim > 1 && t.stride.get(i).copied() != Some(want) {
-                bail!("{key}: strided tensors are not supported");
+        let row_major = {
+            let mut want = 1usize;
+            let mut ok = t.stride.len() == t.shape.len();
+            for (i, &dim) in t.shape.iter().enumerate().rev() {
+                ok &= dim <= 1 || t.stride.get(i).copied() == Some(want);
+                want *= dim;
             }
-            want *= dim;
-        }
-        let start = t.offset * es;
-        let end = start + n * es;
-        let bytes = raw.get(start..end).ok_or_else(|| anyhow!("{key}: storage too short"))?.to_vec();
+            ok
+        };
+        let bytes = if row_major {
+            let start = t.offset * es;
+            raw.get(start..start + n * es).ok_or_else(|| anyhow!("{key}: storage too short"))?.to_vec()
+        } else {
+            // A view (say a transpose): gather the elements in row-major order.
+            if t.stride.len() != t.shape.len() {
+                bail!("{key}: shape and stride don't match");
+            }
+            let mut bytes = Vec::with_capacity(n * es);
+            let mut idx = vec![0usize; t.shape.len()];
+            for _ in 0..n {
+                let at = t.offset + idx.iter().zip(&t.stride).map(|(i, s)| i * s).sum::<usize>();
+                bytes.extend_from_slice(raw.get(at * es..(at + 1) * es).ok_or_else(|| anyhow!("{key}: storage too short"))?);
+                for d in (0..idx.len()).rev() {
+                    idx[d] += 1;
+                    if idx[d] < t.shape[d] {
+                        break;
+                    }
+                    idx[d] = 0;
+                }
+            }
+            bytes
+        };
         out.insert(key.to_owned(), Tensor { dtype: t.dtype, shape: t.shape.clone(), bytes });
         Ok(())
     })?;
@@ -193,6 +210,7 @@ struct TensorRef {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)] // the pickle's floats are parsed but never needed
 enum Value {
     None,
     Bool(bool),
@@ -486,6 +504,8 @@ mod tests {
         // A view into a shared storage starts at its own offset.
         assert_eq!(t["gen.prompt_feat"].shape, vec![1, 2, 2]);
         assert_eq!(t["gen.prompt_feat"].to_f32(), vec![1.0, 2.0, 3.0, 4.0]);
+        // A transposed view comes out in row-major order.
+        assert_eq!(t["gen.feat_t"].to_f32(), vec![1.0, 3.0, 2.0, 4.0]);
         assert!(!t.contains_key("t3.clap_emb"), "None values are skipped");
     }
 

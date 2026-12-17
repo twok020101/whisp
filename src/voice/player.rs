@@ -47,7 +47,6 @@ impl Queue {
 
 pub struct Player {
     queue: Queue,
-    rate: u32,
     resampler: Resampler,
     _stream: cpal::Stream,
 }
@@ -86,18 +85,13 @@ impl Player {
         };
         stream.play().context("starting the speaker")?;
         log::info!("natural voice plays on {} at {rate} Hz", device.name().unwrap_or_else(|_| "the speaker".into()));
-        Ok(Self { queue, rate, resampler: Resampler::new(RATE, rate), _stream: stream })
+        Ok(Self { queue, resampler: Resampler::new(RATE, rate), _stream: stream })
     }
 
     /// Queues 24 kHz samples.
     pub fn push(&mut self, samples: &[f32]) {
         let out = self.resampler.process(samples);
         self.queue.extend(&out);
-    }
-
-    /// Seconds of audio still to play.
-    pub fn pending(&self) -> f32 {
-        self.queue.len() as f32 / self.rate as f32
     }
 }
 

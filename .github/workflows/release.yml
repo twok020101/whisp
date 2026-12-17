@@ -107,6 +107,9 @@ jobs:
     runs-on: ${{ matrix.arch == 'x64' && 'macos-15-intel' || 'macos-latest' }}
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
+      # The natural voice (Apple silicon only) runs on MLX, whose GPU kernels live in a
+      # separate mlx.metallib. Build it into a known place so it can ship with the release.
+      MLX_RS_METAL_PATH: ${{ github.workspace }}/target/mlx-metal
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,9 +121,25 @@ jobs:
           test "$VERSION" = "$have" || { echo "::error::Releasing $VERSION but Cargo.toml says $have"; exit 1; }
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Metal compiler
+        if: matrix.arch == 'arm64'
+        # Newer Xcode ships the Metal toolchain as a separate download.
+        run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - run: cargo test --locked
       - run: cargo build --release --locked
-      - run: ./target/release/whisp --help && ./target/release/whisp models list
+      - name: MLX GPU kernels
+        if: matrix.arch == 'arm64'
+        # A cached mlx-sys build skips cmake, so the metallib may be missing: rebuild it then.
+        run: |
+          if [ ! -s "$MLX_RS_METAL_PATH/mlx.metallib" ]; then
+            cargo clean --release -p mlx-sys
+            cargo build --release --locked
+          fi
+          test -s "$MLX_RS_METAL_PATH/mlx.metallib"
+          mkdir -p dist
+          bzip2 -9 -c "$MLX_RS_METAL_PATH/mlx.metallib" > dist/whisp-mlx-rs-0.34.0.metallib.bz2
+          ls -l "$MLX_RS_METAL_PATH/mlx.metallib" dist/
+      - run: ./target/release/whisp --help && ./target/release/whisp models list && ./target/release/whisp voice status
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"
@@ -163,7 +182,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
-          gh release upload "$TAG" dist/*.tar.gz --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/*.metallib.bz2 --clobber
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |

@@ -33,14 +33,15 @@ class Storage:
 
 
 class T:
-    def __init__(self, storage, offset, shape):
-        self.s, self.o, self.shape = storage, offset, shape
+    def __init__(self, storage, offset, shape, stride=None):
+        self.s, self.o, self.shape, self.stride = storage, offset, shape, stride
 
     def __reduce__(self):
         stride, acc = [], 1
         for d in reversed(self.shape):
             stride.insert(0, acc)
             acc *= d
+        stride = self.stride or stride
         return (_rebuild_tensor_v2, (self.s, self.o, tuple(self.shape), tuple(stride), False, collections.OrderedDict()))
 
 
@@ -56,7 +57,8 @@ tok = Storage(LongStorage, "1", [7, 6561, 0])
 feat = Storage(FloatStorage, "2", [9.0, 1.0, 2.0, 3.0, 4.0])
 obj = {
     "t3": {"speaker_emb": T(emb, 0, [1, 4]), "clap_emb": None, "cond_prompt_speech_tokens": T(tok, 0, [1, 3])},
-    "gen": {"prompt_feat": T(feat, 1, [1, 2, 2])},
+    # feat_t is a transposed view of the same storage, as conds.pt's prompt_feat is.
+    "gen": {"prompt_feat": T(feat, 1, [1, 2, 2]), "feat_t": T(feat, 1, [1, 2, 2], [4, 1, 2])},
 }
 buf = io.BytesIO()
 P(buf, protocol=2).dump(obj)
