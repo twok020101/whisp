@@ -12,7 +12,7 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 | The text of a dictation | Your model (below) | After each dictation, if `cleanup = true` |
 | A meeting's transcript | Your model | Once, when the call ends, to write the notes |
 | What you ask the voice agent, and what it reads from app windows as text | Your model | Only while the agent is on and you talk to it |
-| Screenshots | Your model | Only while the agent is on and `[agent] screenshots = true` |
+| Screenshots | Your model | Only while the agent is on and `[agent] screenshots` is on (the default; set it to `false` to stop them) |
 
 Audio is never sent anywhere. Speech is turned into text on the Mac, and no recording is written
 to disk.
