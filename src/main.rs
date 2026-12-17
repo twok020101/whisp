@@ -190,6 +190,9 @@ enum Command {
         /// Make a zip of the last 3 days of logs and your settings, on the Desktop.
         #[arg(long)]
         bundle: bool,
+        /// With --bundle: also the last few things you said to the agent, as audio (to check what was heard).
+        #[arg(long, requires = "bundle")]
+        recordings: bool,
         /// Also print the last N lines of today's log.
         #[arg(long, short = 'n', default_value_t = 20)]
         lines: usize,
@@ -505,7 +508,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Start => background::start(cli.config.as_deref()),
-        Command::Logs { bundle, lines } => logfile::command(bundle, lines),
+        Command::Logs { bundle, lines, recordings } => logfile::command(bundle, lines, recordings),
         Command::Stop if attach::wanted() => {
             let _ = std::process::Command::new("osascript").args(["-e", "quit app \"Whisp\""]).status();
             background::stop()
