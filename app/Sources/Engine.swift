@@ -35,6 +35,21 @@ final class Engine {
         return nil
     }
 
+    /// PATH as the user's login shell sets it.
+    static func loginPath() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["SHELL"] ?? "/bin/zsh")
+        p.arguments = ["-lc", "printf %s \"$PATH\""]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        guard (try? p.run()) != nil else { return nil }
+        p.waitUntilExit()
+        let s = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let extra = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        return s.isEmpty ? extra : s + ":" + extra
+    }
+
     func start() {
         queue.async { self.connectOrLaunch() }
     }
@@ -66,6 +81,9 @@ final class Engine {
         p.arguments = ["run", "--serve"]
         var env = ProcessInfo.processInfo.environment
         env["WHISP_APP"] = "1"
+        // Apps started from Finder get a bare PATH; the engine needs the user's (npm for
+        // updates, claude for the agent).
+        if let path = Engine.loginPath() { env["PATH"] = path }
         p.environment = env
         p.standardOutput = log
         p.standardError = log

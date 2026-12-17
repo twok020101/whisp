@@ -30,6 +30,11 @@ fn running() -> Option<u32> {
     name.trim().rsplit('/').next().is_some_and(|n| n.starts_with("whisp")).then_some(pid)
 }
 
+/// Whether `whisp start` left a whisp running.
+pub fn is_running() -> bool {
+    running().is_some()
+}
+
 pub fn start(config_file: Option<&Path>) -> Result<()> {
     if let Some(pid) = running() {
         println!("whisp is already running in the background (pid {pid}). `whisp stop` ends it.");

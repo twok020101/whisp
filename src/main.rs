@@ -2,6 +2,7 @@
 //! text goes to your organization's model.
 
 mod agent;
+mod app;
 mod audio;
 mod background;
 mod config;
@@ -125,6 +126,11 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
+    /// Whisp.app, the Mac app: `whisp app install` puts it in Applications and opens it.
+    App {
+        #[command(subcommand)]
+        action: AppAction,
+    },
     /// Write the default config file and print its path.
     InitConfig,
     /// Ask the agent something by typing: it acts and prints its answer (Bedrock or Claude Code).
@@ -178,6 +184,18 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum AppAction {
+    /// Put Whisp.app in Applications (or update it) and open it.
+    Install {
+        /// Only install, don't open it.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Quit Whisp.app and move it to the Trash. Notes and settings stay.
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -406,6 +424,8 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }
+        Command::App { action: AppAction::Install { no_open } } => app::install(!no_open),
+        Command::App { action: AppAction::Uninstall } => app::uninstall(),
         Command::Start => background::start(cli.config.as_deref()),
         Command::Stop => background::stop(),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
