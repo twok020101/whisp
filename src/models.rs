@@ -112,15 +112,30 @@ pub async fn pull_files(models: &Models, files: Vec<ModelFile>, from: Option<&Pa
 
 /// Downloads one model without printing (for whisp's window, where stdout is the screen).
 pub async fn fetch_quietly(models: &Models, file: &ModelFile) -> Result<()> {
+    fetch_with_progress(models, file, |_, _| {}).await
+}
+
+/// The same, calling `progress(bytes so far, total bytes or 0)` as it goes, at most every 1%.
+pub async fn fetch_with_progress(models: &Models, file: &ModelFile, mut progress: impl FnMut(u64, u64)) -> Result<()> {
     std::fs::create_dir_all(&models.dir)?;
     let dest = models.dir.join(&file.name);
     let fetched = if file.archive { models.dir.join(format!("{}.tar.bz2", file.name)) } else { dest.clone() };
     let resp = reqwest::get(&file.url).await?.error_for_status()?;
+    let total = resp.content_length().unwrap_or(0);
     let part = part_path(&fetched);
     let mut out = std::fs::File::create(&part)?;
     let mut stream = resp.bytes_stream();
+    let (mut done, mut last) = (0u64, u64::MAX);
+    progress(0, total);
     while let Some(chunk) = stream.next().await {
-        out.write_all(&chunk?)?;
+        let chunk = chunk?;
+        out.write_all(&chunk)?;
+        done += chunk.len() as u64;
+        let pct = (done * 100).checked_div(total).unwrap_or(done / 5_000_000);
+        if pct != last {
+            last = pct;
+            progress(done, total);
+        }
     }
     out.sync_all()?;
     std::fs::rename(&part, &fetched)?;

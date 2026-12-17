@@ -52,11 +52,16 @@ pub enum Install {
     Binary(PathBuf),
     /// Built from source and run from `target/`: never replaced.
     Dev(PathBuf),
+    /// The engine inside Whisp.app: updated through npm, then the app is replaced whole
+    /// (replacing the engine alone would break the app's signature).
+    App,
 }
 
 pub fn install_kind(exe: &Path) -> Install {
     let s = exe.to_string_lossy();
-    if s.contains("/node_modules/whisp-cli") {
+    if s.contains(".app/Contents/") {
+        Install::App
+    } else if s.contains("/node_modules/whisp-cli") {
         Install::Npm
     } else if s.contains("/target/release/") || s.contains("/target/debug/") || s.contains("/target/aarch64-") || s.contains("/target/x86_64-") {
         Install::Dev(exe.to_path_buf())
@@ -93,7 +98,7 @@ pub async fn latest() -> Result<Version> {
 /// Installs `to`. Returns a line saying what happened.
 pub async fn install(to: Version) -> Result<String> {
     match this_install()? {
-        Install::Npm => {
+        Install::Npm | Install::App => {
             let spec = format!("whisp-cli@{to}");
             let out = tokio::task::spawn_blocking(move || std::process::Command::new("npm").args(["install", "-g", &spec]).output())
                 .await?
@@ -103,7 +108,11 @@ pub async fn install(to: Version) -> Result<String> {
                 let hint = if err.contains("EACCES") { " (npm's global folder needs admin rights: run `sudo npm install -g whisp-cli@latest`)" } else { "" };
                 bail!("npm install failed{hint}: {}", err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("no details"));
             }
-            Ok(format!("updated whisp to {to} with npm"))
+            let app = tokio::task::spawn_blocking(crate::app::refresh_after_update).await.ok().flatten();
+            Ok(match app {
+                Some(a) => format!("updated whisp to {to} with npm; {a}"),
+                None => format!("updated whisp to {to} with npm"),
+            })
         }
         Install::Binary(path) => {
             replace_binary(&path, to).await?;
@@ -187,7 +196,7 @@ pub fn plan(settings: &Update, current: Version, latest: Version, install: &Inst
         return Plan::Nothing;
     }
     match (settings.auto.as_str(), install) {
-        ("install", Install::Npm | Install::Binary(_)) => Plan::Install(latest),
+        ("install", Install::Npm | Install::App | Install::Binary(_)) => Plan::Install(latest),
         _ => Plan::Tell(latest),
     }
 }
@@ -285,6 +294,7 @@ mod tests {
         assert_eq!(install_kind(npm), Install::Npm);
         assert!(matches!(install_kind(Path::new("/Users/k/whisp/target/release/whisp")), Install::Dev(_)));
         assert!(matches!(install_kind(Path::new("/usr/local/bin/whisp")), Install::Binary(_)));
+        assert_eq!(install_kind(Path::new("/Applications/Whisp.app/Contents/Helpers/whisp")), Install::App);
     }
 
     #[test]

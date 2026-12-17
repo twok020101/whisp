@@ -327,7 +327,7 @@ impl Models {
     }
 }
 
-fn home() -> PathBuf {
+pub fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 

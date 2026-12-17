@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "notes": {
+      "command": "whisp",
+      "args": ["mcp"]
+    }
+  }
+}

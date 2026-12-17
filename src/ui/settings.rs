@@ -787,9 +787,27 @@ impl App {
         }
         self.capturing = Some(action);
         let tx = self.tx.clone();
+        if let Some(r) = self.remote.clone() {
+            // Whisp.app's engine watches the keyboard; it hands back the next shortcut pressed.
+            std::thread::spawn(move || {
+                let pressed = r.capture().unwrap_or_else(|e| {
+                    log::warn!("recording the shortcut: {e:#}");
+                    None
+                });
+                let _ = tx.send(Msg::Captured(action, pressed));
+            });
+            return;
+        }
         self.shortcuts.start_capture(move |pressed| {
             let _ = tx.send(Msg::Captured(action, pressed));
         });
+    }
+
+    pub(super) fn cancel_capture(&self) {
+        self.shortcuts.cancel_capture();
+        if let Some(r) = &self.remote {
+            let _ = r.request("capture_cancel", serde_json::json!({}));
+        }
     }
 
     fn save_flag(&mut self, section: &str, key: &str, on: bool, what: &str, when: &str, set: impl FnOnce(&mut Config)) {
@@ -851,6 +869,11 @@ impl App {
         if let Err(e) = self.shortcuts.set(action, shortcut) {
             self.notify_tone(format!("{e:#}"), Tone::Bad);
             return;
+        }
+        if let Some(r) = &self.remote {
+            if let Err(e) = r.set_shortcut(action, shortcut) {
+                self.notify_tone(format!("Whisp.app did not take the shortcut: {e:#}"), Tone::Bad);
+            }
         }
         let text = shortcut.map(|s| s.to_string()).unwrap_or_default();
         let shown = shortcut.map(|s| key_label(&s)).unwrap_or_else(|| "off".into());

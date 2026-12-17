@@ -237,6 +237,7 @@ pub(crate) struct App {
     quit: bool,
     // agent
     agent: Option<Arc<crate::agent::Switch>>,
+    remote: Option<Arc<crate::attach::Remote>>,
     agent_starting: bool,
     agent_brain: Option<String>,
     activity: Vec<crate::agent::activity::Request>,
@@ -253,8 +254,10 @@ pub struct Parts {
     pub llm: Arc<dyn Provider>,
     pub shortcuts: Arc<Shortcuts>,
     pub manual: Arc<Manual>,
-    /// The voice agent's switch (none in tests).
+    /// The voice agent's switch (none in tests, and when Whisp.app runs it).
     pub agent: Option<Arc<crate::agent::Switch>>,
+    /// Whisp.app's engine, when it does the listening (see attach.rs).
+    pub remote: Option<Arc<crate::attach::Remote>>,
 }
 
 pub fn run(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, quit: Arc<AtomicBool>) -> Result<()> {
@@ -273,7 +276,7 @@ pub fn run(cfg: Arc<Config>, cfg_path: Option<PathBuf>, parts: Parts, quit: Arc<
     let result = app.event_loop(&mut terminal, &rx, &quit);
     let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
     ratatui::restore();
-    app.shortcuts.cancel_capture();
+    app.cancel_capture();
     result
 }
 
@@ -326,6 +329,7 @@ impl App {
             alert_seen: None,
             quit: false,
             agent: parts.agent,
+            remote: parts.remote,
             agent_starting: false,
             agent_brain: None,
             activity: Vec::new(),
@@ -499,12 +503,12 @@ impl App {
             // The key listener is waiting for the new shortcut; the terminal sees the keys too.
             match key.code {
                 KeyCode::Esc => {
-                    self.shortcuts.cancel_capture();
+                    self.cancel_capture();
                     self.capturing = None;
                     self.notify("Kept the old shortcut");
                 }
                 KeyCode::Char('e') if key.modifiers.is_empty() => {
-                    self.shortcuts.cancel_capture();
+                    self.cancel_capture();
                     self.capturing = None;
                     self.input = Input::Shortcut(action);
                 }
@@ -740,6 +744,14 @@ impl App {
     }
 
     fn toggle_meeting(&mut self) {
+        if let Some(r) = self.remote.clone() {
+            match r.request("meeting", serde_json::json!({})) {
+                Ok(v) if v.get("stopping").is_some() => self.notify_tone("Finishing: telling voices apart and writing notes…", Tone::Info),
+                Ok(_) => self.notify_tone("Recording. Press m (or your meeting shortcut) to stop", Tone::Info),
+                Err(e) => self.notify_tone(format!("Could not start: {e:#}"), Tone::Bad),
+            }
+            return;
+        }
         let tx = self.tx.clone();
         match self.manual.toggle(move |r| {
             let _ = tx.send(Msg::MeetingSaved(r.map_err(|e| format!("{e:#}"))));

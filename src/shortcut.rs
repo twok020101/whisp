@@ -259,7 +259,6 @@ impl Shortcuts {
     }
 
     /// Adds the agent's shortcut from the config (off when the agent is, or when it is taken).
-    #[cfg(test)]
     pub fn with_agent(self, agent: &str) -> (Self, Option<String>) {
         let problem = match agent.trim() {
             "" | "off" | "none" => None,

@@ -35,7 +35,7 @@ fn app_with(cfg: Config, cfg_path: Option<PathBuf>) -> (App, Arc<Shortcuts>, Rec
     let shortcuts = Arc::new(shortcuts);
     let manual = Arc::new(Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let (tx, rx) = channel();
-    let app = App::new(cfg, cfg_path, Parts { stt, llm, shortcuts: shortcuts.clone(), manual, agent: None }, tx);
+    let app = App::new(cfg, cfg_path, Parts { stt, llm, shortcuts: shortcuts.clone(), manual, agent: None, remote: None }, tx);
     (app, shortcuts, rx)
 }
 

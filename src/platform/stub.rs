@@ -100,3 +100,7 @@ pub fn teams_tiles() -> Option<Vec<String>> {
 pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
     Arc::new(crate::agent::tools::NoScreen)
 }
+
+pub fn footprint_bytes() -> Option<u64> {
+    None
+}

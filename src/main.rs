@@ -2,6 +2,8 @@
 //! text goes to your organization's model.
 
 mod agent;
+mod app;
+mod attach;
 mod audio;
 mod background;
 mod config;
@@ -20,11 +22,14 @@ mod meeting;
 mod myvoice;
 mod mention;
 mod models;
+mod notes;
+mod notes_mcp;
 mod overlay;
 mod permissions;
 mod platform;
 mod profiles;
 mod roster;
+mod serve;
 mod shortcut;
 #[cfg(test)]
 mod snapshot;
@@ -86,6 +91,10 @@ enum Command {
         /// Don't record calls; dictation only.
         #[arg(long)]
         no_meetings: bool,
+        /// Be the engine behind Whisp.app: answer on a socket in whisp's data folder (the app
+        /// starts this itself).
+        #[arg(long)]
+        serve: bool,
     },
     /// Record a meeting now, until Ctrl+C. Captures Teams audio when Teams is running.
     Meeting {
@@ -133,6 +142,11 @@ enum Command {
         /// Only say whether a newer version exists.
         #[arg(long)]
         check: bool,
+    },
+    /// Whisp.app, the Mac app: `whisp app install` puts it in Applications and opens it.
+    App {
+        #[command(subcommand)]
+        action: AppAction,
     },
     /// Write the default config file and print its path.
     InitConfig,
@@ -184,6 +198,17 @@ enum Command {
         #[command(subcommand)]
         action: Option<VoiceAction>,
     },
+    /// Read your meeting notes and transcripts: list, show, search.
+    Notes {
+        #[command(subcommand)]
+        action: NotesAction,
+    },
+    /// A read-only MCP server for coding agents (Claude Code, Codex) to read meeting notes.
+    /// `whisp mcp setup` registers it with them.
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpAction>,
+    },
     /// The bridge Claude Code uses to reach whisp's tools (started by whisp itself).
     #[command(hide = true)]
     AgentMcp {
@@ -204,6 +229,84 @@ impl Command {
             _ => "cli",
         }
     }
+}
+
+#[derive(Subcommand)]
+enum AppAction {
+    /// Put Whisp.app in Applications (or update it) and open it.
+    Install {
+        /// Only install, don't open it.
+        #[arg(long)]
+        no_open: bool,
+    },
+    /// Quit Whisp.app and move it to the Trash. Notes and settings stay.
+    Uninstall,
+}
+
+#[derive(Subcommand)]
+enum NotesAction {
+    /// Meetings, newest first.
+    List {
+        /// Only meetings on or after this day (YYYY-MM-DD, today, yesterday, or days back).
+        #[arg(long)]
+        since: Option<String>,
+        /// Only meetings on or before this day.
+        #[arg(long)]
+        until: Option<String>,
+        /// At most this many.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// JSON lines, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+    /// A meeting's notes and transcript.
+    Show {
+        /// Its name (or words of it), "latest" (the default) or "live".
+        meeting: Vec<String>,
+        /// Only the notes.
+        #[arg(long, conflicts_with = "transcript")]
+        notes: bool,
+        /// Only the transcript.
+        #[arg(long)]
+        transcript: bool,
+        /// Only lines of this speaker.
+        #[arg(long)]
+        speaker: Option<String>,
+        /// Only lines from this point of the recording (mm:ss).
+        #[arg(long)]
+        from: Option<String>,
+        /// Only lines up to this point (mm:ss).
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Lines of titles, notes and transcripts holding every word.
+    Search {
+        query: Vec<String>,
+        #[arg(long)]
+        speaker: Option<String>,
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        until: Option<String>,
+        #[arg(long, default_value_t = 40)]
+        limit: usize,
+        /// JSON lines, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpAction {
+    /// Add the server to Claude Code and Codex (those found on PATH, or the one named).
+    Setup {
+        /// claude or codex (default: both).
+        agent: Option<String>,
+        /// Only print the commands, change nothing.
+        #[arg(long)]
+        print: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -241,11 +344,14 @@ fn main() {
     let mut cli = Cli::parse();
     if cli.command.is_none() {
         use std::io::IsTerminal;
-        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false } });
+        cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false, serve: false } });
     }
     let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
     let background = std::env::var_os(background::CHILD_ENV).is_some();
-    let inner: Box<dyn log::Log> = if matches!(cli.command, Some(Command::Ui)) {
+    let inner: Box<dyn log::Log> = if matches!(cli.command, Some(Command::Run { serve: true, .. })) {
+        // Whisp.app's engine: lines go to the app over the socket (and stderr).
+        Box::new(serve::Logger { level })
+    } else if matches!(cli.command, Some(Command::Ui)) {
         Box::new(status::UiLogger { level })
     } else {
         // In the background the day file has everything; its terminal output (whisp.log)
@@ -372,11 +478,25 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("\n{} elements read in {} ms", nodes.len(), took.as_millis());
             Ok(())
         }
+        Command::App { action: AppAction::Install { no_open } } => app::install(!no_open),
+        Command::App { action: AppAction::Uninstall } => app::uninstall(),
+        Command::Start if attach::wanted() => {
+            attach::connect()?;
+            println!("whisp is running in Whisp.app (menu bar). Quit it from there, or `whisp stop`.");
+            Ok(())
+        }
         Command::Start => background::start(cli.config.as_deref()),
         Command::Logs { bundle, lines } => logfile::command(bundle, lines),
+        Command::Stop if attach::wanted() => {
+            let _ = std::process::Command::new("osascript").args(["-e", "quit app \"Whisp\""]).status();
+            background::stop()
+        }
         Command::Stop => background::stop(),
         Command::Voice { action } => voice_command(action.unwrap_or(VoiceAction::Status)),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
+        Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
+        Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
+        Command::Notes { action } => notes_command(&cfg.meeting.notes_dir, action),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
@@ -394,11 +514,34 @@ fn real_main(cli: Cli) -> Result<()> {
             stt.unload();
             result.map(|_| ())
         }
-        Command::Run { no_meetings } => run(cfg, !no_meetings),
+        Command::Run { no_meetings, serve } => {
+            if serve {
+                run_serve(cfg, !no_meetings)
+            } else {
+                run(cfg, !no_meetings)
+            }
+        }
+        Command::Ui if attach::wanted() => {
+            // Whisp.app does the listening, with its permissions; this window shows and steers it.
+            let remote = attach::connect()?;
+            let (stt, llm) = engines(&cfg)?;
+            let (shortcuts, _) = shortcut::Shortcuts::from_config(&cfg.dictation.hotkey, &cfg.meeting.hotkey);
+            let (shortcuts, _) = shortcuts.with_agent(&cfg.agent.hotkey);
+            let shortcuts = Arc::new(shortcuts);
+            let quit = Arc::new(AtomicBool::new(false));
+            remote.mirror(shortcuts.clone(), quit.clone());
+            let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+            let ui = ui::Parts { stt: stt.clone(), llm, shortcuts, manual, agent: None, remote: Some(remote) };
+            let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
+            quit.store(true, Ordering::Relaxed);
+            stt.unload();
+            crate::stt::unload_all();
+            result
+        }
         Command::Ui => {
             let bg = start_background(&cfg, true)?;
             let quit = bg.quit.clone();
-            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()) };
+            let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()), remote: None };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
             quit.store(true, Ordering::Relaxed);
             if bg.manual.recording() {
@@ -449,6 +592,8 @@ struct Started {
     shortcuts: Arc<shortcut::Shortcuts>,
     manual: Arc<meeting::Manual>,
     agent: Arc<agent::Switch>,
+    /// Dictation key events, for requests that start or stop a dictation (Whisp.app's pill).
+    keys: std::sync::mpsc::Sender<platform::KeyEvent>,
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
@@ -477,6 +622,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
     let switch = agent.clone();
+    let keys = key_tx.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();
     {
         let shortcuts = shortcuts.clone();
@@ -541,7 +687,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
         if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
     );
-    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch })
+    Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch, keys })
 }
 
 /// Ends the process at once, without running C++ exit-time destructors: the speech model may
@@ -591,6 +737,106 @@ fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     finish_watcher();
     agent.stop();
     stt.unload();
+    crate::stt::unload_all();
+    Ok(())
+}
+
+fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
+    match action {
+        NotesAction::List { since, until, limit, json } => {
+            let all: Vec<_> = notes::list(dir).into_iter().filter(|m| notes::in_range(m, since.as_deref(), until.as_deref())).collect();
+            if all.is_empty() && !json {
+                println!("No meetings in {}", dir.display());
+            }
+            for m in all.iter().take(limit) {
+                if json {
+                    println!("{}", serde_json::to_string(m)?);
+                } else {
+                    println!("{}", notes_mcp::list_line(m).trim_start_matches("- "));
+                }
+            }
+            Ok(())
+        }
+        NotesAction::Show { meeting, notes: only_notes, transcript, speaker, from, to } => {
+            let m = notes::find(dir, &meeting.join(" "))?;
+            let c = notes::read(&m)?;
+            let part = if only_notes { notes::Part::Notes } else if transcript { notes::Part::Transcript } else { notes::Part::All };
+            let clock = |v: Option<String>| -> Result<Option<u64>> {
+                v.map(|v| notes::parse_clock(&v).ok_or_else(|| anyhow::anyhow!("\"{v}\" should look like 12:30 or 1:02:03"))).transpose()
+            };
+            let f = notes::Filter { speaker, from_s: clock(from)?, to_s: clock(to)? };
+            print!("{}", notes::render(&m, &c, part, &f));
+            Ok(())
+        }
+        NotesAction::Search { query, speaker, since, until, limit, json } => {
+            let q = query.join(" ");
+            if q.trim().is_empty() {
+                anyhow::bail!("give words to search for");
+            }
+            let f = notes::Filter { speaker, ..Default::default() };
+            let hits = notes::search(dir, &q, &f, since.as_deref(), until.as_deref(), limit);
+            if json {
+                for h in &hits {
+                    println!("{}", serde_json::to_string(h)?);
+                }
+                return Ok(());
+            }
+            if hits.is_empty() {
+                println!("Nothing found for \"{q}\"");
+            }
+            let mut last = String::new();
+            for h in &hits {
+                if h.id != last {
+                    println!("{}{}", if last.is_empty() { "" } else { "\n" }, h.id);
+                    last = h.id.clone();
+                }
+                println!("  {}{}", if h.part == "transcript" { "" } else { "[notes] " }, h.line);
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `whisp run --serve`: the same work as `run`, driven by Whisp.app over a socket. During the
+/// app's first-run setup the speech models may still be missing; the engine then starts once
+/// they are downloaded.
+fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
+    static STARTED: std::sync::Mutex<Option<Started>> = std::sync::Mutex::new(None);
+    {
+        let cfg = cfg.clone();
+        serve::listen(move || {
+            let cfg = config::live_or(&cfg);
+            let bg = start_background(&cfg, meetings)?;
+            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone() };
+            STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
+            Ok(engine)
+        })?;
+    }
+    let quit = ctrl_c()?;
+    // Started by Whisp.app: go when the app goes, even if it was killed without a word. An
+    // engine left behind would lose the app as its "responsible" process, and macOS would then
+    // judge Input Monitoring and the rest by the engine alone, which nobody can allow.
+    let app_parent = std::env::var_os("WHISP_APP").map(|_| std::os::unix::process::parent_id());
+    while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
+        if app_parent.is_some_and(|p| std::os::unix::process::parent_id() != p) {
+            log::info!("Whisp.app has gone; stopping");
+            break;
+        }
+        if STARTED.lock().ok().and_then(|g| g.as_ref().map(|b| b.quit.load(Ordering::Relaxed))).unwrap_or(false) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let _ = std::fs::remove_file(serve::socket_path());
+    if let Some(bg) = STARTED.lock().ok().and_then(|mut g| g.take()) {
+        bg.quit.store(true, Ordering::Relaxed);
+        if let Some(Err(e)) = bg.manual.finish() {
+            log::error!("meeting not saved: {e:#}");
+        }
+        finish_watcher();
+        bg.agent.stop();
+        bg.stt.unload();
+    }
     crate::stt::unload_all();
     Ok(())
 }

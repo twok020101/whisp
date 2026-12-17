@@ -98,6 +98,11 @@ fn send(state: &State) {
     if let Ok(mut l) = LAST.lock() {
         *l = Some(state.clone());
     }
+    if crate::serve::serving() {
+        // Whisp.app draws the pill, captions and agent panel itself.
+        crate::serve::overlay(state);
+        return;
+    }
     if !cfg!(target_os = "macos") {
         return;
     }

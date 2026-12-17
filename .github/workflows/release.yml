@@ -140,10 +140,33 @@ jobs:
           bzip2 -9 -c "$MLX_RS_METAL_PATH/mlx.metallib" > dist/whisp-mlx-rs-0.34.0.metallib.bz2
           ls -l "$MLX_RS_METAL_PATH/mlx.metallib" dist/
       - run: ./target/release/whisp --help && ./target/release/whisp models list && ./target/release/whisp voice status
+      - name: Signing certificate
+        # Releases sign Whisp.app with the self-signed "Whisp Self-Signed" certificate, so its
+        # signature stays the same across updates and macOS keeps its permissions. Builds
+        # without the secret (forks, pull requests) sign ad hoc.
+        if: env.VERSION
+        env:
+          P12: ${{ secrets.WHISP_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.WHISP_SIGN_P12_PASSWORD }}
+        run: |
+          if [ -z "$P12" ]; then echo "::warning::WHISP_SIGN_P12 is not set; Whisp.app is signed ad hoc"; exit 0; fi
+          kc="$RUNNER_TEMP/whisp-sign.keychain-db"
+          kcpass="$(openssl rand -hex 16)"
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/whisp.p12"
+          security create-keychain -p "$kcpass" "$kc"
+          security set-keychain-settings -lut 3600 "$kc"
+          security unlock-keychain -p "$kcpass" "$kc"
+          security import "$RUNNER_TEMP/whisp.p12" -k "$kc" -P "$P12_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kcpass" "$kc" >/dev/null
+          rm "$RUNNER_TEMP/whisp.p12"
+          echo "WHISP_SIGN_IDENTITY=Whisp Self-Signed" >> "$GITHUB_ENV"
+          echo "WHISP_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
+      - name: Whisp.app
+        run: ARCH="${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" app/build.sh target/release/whisp target/app
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"
-          npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}"
+          npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}" target/app/Whisp.app
           tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
       - uses: actions/upload-artifact@v7
         with:
@@ -198,6 +221,7 @@ jobs:
           }
           for arch in arm64 x64; do
             test -x "dist/npm-$arch/bin/whisp" || { echo "::error::dist/npm-$arch/bin/whisp is not executable"; exit 1; }
+            test -s "dist/npm-$arch/app/Whisp.app.tar.gz" || { echo "::error::dist/npm-$arch has no Whisp.app"; exit 1; }
             (cd "dist/npm-$arch" && publish)
           done
           cd npm/whisp-cli
