@@ -353,7 +353,11 @@ impl App {
                 let mine = match &self.voices.me {
                     Some(v) => vec![
                         Span::styled("● ", theme::fg(OK)),
-                        theme::label(&format!("learned from {} dictation{}", v.samples, if v.samples == 1 { "" } else { "s" })),
+                        theme::label(&format!(
+                            "learned from {} sample{}",
+                            v.samples,
+                            if v.samples == 1 { "" } else { "s" }
+                        )),
                     ],
                     None if d.only_my_voice => vec![theme::dim("learned from your next dictations")],
                     None => vec![theme::dim("not learned: Only my voice is off")],
@@ -362,7 +366,7 @@ impl App {
                     Row::new(
                         "Your voice",
                         mine,
-                        "With Only my voice on, whisp learns your voice from what you dictate and drops other voices close to the microphone. Only numbers describing the voice are kept, never audio. x forgets it, and whisp learns it again.",
+                        "With Only my voice on, whisp learns your voice from what you dictate and drops other voices close to the microphone; the agent then acts on your voice alone (a whisper still counts). `whisp agent voice` teaches it in 30 seconds. Only numbers describing the voice are kept, never audio. x forgets it, and whisp learns it again.",
                         Act::MyVoice,
                     )
                     .group("Voices whisp knows"),
@@ -833,6 +837,7 @@ impl App {
         // Read the file again: dictations may have taught it more since this screen loaded it.
         let mut fresh = crate::voices::Voices::load();
         fresh.me = None;
+        fresh.me_more.clear();
         match fresh.save() {
             Ok(()) => self.notify_tone("Forgot your voice: whisp learns it again from your next dictations", Tone::Good),
             Err(e) => self.notify_tone(format!("Could not save: {e:#}"), Tone::Bad),

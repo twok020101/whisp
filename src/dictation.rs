@@ -246,7 +246,8 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) ->
         log::info!("only background voices heard");
         return Ok(());
     }
-    let pieces = stt.transcribe(&heard, &opts);
+    // A whisper is brought up to speaking level: Whisper reads the same words better loud.
+    let pieces = stt.transcribe(&crate::audio::leveled(&heard), &opts);
     let pieces = match pieces {
         Ok(p) => p,
         Err(e) => {

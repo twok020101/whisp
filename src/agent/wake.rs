@@ -59,6 +59,11 @@ struct Heads {
     head: Option<Vec<f32>>,
 }
 
+/// Quieter than this is not a sentence start, however quiet the room (about -56 dBFS). It was
+/// 0.004, which a whispered "hey wisp" never reaches at a laptop's microphone; the sound must
+/// still stand three times above the room.
+const LOUD_ENOUGH: f32 = 0.0015;
+
 /// Quiet frames (100 ms each) that end a sentence. Short, so "Hey Wisp" after a brief pause
 /// in other talk is a sentence of its own.
 const QUIET_FRAMES: u32 = 3;
@@ -81,7 +86,7 @@ impl Heads {
         }
         self.recent.push_back(level);
         let room = self.recent.iter().copied().fold(f32::MAX, f32::min);
-        let loud = level > (room * 3.0).max(0.004);
+        let loud = level > (room * 3.0).max(LOUD_ENOUGH);
         let mut ready = None;
         if loud {
             self.quiet = 0;
@@ -197,15 +202,48 @@ pub static SHOW_CHECKS: AtomicBool = AtomicBool::new(false);
 /// Asks the checker whether this sentence start (at `rate`) begins with the name.
 fn check(stt: &Transcriber, phrases: &[String], head: &[f32], rate: u32) -> Option<String> {
     let audio = audio::resample(head, rate, WHISPER_RATE);
-    // The name as a hint, so Whisper spells it the way it is listened for.
+    // The name as a hint, so Whisper spells it the way it is listened for. A whisper is
+    // brought up to speaking level first.
     let hint = vec!["Hey Wisp".to_owned()];
-    let opts = Options { language: "en", words: &hint, vad: false };
-    let text = stt::join_text(&stt.transcribe(&audio, &opts).ok()?);
+    let opts = Options {
+        language: "en",
+        words: &hint,
+        vad: false,
+    };
+    let text = stt::join_text(&stt.transcribe(&audio::leveled(&audio), &opts).ok()?);
     log::debug!("wake check: {text:?}");
     if SHOW_CHECKS.load(Ordering::Relaxed) {
         println!("    heard at a sentence start: \"{}\"", text.trim());
     }
-    is_called(&text, phrases).then_some(text)
+    if !is_called(&text, phrases) {
+        return None;
+    }
+    // Someone said the name. Anyone else's voice saying it is not a call: no chime, no pop-up.
+    if let Some(score) = someone_else(&audio) {
+        log::info!(
+            "wake word heard ({}), but not in your voice (likeness {score:.2}): ignored",
+            text.trim()
+        );
+        if SHOW_CHECKS.load(Ordering::Relaxed) {
+            println!("    ✗ the name, but not your voice (likeness {score:.2})");
+        }
+        return None;
+    }
+    Some(text)
+}
+
+/// The likeness of a sentence start to the user's voiceprint when it is clearly someone else:
+/// voiced speech that doesn't match. `None` when it is them, a whisper, or cannot be told (no
+/// trusted voiceprint yet, "only my voice" off).
+fn someone_else(head: &[f32]) -> Option<f32> {
+    if crate::config::live().is_some_and(|c| !c.dictation.only_my_voice) {
+        return None;
+    }
+    let prints = crate::myvoice::trusted_prints()?;
+    match crate::myvoice::get()?.now(&prints, head)? {
+        (crate::whose::Who::Other, score) => Some(score.unwrap_or(0.0)),
+        _ => None,
+    }
 }
 
 /// Starts listening for the wake word. While `busy` is set (whisp is already listening) nothing

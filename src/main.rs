@@ -44,6 +44,7 @@ mod ui;
 mod voice;
 mod voices;
 mod watch;
+mod whose;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,7 +161,7 @@ enum Command {
         #[arg(long)]
         say: bool,
     },
-    /// The voice agent: `on`, `off` or `status`.
+    /// The voice agent: `on`, `off`, `status`, `voice` (teach it your voice) or `wake-test`.
     Agent {
         #[arg(default_value = "status")]
         what: String,

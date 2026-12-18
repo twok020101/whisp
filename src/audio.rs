@@ -272,6 +272,31 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 }
 
 /// Root mean square level, used to skip silent chunks.
+/// Quiet speech brought up to an ordinary speaking level before Whisper hears it. A whisper
+/// reaches the microphone some 20 to 30 dB below talk, and Whisper was trained on speech at
+/// ordinary levels: the same whisper is read better loud. The loudest moments (not a lone
+/// click: the level one frame in twenty exceeds) are brought to about -20 dBFS, by at most
+/// 36 dB, and never so far that a peak clips. Speech already loud enough is left alone.
+pub fn leveled(samples: &[f32]) -> Vec<f32> {
+    const TARGET: f32 = 0.1;
+    const MAX_GAIN: f32 = 63.0;
+    let mut frames: Vec<f32> = samples.chunks(320).map(rms).collect();
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    frames.sort_by(f32::total_cmp);
+    let loud = frames[(frames.len() - 1) * 19 / 20];
+    let peak = samples.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    if loud <= 1e-6 || loud >= TARGET {
+        return samples.to_vec();
+    }
+    let gain = (TARGET / loud)
+        .min(MAX_GAIN)
+        .min(0.95 / peak.max(1e-6))
+        .max(1.0);
+    samples.iter().map(|s| s * gain).collect()
+}
+
 pub fn rms(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -429,6 +454,25 @@ mod tests {
         let got: Vec<i16> = r.samples::<i16>().map(|x| x.unwrap()).collect();
         assert_eq!(got, vec![0, 16_383, -16_383, 32_767]);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn quiet_speech_is_brought_up_and_loud_speech_left_alone() {
+        let whisper: Vec<f32> = (0..16_000)
+            .map(|i| if i % 2 == 0 { 0.002 } else { -0.002 })
+            .collect();
+        let up = leveled(&whisper);
+        assert!((rms(&up) - 0.1).abs() < 0.005, "{}", rms(&up));
+        let loud: Vec<f32> = (0..16_000)
+            .map(|i| if i % 2 == 0 { 0.3 } else { -0.3 })
+            .collect();
+        assert_eq!(leveled(&loud), loud);
+        // A click in a quiet recording: it must not clip, and silence stays silence.
+        let mut clicked = whisper.clone();
+        clicked[500] = 0.5;
+        assert!(leveled(&clicked).iter().all(|s| s.abs() <= 0.96));
+        assert_eq!(leveled(&[0.0; 4_000]), vec![0.0; 4_000]);
+        assert!(leveled(&[]).is_empty());
     }
 
     #[test]

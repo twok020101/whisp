@@ -25,6 +25,10 @@ pub struct Voices {
     /// Your own voice, learnt from your dictations (see `myvoice.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub me: Option<Voice>,
+    /// Your voice as other microphones hear it (the Mac's own, when you dictate through a
+    /// headset), taught with `whisp agent voice`. A voice counts as yours when it is like any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub me_more: Vec<Voice>,
 }
 
 pub fn path() -> PathBuf {
@@ -140,7 +144,7 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
 }
 
-fn normalized(v: &[f32]) -> Vec<f32> {
+pub fn normalized(v: &[f32]) -> Vec<f32> {
     let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n == 0.0 { v.to_vec() } else { v.iter().map(|x| x / n).collect() }
 }
