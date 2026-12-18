@@ -887,7 +887,7 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         serve::listen(move || {
             let cfg = config::live_or(&cfg);
             let bg = start_background(&cfg, meetings)?;
-            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone() };
+            let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone(), llm: bg.llm.clone() };
             STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
             Ok(engine)
         })?;
