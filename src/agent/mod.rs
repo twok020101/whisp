@@ -233,7 +233,7 @@ fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool) -> Vec<f32>
     // A moment for the end of the question to fade from the room.
     std::thread::sleep(Duration::from_millis(120));
     let from = rec.buffer.len();
-    let mut pause = Pause::new(None);
+    let mut pause = Pause::for_whispers();
     let mut read = from;
     let mut levels = Vec::new();
     let started = Instant::now();
@@ -300,14 +300,96 @@ fn visible_names(list: &str) -> Vec<String> {
     names
 }
 
-fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
-    hear_as(cfg, stt, audio, true, false)
+/// How sure whisp must be that a recording is the user, which follows from how it started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Trust {
+    /// They pressed the key or the button: someone at this Mac asked. Other voices are left
+    /// out, but a voice whisp doesn't recognise (a cold) is still heard.
+    Asked,
+    /// Nobody pressed anything (the wake word, a reply after an answer, talking over whisp):
+    /// it must be their voice, or a whisper, or it is nothing.
+    Proven,
+    /// Every voice, for checking what was said at all.
+    Anyone,
+}
+
+/// What of a recording is the user's, and how that was decided.
+#[derive(Debug, Clone, PartialEq, Default)]
+struct Mine {
+    /// Their speech, at a level Whisper reads well. Empty: nothing of theirs.
+    audio: Vec<f32>,
+    /// Only a whisper (or a noise): nothing was matched to their voiceprint.
+    only_soft: bool,
+}
+
+/// What a sorted recording comes to under `trust`: the stretches to keep, or `None` when the
+/// loudness filter should decide after all (a key press with no voice whisp recognises).
+/// Pure, so the rule is tested without the model.
+fn kept_of(sorted: &crate::whose::Sorted, trust: Trust) -> Option<Vec<std::ops::Range<usize>>> {
+    match (sorted.yours(), trust) {
+        (true, _) => Some(sorted.keep.clone()),
+        // Voices, none of them theirs, and nobody pressed a key: other people.
+        (false, Trust::Proven) => Some(Vec::new()),
+        // They pressed the key, so they spoke: the voiceprint is wrong today (a cold, a new
+        // microphone), not the user.
+        (false, _) => None,
+    }
+}
+
+/// The user's part of a recording. With a trusted voiceprint each moment is sorted into them,
+/// a whisper and other people (`whose.rs`); until then loudness decides, as in dictation.
+fn mine(cfg: &Config, audio: &[f32], trust: Trust) -> Mine {
+    if trust == Trust::Anyone || !cfg.dictation.only_my_voice {
+        return Mine {
+            audio: crate::audio::leveled(audio),
+            only_soft: false,
+        };
+    }
+    let sorted = crate::myvoice::get().and_then(|me| me.sort(audio));
+    let Some(sorted) = sorted else {
+        return Mine {
+            audio: crate::audio::leveled(&crate::dictation::my_voice(cfg, audio)),
+            only_soft: false,
+        };
+    };
+    let total_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
+    let best = sorted.best.map_or("none".to_owned(), |b| format!("{b:.2}"));
+    log::info!(
+        "agent: of {total_s:.1} s, {:.1} s your voice, {:.1} s whispered or soft, {:.1} s other voices (best likeness {best})",
+        sorted.you_s,
+        sorted.soft_s,
+        sorted.other_s
+    );
+    match kept_of(&sorted, trust) {
+        Some(keep) => Mine {
+            audio: crate::audio::leveled(&crate::focus::join(audio, &keep)),
+            only_soft: sorted.only_soft(),
+        },
+        None => {
+            if sorted.other_s > 0.5 {
+                log::warn!("agent: the voice after your key press isn't like your voiceprint (best {best}); heard by loudness instead. If this keeps happening, run `whisp agent voice`");
+            }
+            Mine {
+                audio: crate::audio::leveled(&crate::dictation::my_voice(cfg, audio)),
+                only_soft: false,
+            }
+        }
+    }
+}
+
+/// A whisper-only recording nobody pressed a key for is acted on only when Whisper is this
+/// sure of the words: a rustle or a keyboard also has no pitch, and Whisper writes words for
+/// those too, though unsurely.
+const SOFT_SURE: f32 = 0.5;
+
+fn hear(cfg: &Config, stt: &Transcriber, audio: &[f32], trust: Trust) -> Result<String> {
+    hear_as(cfg, stt, audio, trust, false)
 }
 
 /// `hear`, for a recording the wake word started: the name goes in as a hint, so Whisper spells
-/// it the way it is looked for. `voice_only` false keeps every voice in the recording.
-fn hear_called(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool) -> Result<String> {
-    hear_as(cfg, stt, audio, voice_only, true)
+/// it the way it is looked for.
+fn hear_called(cfg: &Config, stt: &Transcriber, audio: &[f32], trust: Trust) -> Result<String> {
+    hear_as(cfg, stt, audio, trust, true)
 }
 
 /// How a background status line is passed on.
@@ -356,11 +438,17 @@ fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>
     Some(file)
 }
 
-fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, called: bool) -> Result<String> {
+fn hear_as(
+    cfg: &Config,
+    stt: &Transcriber,
+    audio: &[f32],
+    trust: Trust,
+    called: bool,
+) -> Result<String> {
     if let Some(file) = keep_heard(&heard_dir(), audio, chrono::Local::now()) {
         log::info!("agent recording kept: {}", file.display());
     }
-    let audio = if voice_only { crate::dictation::my_voice(cfg, audio) } else { audio.to_vec() };
+    let Mine { audio, only_soft } = mine(cfg, audio, trust);
     if audio.is_empty() {
         return Ok(String::new());
     }
@@ -382,6 +470,16 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
+    if only_soft && trust == Trust::Proven && !text.is_empty() {
+        let sure = stt::mean_confidence(&pieces);
+        if sure < SOFT_SURE {
+            log::info!(
+                "agent: soft sounds only, and unsure words ({sure:.2}): \"{text}\" taken as noise"
+            );
+            return Ok(String::new());
+        }
+        log::info!("agent: a whisper ({sure:.2} sure)");
+    }
     let kept = without_noise(&text);
     if kept.is_empty() && !text.is_empty() {
         log::info!("agent: not a request, only \"{text}\"");
@@ -395,25 +493,40 @@ fn hear_as(cfg: &Config, stt: &Transcriber, audio: &[f32], voice_only: bool, cal
 /// the call or the room must never confirm a send. When the voice filter left nothing, the
 /// whole recording goes in the log so a missed answer can be traced.
 fn hear_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
-    let mine = crate::dictation::my_voice(cfg, audio);
+    let Mine {
+        audio: mine,
+        only_soft,
+    } = mine(cfg, audio, Trust::Proven);
     if mine.is_empty() {
-        let all = transcribe_answer(cfg, stt, audio).unwrap_or_default();
+        let all = transcribe_answer(cfg, stt, audio)
+            .map(|(t, _)| t)
+            .unwrap_or_default();
         log::info!("agent: no answer in your voice (whole recording: \"{all}\")");
         return Ok(String::new());
     }
-    transcribe_answer(cfg, stt, &mine)
+    let (text, sure) = transcribe_answer(cfg, stt, &mine)?;
+    // A whispered "yes" counts; a rustle Whisper took for one must not send anything.
+    if only_soft && sure < SOFT_SURE && !text.is_empty() {
+        log::info!("agent: soft sounds only, and unsure words ({sure:.2}): \"{text}\" not taken as an answer");
+        return Ok(String::new());
+    }
+    Ok(text)
 }
 
-fn transcribe_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String> {
+/// The answer in `audio`, and how sure Whisper is of it (0..1).
+fn transcribe_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<(String, f32)> {
     if audio.is_empty() {
-        return Ok(String::new());
+        return Ok((String::new(), 0.0));
     }
     let mut words: Vec<String> = ["Yes.", "No.", "Send it.", "Go ahead.", "Cancel.", "Haan."].iter().map(|w| (*w).to_owned()).collect();
     words.extend(dictionary::dictation_vocabulary(cfg));
     let language = answer_language(&cfg.dictation.language);
     let opts = Options { language, words: &words, vad: false };
     let pieces = stt.transcribe(audio, &opts)?;
-    Ok(without_noise(stt::join_text(&pieces).trim()))
+    Ok((
+        without_noise(stt::join_text(&pieces).trim()),
+        stt::mean_confidence(&pieces),
+    ))
 }
 
 /// The language yes/no answers are heard in: English unless one was chosen.
@@ -437,7 +550,7 @@ fn wake_request(cfg: &Config, stt: &Transcriber, audio: &[f32], heard: &str) -> 
     if let Some(rest) = wake::request(heard, &cfg.agent.wake_words) {
         return Some(rest);
     }
-    let all = hear_called(cfg, stt, audio, false).unwrap_or_default();
+    let all = hear_called(cfg, stt, audio, Trust::Anyone).unwrap_or_default();
     if wake::request(&all, &cfg.agent.wake_words).is_some() {
         log::info!("agent: the voice filter cut the name (whole recording: \"{all}\"), so acting on your words");
         return Some(wake::without_greeting(heard));
@@ -478,14 +591,26 @@ fn wake_test(cfg: &Config) -> Result<()> {
                 println!("  ✓ heard the name; listening 3 s more…");
                 std::thread::sleep(Duration::from_secs(3));
                 let audio = capture.finish();
-                let kept = crate::dictation::my_voice(cfg, &audio);
                 let rate = crate::audio::WHISPER_RATE as f32;
-                println!("    voice filter kept {:.1} of {:.1} s", kept.len() as f32 / rate, audio.len() as f32 / rate);
+                match crate::myvoice::get().and_then(|me| me.sort(&audio)) {
+                    Some(s) => println!(
+                        "    of {:.1} s: {:.1} s your voice, {:.1} s whispered or soft, {:.1} s other voices (best likeness {})",
+                        audio.len() as f32 / rate,
+                        s.you_s,
+                        s.soft_s,
+                        s.other_s,
+                        s.best.map_or("none".to_owned(), |b| format!("{b:.2}"))
+                    ),
+                    None => {
+                        let kept = crate::dictation::my_voice(cfg, &audio);
+                        println!("    no trusted voiceprint yet (`whisp agent voice` teaches it): loudness kept {:.1} of {:.1} s", kept.len() as f32 / rate, audio.len() as f32 / rate);
+                    }
+                }
                 let words = dictionary::dictation_vocabulary(cfg);
                 let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
                 let raw = stt::join_text(&stt.transcribe(&audio, &opts)?);
                 println!("    Whisper (all audio):    \"{}\"", raw.trim());
-                let via = hear_called(cfg, &stt, &audio, true)?;
+                let via = hear_called(cfg, &stt, &audio, Trust::Proven)?;
                 println!("    Whisper (as the agent): \"{via}\"");
                 match wake_request(cfg, &stt, &audio, &via) {
                     Some(rest) if rest.is_empty() => println!("    → just the name: whisp would chime and listen"),
@@ -516,6 +641,85 @@ fn wake_test(cfg: &Config) -> Result<()> {
     if !heard_any {
         println!("\nThe name was never heard. If the level stayed under 0.004 while you spoke, the microphone above is not the one you talk into.");
     }
+    Ok(())
+}
+
+/// What the user reads aloud to teach whisp their voice: ordinary sentences with every kind of
+/// sound in them, about 25 seconds at a talking pace.
+const VOICE_LINES: [&str; 6] = [
+    "Hey Wisp, what's on my calendar tomorrow morning?",
+    "Open my notes from the last meeting and read me the decisions.",
+    "Send a message to the team that the build is green and we are shipping today.",
+    "Play some quiet music, and remind me to call the bank at five thirty.",
+    "Which project did I work on yesterday, and what is still left to do?",
+    "Thanks, that's all for now. Stop listening.",
+];
+/// How long the reading is listened to.
+const TEACH_S: u64 = 30;
+
+/// `whisp agent voice`: the user reads a few lines and whisp learns their voice from them, as
+/// each microphone hears it: the one they talk into, and the Mac's own, which listens for the
+/// wake word. From then on the agent acts on that voice alone.
+fn teach_voice(cfg: &Config) -> Result<()> {
+    crate::myvoice::init(&cfg.models);
+    let Some(me) = crate::myvoice::get() else {
+        bail!("the voiceprint check did not start")
+    };
+    if !crate::diarize::Embedder::available(&cfg.models) {
+        bail!("the voice model is missing: run `whisp models pull`");
+    }
+    let main_name = audio::input_name(None).unwrap_or_else(|| "none found".into());
+    let wake_name = audio::input_name(Some(&cfg.agent.wake_mic));
+    println!("Teach whisp your voice. Read these lines aloud the way you normally talk to it ({TEACH_S} seconds):\n");
+    for line in VOICE_LINES {
+        println!("    {line}");
+    }
+    println!("\nmicrophone  {main_name}");
+    let main = MicRecorder::start_ready()?;
+    // The wake word listens on the Mac's own microphone, which hears a voice differently from
+    // a headset: learn it there too, from the same reading.
+    let second = match wake_name.filter(|n| *n != main_name) {
+        Some(name) => match MicRecorder::start_named(Some(&cfg.agent.wake_mic)) {
+            Ok(r) => {
+                println!("and         {name} (it listens for the wake word)");
+                Some(r)
+            }
+            Err(e) => {
+                log::warn!("could not open {name}: {e:#}");
+                None
+            }
+        },
+        None => None,
+    };
+    println!();
+    let mut read = 0;
+    for second_no in 1..=TEACH_S {
+        std::thread::sleep(Duration::from_secs(1));
+        let fresh = main.buffer.copy_from(read);
+        read += fresh.len();
+        let level = audio::rms(&fresh);
+        println!(
+            "  {second_no:>2}s  {}",
+            "▮".repeat(((level * 400.0) as usize).min(30))
+        );
+    }
+    let mut takes = vec![main.finish()];
+    takes.extend(second.map(MicRecorder::finish));
+    let taught = me.teach(&takes)?;
+    println!(
+        "\nLearnt your voice from {:.0} seconds of speech.",
+        taught.speech_s[0]
+    );
+    match (taught.speech_s.get(1), taught.alike) {
+        (Some(s), Some(alike)) => println!("The Mac's own microphone heard {s:.0} seconds of it (likeness between the two: {alike:.2})."),
+        (Some(s), None) => println!("The Mac's own microphone heard only {s:.0} seconds of it: too little to learn from. Sit nearer the Mac and run this again if the wake word ignores you."),
+        _ => {}
+    }
+    println!(
+        "Only numbers describing your voice are kept ({}), never audio.",
+        crate::voices::path().display()
+    );
+    println!("The agent now acts on your voice alone: other people's talk, and the name said by someone else, are ignored. A whisper still counts.");
     Ok(())
 }
 
@@ -996,6 +1200,14 @@ enum Kind {
 }
 
 impl Kind {
+    /// Whether the recording must be proven to be the user's voice.
+    fn trust(self) -> Trust {
+        match self {
+            Kind::Key | Kind::App => Trust::Asked,
+            Kind::Wake | Kind::FollowUp | Kind::CutIn => Trust::Proven,
+        }
+    }
+
     fn source(self) -> &'static str {
         match self {
             Kind::Key => "key",
@@ -1474,11 +1686,22 @@ impl Session {
         let free = Arc::new(AtomicBool::new(kind != Kind::Key));
         let follow_up = (kind == Kind::FollowUp).then_some(self.cfg.agent.follow_up_seconds);
         {
-            let (buffer, start, stop, free, tx) = (source.buffer(), source.start(), meter_stop.clone(), free.clone(), self.tx.clone());
-            let quieter = self.cfg.dictation.only_my_voice.then_some(self.cfg.dictation.background_db);
+            let (buffer, start, stop, free, tx) = (
+                source.buffer(),
+                source.start(),
+                meter_stop.clone(),
+                free.clone(),
+                self.tx.clone(),
+            );
+            let quieter = self
+                .cfg
+                .dictation
+                .only_my_voice
+                .then_some(self.cfg.dictation.background_db);
+            let watch = Watch::new(&self.cfg);
             std::thread::Builder::new()
                 .name("whisp-agent-meter".into())
-                .spawn(move || meter(id, buffer, start, stop, free, follow_up, quieter, tx))
+                .spawn(move || meter(id, buffer, start, stop, free, follow_up, quieter, watch, tx))
                 .ok();
         }
         // Get the brain and the speech model ready while the user speaks.
@@ -1513,7 +1736,11 @@ impl Session {
             .name("whisp-agent-hear".into())
             .spawn(move || {
                 let started = Instant::now();
-                let heard = if kind == Kind::Wake { hear_called(&cfg, &stt, &audio, true) } else { hear(&cfg, &stt, &audio) };
+                let heard = if kind == Kind::Wake {
+                    hear_called(&cfg, &stt, &audio, kind.trust())
+                } else {
+                    hear(&cfg, &stt, &audio, kind.trust())
+                };
                 let heard = heard.unwrap_or_else(|e| {
                     log::error!("agent: could not transcribe: {e:#}");
                     String::new()
@@ -1615,10 +1842,71 @@ impl Session {
     }
 }
 
+/// Who is speaking while a recording runs, checked twice a second on the last second and a
+/// half, so that other people's talk neither counts as the user's request nor holds it open.
+struct Watch {
+    prints: Vec<Vec<f32>>,
+    ticks: u32,
+    other: bool,
+}
+
+impl Watch {
+    /// None without a trusted voiceprint or with "only my voice" off: loudness decides then.
+    fn new(cfg: &Config) -> Option<Self> {
+        if !cfg.dictation.only_my_voice {
+            return None;
+        }
+        Some(Self {
+            prints: crate::myvoice::trusted_prints()?,
+            ticks: 0,
+            other: false,
+        })
+    }
+
+    /// Called on each 100 ms tick; says whether the voice heard now is someone else's.
+    fn someone_else(&mut self, buffer: &SharedBuffer, start: usize) -> bool {
+        self.ticks += 1;
+        if self.ticks % 5 != 0 {
+            return self.other;
+        }
+        let rate = buffer.rate.max(1) as usize;
+        let span = rate * crate::whose::WINDOW / audio::WHISPER_RATE as usize;
+        let len = buffer.len();
+        if len < start + span / 2 {
+            return self.other;
+        }
+        let piece = audio::resample(
+            &buffer.copy_from(len.saturating_sub(span).max(start)),
+            rate as u32,
+            audio::WHISPER_RATE,
+        );
+        if let Some((who, _)) = crate::myvoice::get().and_then(|me| me.now(&self.prints, &piece)) {
+            self.other = who == crate::whose::Who::Other;
+        }
+        self.other
+    }
+}
+
 /// Watches a recording's level: shows it, and says when a hands-free one has ended.
 #[allow(clippy::too_many_arguments)]
-fn meter(id: u64, buffer: SharedBuffer, start: usize, stop: Arc<AtomicBool>, free: Arc<AtomicBool>, follow_up: Option<f32>, quieter: Option<f32>, tx: Sender<Event>) {
-    let mut pause = Pause::new(quieter);
+fn meter(
+    id: u64,
+    buffer: SharedBuffer,
+    start: usize,
+    stop: Arc<AtomicBool>,
+    free: Arc<AtomicBool>,
+    follow_up: Option<f32>,
+    quieter: Option<f32>,
+    mut watch: Option<Watch>,
+    tx: Sender<Event>,
+) {
+    // With a voiceprint, whispers count and other voices don't; without, voices well below
+    // the loudest are taken as background, as in dictation.
+    let mut pause = if watch.is_some() {
+        Pause::for_whispers()
+    } else {
+        Pause::new(quieter)
+    };
     let mut read = start;
     let mut levels = Vec::new();
     let started = Instant::now();
@@ -1632,8 +1920,15 @@ fn meter(id: u64, buffer: SharedBuffer, start: usize, stop: Arc<AtomicBool>, fre
             continue;
         }
         let rms = audio::rms(&fresh);
-        push_level(&mut levels, display_level(rms));
         let hands_free = free.load(Ordering::Relaxed);
+        // While the key is held the release ends it: no need to tell voices apart yet.
+        let other = hands_free
+            && watch
+                .as_mut()
+                .is_some_and(|w| w.someone_else(&buffer, start));
+        pause.someone_else(other);
+        // Other people's talk shows as a flat line: whisp is not taking it in.
+        push_level(&mut levels, if other { 0.0 } else { display_level(rms) });
         let heard = pause.frame(rms, secs, hands_free.then_some(PAUSE_S));
         if show {
             overlay::show(&overlay::State {
@@ -1974,10 +2269,19 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
                 .collect();
             println!("scripts    {}", if scripted.is_empty() { "no open app decided yet (macOS asks once per app)".to_owned() } else { scripted.join(", ") });
             println!("remembers  {}", dir().join("agent-memory.json").display());
+            println!(
+                "your voice {}",
+                match (cfg.dictation.only_my_voice, crate::voices::Voices::load().me) {
+                    (false, _) => "not checked: \"Only my voice\" is off, so it acts on whatever it hears".to_owned(),
+                    (true, Some(v)) if v.samples >= crate::myvoice::TRUSTED_AFTER => "known: it acts on your voice and whispers, and ignores other people (`whisp agent voice` teaches it afresh)".to_owned(),
+                    (true, _) => "not known yet: until it is, anyone near the Mac can talk to it. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
+                }
+            );
             Ok(())
         }
         "wake-test" | "test-wake" => wake_test(cfg),
-        other => bail!("unknown: whisp agent {other} (on, off, status or wake-test)"),
+        "voice" | "my-voice" | "teach-voice" => teach_voice(cfg),
+        other => bail!("unknown: whisp agent {other} (on, off, status, voice or wake-test)"),
     }
 }
 
@@ -1993,6 +2297,57 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[allow(clippy::single_range_in_vec_init)]
+    fn whose_words_count_depends_on_how_the_recording_started() {
+        use crate::whose::Sorted;
+        let yours = Sorted {
+            keep: vec![16_000..48_000],
+            you_s: 2.0,
+            other_s: 3.0,
+            best: Some(0.6),
+            ..Default::default()
+        };
+        let whisper = Sorted {
+            keep: vec![0..32_000],
+            soft_s: 2.0,
+            other_s: 1.0,
+            ..Default::default()
+        };
+        let others = Sorted {
+            other_s: 4.0,
+            best: Some(0.1),
+            ..Default::default()
+        };
+        for trust in [Trust::Asked, Trust::Proven] {
+            assert_eq!(
+                kept_of(&yours, trust),
+                Some(vec![16_000..48_000]),
+                "your words, without the others"
+            );
+            assert_eq!(
+                kept_of(&whisper, trust),
+                Some(vec![0..32_000]),
+                "a whisper counts"
+            );
+        }
+        assert_eq!(
+            kept_of(&others, Trust::Proven),
+            Some(Vec::new()),
+            "the wake word or a reply in someone else's voice is nothing"
+        );
+        assert_eq!(
+            kept_of(&others, Trust::Asked),
+            None,
+            "after a key press an unknown voice is still heard (by loudness)"
+        );
+        assert_eq!(Kind::Key.trust(), Trust::Asked);
+        assert_eq!(Kind::App.trust(), Trust::Asked);
+        for kind in [Kind::Wake, Kind::FollowUp, Kind::CutIn] {
+            assert_eq!(kind.trust(), Trust::Proven);
+        }
+    }
 
     #[test]
     fn only_the_newest_recordings_are_kept() {

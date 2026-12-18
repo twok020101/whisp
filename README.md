@@ -120,6 +120,7 @@ is missing.
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 | `whisp start` / `whisp stop` | Run in the background without a terminal (log in `whisp.log`) |
 | `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
+| `whisp agent voice` | Teach the agent your voice, so it ignores other people |
 | `whisp ask "what's running?" [--say]` | One request to the agent from the terminal; with no text, a typed conversation |
 | `whisp probe-apps` | Re-read which apps are installed and what they can be driven with |
 | `whisp look Notes [--menus] [--status] [--find text] [--read]` | Show an app the way the agent reads it (its window as text; `--read` gives what it says, without the controls; `whisp look --all` checks every open app) |
@@ -302,7 +303,7 @@ there.
 (base.en, about 60 MB, downloaded the first time) that listens on the built-in microphone (so
 AirPods stay in music quality): a quiet room costs nothing, and each sentence said near the Mac
 costs one short check of its first two seconds. It only wakes the main pipeline when the
-sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Speech out uses the Mac's own voices.
+sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Run `whisp agent voice` once (30 seconds of reading aloud) and the agent acts only on your voice, or your whisper, when it wakes or listens on its own; see [how it hears only you](docs/hearing-you.md). Speech out uses the Mac's own voices.
 
 ## Meeting notes in your coding agent
 

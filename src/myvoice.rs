@@ -53,6 +53,12 @@ pub fn unload_if_idle() {
     }
 }
 
+/// The best likeness of a stretch to any of your prints.
+fn likeness_to(emb: &Embedder, prints: &[Vec<f32>], samples: &[f32]) -> Option<f32> {
+    let e = emb.embed(samples, 0.3)?;
+    prints.iter().map(|p| cosine(p, &e)).max_by(f32::total_cmp)
+}
+
 /// What the voiceprint made of one dictation.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Checked {
@@ -88,11 +94,107 @@ pub fn trusted_print() -> Option<Vec<f32>> {
     Voices::load().me.filter(|v| v.samples >= TRUSTED_AFTER).map(|v| v.embedding)
 }
 
+/// Every print of your voice (one per microphone taught), once the main one is trusted.
+pub fn trusted_prints() -> Option<Vec<Vec<f32>>> {
+    let voices = Voices::load();
+    let me = voices.me.filter(|v| v.samples >= TRUSTED_AFTER)?;
+    let size = me.embedding.len();
+    let mut prints = vec![me.embedding];
+    prints.extend(
+        voices
+            .me_more
+            .into_iter()
+            .filter(|v| v.embedding.len() == size)
+            .map(|v| v.embedding),
+    );
+    Some(prints)
+}
+
+/// Samples a taught voiceprint counts for: trusted at once, and not swept away by the next
+/// few dictations.
+const TAUGHT_SAMPLES: u32 = 10;
+/// Speech needed from a microphone to teach its print.
+pub const TEACH_MIN_S: f32 = 8.0;
+
+/// What `teach` learnt.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Taught {
+    /// Seconds of speech used, per microphone given.
+    pub speech_s: Vec<f32>,
+    /// How alike the microphones heard you (None with one microphone).
+    pub alike: Option<f32>,
+}
+
 impl MyVoice {
     /// How like `print` this stretch of 16 kHz speech is. None when it is too short to tell or
     /// the voice model is missing. Learns nothing.
     pub fn likeness(&self, print: &[f32], samples: &[f32]) -> Option<f32> {
         self.with(|emb| emb.embed(samples, CHECK_MIN_S).map(|e| cosine(print, &e))).flatten()
+    }
+
+    /// Sorts a recording into you, whispers and other people (`whose.rs`). None until your
+    /// voiceprint is trusted, or when the voice model is missing: the caller falls back on
+    /// loudness.
+    pub fn sort(&self, samples: &[f32]) -> Option<crate::whose::Sorted> {
+        let prints = trusted_prints()?;
+        self.with(|emb| crate::whose::sort(samples, &mut |w| likeness_to(emb, &prints, w)))
+    }
+
+    /// Who is speaking in the last moments of a recording still running. None as for `sort`.
+    pub fn now(
+        &self,
+        prints: &[Vec<f32>],
+        samples: &[f32],
+    ) -> Option<(crate::whose::Who, Option<f32>)> {
+        self.with(|emb| crate::whose::now(samples, &mut |w| likeness_to(emb, prints, w)))
+    }
+
+    /// Learns your voice from you reading aloud: `takes` are the same reading as each
+    /// microphone heard it (16 kHz), the one you dictate with first. Replaces what was learnt
+    /// from dictations, which may have picked up other people.
+    pub fn teach(&self, takes: &[Vec<f32>]) -> anyhow::Result<Taught> {
+        let learnt = self.with(|emb| {
+            takes
+                .iter()
+                .map(|take| {
+                    let keep = crate::focus::Focus::new(12.0).find(take);
+                    let speech = crate::focus::join(take, &keep);
+                    let secs = speech.len() as f32 / WHISPER_RATE as f32;
+                    (
+                        secs,
+                        if secs >= TEACH_MIN_S {
+                            emb.embed(&speech, TEACH_MIN_S)
+                        } else {
+                            None
+                        },
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let Some(learnt) = learnt else {
+            anyhow::bail!("the voice model is missing: run `whisp models pull`")
+        };
+        let speech_s: Vec<f32> = learnt.iter().map(|(s, _)| *s).collect();
+        let mut prints = learnt.into_iter().map(|(_, e)| e);
+        let Some(Some(main)) = prints.next() else {
+            anyhow::bail!("too little speech was heard ({:.0} s, {TEACH_MIN_S:.0} s needed): read the lines aloud at your usual volume", speech_s.first().copied().unwrap_or(0.0));
+        };
+        let more: Vec<Vec<f32>> = prints.flatten().collect();
+        let alike = more.first().map(|m| cosine(&main, m));
+        let mut voices = Voices::load();
+        voices.me = Some(Voice {
+            embedding: crate::voices::normalized(&main),
+            samples: TAUGHT_SAMPLES,
+        });
+        voices.me_more = more
+            .iter()
+            .map(|e| Voice {
+                embedding: crate::voices::normalized(e),
+                samples: TAUGHT_SAMPLES,
+            })
+            .collect();
+        voices.save()?;
+        Ok(Taught { speech_s, alike })
     }
 
     /// Runs `f` with the voice model, loading it if needed. None when it isn't downloaded or

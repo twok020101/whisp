@@ -36,30 +36,43 @@ fn db(rms: f32) -> f32 {
     20.0 * rms.max(1e-7).log10()
 }
 
-/// The level of each 20 ms frame in dBFS. A high-pass filter first, so the rumble of air
-/// conditioning or a knock on the desk doesn't count as loud.
-pub fn frame_levels(samples: &[f32]) -> Vec<f32> {
-    // Two one-pole high-passes at about 120 Hz for 16 kHz audio: a 50 Hz hum drops by 16 dB.
+/// The sound without its rumble: two one-pole high-passes at about 120 Hz for 16 kHz audio, so
+/// a 50 Hz hum drops by 16 dB and a knock on the desk loses most of its weight.
+pub fn high_passed(samples: &[f32]) -> Vec<f32> {
     const A: f32 = 0.954;
     let (mut px, mut py, mut qy) = (0.0f32, 0.0f32, 0.0f32);
-    let mut out = Vec::with_capacity(samples.len() / FRAME);
-    for frame in samples.chunks_exact(FRAME) {
-        let mut sum = 0.0f64;
-        for &x in frame {
+    samples
+        .iter()
+        .map(|&x| {
             let y = A * (py + x - px);
             let z = A * (qy + y - py);
             px = x;
             py = y;
             qy = z;
-            sum += f64::from(z * z);
-        }
-        out.push(db((sum / FRAME as f64).sqrt() as f32));
-    }
-    out
+            z
+        })
+        .collect()
+}
+
+/// The level of each 20 ms frame in dBFS, after `high_passed`, so the rumble of air
+/// conditioning or a knock on the desk doesn't count as loud.
+pub fn frame_levels(samples: &[f32]) -> Vec<f32> {
+    levels_of(&high_passed(samples))
+}
+
+/// The level of each 20 ms frame of sound that is already high-passed.
+pub fn levels_of(clean: &[f32]) -> Vec<f32> {
+    clean
+        .chunks_exact(FRAME)
+        .map(|frame| {
+            let sum: f64 = frame.iter().map(|z| f64::from(z * z)).sum();
+            db((sum / FRAME as f64).sqrt() as f32)
+        })
+        .collect()
 }
 
 /// The value below which `p` (0..1) of `values` fall.
-fn percentile(values: &[f32], p: f32) -> f32 {
+pub fn percentile(values: &[f32], p: f32) -> f32 {
     if values.is_empty() {
         return f32::NEG_INFINITY;
     }
@@ -140,7 +153,7 @@ pub fn coverage(keep: &[Range<usize>], span: Range<usize>) -> f32 {
 }
 
 /// Runs of loud frames, joined across short dips, dropped when too short, padded, in samples.
-fn stretches(above: &[bool], len: usize) -> Vec<Range<usize>> {
+pub fn stretches(above: &[bool], len: usize) -> Vec<Range<usize>> {
     // (first frame, end frame, loud frames)
     let mut runs: Vec<(usize, usize, usize)> = Vec::new();
     let mut i = 0;
