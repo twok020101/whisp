@@ -38,6 +38,8 @@ pub struct Engine {
     pub manual: Arc<meeting::Manual>,
     pub agent: Arc<agent::Switch>,
     pub shortcuts: Arc<crate::shortcut::Shortcuts>,
+    /// The text model behind cleanup and notes, so a model picked in the app applies at once.
+    pub llm: Arc<dyn crate::llm::Provider>,
 }
 
 static ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -350,6 +352,32 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             });
             restart_agent()?;
             json!({"brain": brain, "id": id})
+        }
+        // The model that tidies dictation or writes the notes: saved, and used from the next
+        // dictation on, without starting the engine again.
+        "text_model" => {
+            let key = str_arg(req, "key")?;
+            let id = str_arg(req, "id")?.trim().to_owned();
+            let role = match key {
+                "cleanup_model" => crate::llm::Role::Cleanup,
+                "notes_model" => crate::llm::Role::Notes,
+                other => bail!("unknown text model \"{other}\""),
+            };
+            if id.is_empty() {
+                bail!("no model given");
+            }
+            config::save_llm_setting(None, key, &id)?;
+            config::update_live(&cfg(), |c| {
+                if role == crate::llm::Role::Cleanup {
+                    c.llm.cleanup_model = id.clone();
+                } else {
+                    c.llm.notes_model = id.clone();
+                }
+            });
+            if let Some(e) = ENGINE.get() {
+                e.llm.set_model(role, &id);
+            }
+            json!({"key": key, "id": id})
         }
         // After a setting the agent reads when it starts (thinking, the voice).
         "agent_restart" => {

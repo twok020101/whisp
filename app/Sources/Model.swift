@@ -312,6 +312,12 @@ final class AppModel: ObservableObject {
     }
 
     func setAgentModel(_ m: LLMModel) {
+        // Show the pick at once: the reply waits for the agent to start again.
+        let claude = m.kind == "claude-code"
+        var agent = (config["agent"] as? [String: Any]) ?? [:]
+        agent[claude ? "claude_code_model" : "model"] = m.id
+        agent["brain"] = claude ? "claude-code" : "bedrock"
+        config["agent"] = agent
         engine.request("agent_model", ["id": m.id, "kind": m.kind]) { r in
             self.report(r)
             self.refreshConfig()
@@ -387,12 +393,17 @@ final class AppModel: ObservableObject {
     }
 
     /// The model for cleanup or notes, applied at once (the engine starts again with it).
+    /// Saves the cleanup or notes model and switches to it at once. (It used to restart the
+    /// whole engine, and the reply carrying the new choice was lost in that restart, so the
+    /// picker kept showing the old model.)
     func setTextModel(_ key: String, _ id: String) {
-        engine.request("set", ["section": "llm", "key": key, "value": id]) { r in
+        if var llm = config["llm"] as? [String: Any] {
+            llm[key] = id
+            config["llm"] = llm
+        }
+        engine.request("text_model", ["key": key, "id": id]) { r in
             self.report(r)
-            guard case .success = r else { return }
             self.refreshConfig()
-            self.restartEngine()
         }
     }
 

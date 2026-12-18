@@ -91,6 +91,8 @@ final class Engine {
         p.terminationHandler = { [weak self] proc in
             guard let self else { return }
             self.queue.async {
+                // An engine a restart already replaced: the new one is not to be touched.
+                guard self.process === proc else { return }
                 self.process = nil
                 if self.stopping { return }
                 NSLog("whisp: engine exited (\(proc.terminationStatus))")
@@ -133,7 +135,7 @@ final class Engine {
         fd = s
         buffer.removeAll()
         let src = DispatchSource.makeReadSource(fileDescriptor: s, queue: queue)
-        src.setEventHandler { [weak self] in self?.readAvailable() }
+        src.setEventHandler { [weak self] in self?.readAvailable(s, src) }
         src.setCancelHandler { close(s) }
         src.resume()
         reader = src
@@ -141,7 +143,13 @@ final class Engine {
         return true
     }
 
-    private func readAvailable() {
+    private func readAvailable(_ s: Int32, _ src: DispatchSourceRead) {
+        // A connection replaced by a restart: never read the new socket from its handler, which
+        // would block the queue (and every request) until the engine next speaks.
+        guard s == fd else {
+            src.cancel()
+            return
+        }
         var chunk = [UInt8](repeating: 0, count: 65536)
         let n = read(fd, &chunk, chunk.count)
         if n <= 0 {
@@ -244,7 +252,19 @@ final class Engine {
             let deadline = Date().addingTimeInterval(8)
             while let p, p.isRunning, Date() < deadline { Thread.sleep(forTimeInterval: 0.05) }
             if let p, p.isRunning { p.terminate() }
+            self.process = nil
             Thread.sleep(forTimeInterval: 0.3)
+            // Drop the old connection here: its handler cannot run while this holds the queue.
+            if self.fd >= 0 {
+                self.reader?.cancel()
+                self.reader = nil
+                self.fd = -1
+                let waiting = self.pending
+                self.pending.removeAll()
+                DispatchQueue.main.async {
+                    for (_, done) in waiting { done(.failure(EngineError(message: "whisp's engine stopped"))) }
+                }
+            }
             self.stopping = false
             self.restarts.removeAll()
             self.connectOrLaunch()
