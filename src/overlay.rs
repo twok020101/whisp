@@ -66,7 +66,18 @@ static PROC: Mutex<Option<Proc>> = Mutex::new(None);
 /// After a failed start, don't try again for a while (and don't spam the log).
 static GAVE_UP: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Set in the overlay child's environment, so a process that is itself the overlay never starts
+/// another one.
+const CHILD_ENV: &str = "WHISP_OVERLAY_CHILD";
+
 fn spawn() -> Option<Proc> {
+    // `current_exe()` is only whisp in whisp itself. In `cargo test` it is the test harness, and
+    // `<harness> overlay` runs every test whose name contains "overlay", including the ones here
+    // that show the panel, which then start the harness again: a chain of processes that never
+    // ends and outlives `cargo test`. So tests never start the child.
+    if cfg!(test) || std::env::var_os(CHILD_ENV).is_some() {
+        return None;
+    }
     if let Ok(g) = GAVE_UP.lock() {
         if g.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
             return None;
@@ -75,6 +86,7 @@ fn spawn() -> Option<Proc> {
     let exe = std::env::current_exe().ok()?;
     let started = Command::new(exe)
         .arg("overlay")
+        .env(CHILD_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -243,6 +255,13 @@ mod tests {
         assert_eq!(shown(), Phase::Meeting);
         assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: more"));
         meeting(None);
+        assert!(PROC.lock().unwrap().is_none(), "tests must never start the overlay process");
+    }
+
+    #[test]
+    fn tests_never_start_the_overlay_process() {
+        // In a test, `current_exe()` is the harness: starting it would run these tests again.
+        assert!(spawn().is_none(), "the test harness would run itself again");
     }
 
     #[test]
