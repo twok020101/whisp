@@ -86,6 +86,11 @@ fn has_clients() -> bool {
     !g.is_empty()
 }
 
+/// The saved meetings changed: one started, ended or got its notes.
+pub fn meetings_changed() {
+    broadcast(&json!({"event": "meetings"}));
+}
+
 /// What the pill, captions and agent panel should show now.
 pub fn overlay(state: &overlay::State) {
     let mut v = serde_json::to_value(state).unwrap_or(Value::Null);
@@ -344,7 +349,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         }
         "agent_model" => {
             // A Claude Code model switches the brain to Claude Code; any other goes through Bedrock.
-            let id = str_arg(req, "id")?.to_owned();
+            let id = str_arg(req, "model")?.to_owned();
             let kind = req.get("kind").and_then(Value::as_str).unwrap_or_default();
             if !crate::llm::agent_can_use(kind) {
                 bail!("the agent works with Bedrock or Claude Code; this model can tidy dictation and write notes");
@@ -368,7 +373,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         // dictation on, without starting the engine again.
         "text_model" => {
             let key = str_arg(req, "key")?;
-            let id = str_arg(req, "id")?.trim().to_owned();
+            let id = str_arg(req, "model")?.trim().to_owned();
             let role = match key {
                 "cleanup_model" => crate::llm::Role::Cleanup,
                 "notes_model" => crate::llm::Role::Notes,
@@ -446,7 +451,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             serde_json::to_value(all.into_iter().take(limit).collect::<Vec<_>>())?
         }
         "meeting_read" => {
-            let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "id")?)?;
+            let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
             let c = notes::read(&m)?;
             json!({"meeting": m, "notes": c.notes, "transcript": c.transcript, "path": m.path})
         }
@@ -730,6 +735,21 @@ mod tests {
         let c = read();
         assert!(c["error"].as_str().unwrap().contains("unknown request"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Every request carries its own number as "id", so an argument of that name never arrives.
+    #[test]
+    fn no_request_has_an_argument_called_id() {
+        assert!(!include_str!("serve.rs").contains(concat!("str_arg(req, ", "\"id\")")));
+        for source in [
+            include_str!("../app/Sources/Model.swift"),
+            include_str!("../app/Sources/Screens.swift"),
+            include_str!("../app/Sources/Settings.swift"),
+            include_str!("../app/Sources/SettingsControls.swift"),
+            include_str!("../app/Sources/MainWindow.swift"),
+        ] {
+            assert!(!source.contains("[\"id\":") && !source.contains(", \"id\":"));
+        }
     }
 
     #[test]

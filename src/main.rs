@@ -31,6 +31,7 @@ mod permissions;
 mod platform;
 mod prices;
 mod profiles;
+mod recover;
 mod room;
 mod roster;
 mod serve;
@@ -771,6 +772,13 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
         }
     }
     let manual = Arc::new(meeting::Manual::new(cfg.clone(), stt.clone(), llm.clone()));
+    {
+        // A recording cut off last time (a crash, an update) still gets its note.
+        let (cfg, llm) = (cfg.clone(), llm.clone());
+        std::thread::Builder::new().name("whisp-recover".into()).spawn(move || {
+            recover::finish_interrupted(&cfg.meeting.notes_dir, |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
+        })?;
+    }
     let switch = agent.clone();
     let keys = key_tx.clone();
     let (hit_tx, hit_rx) = std::sync::mpsc::channel();

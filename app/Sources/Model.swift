@@ -192,6 +192,9 @@ final class AppModel: ObservableObject {
             refreshAll()
         case "status":
             applyStatus(e)
+        case "meetings":
+            refreshMeetings()
+            refreshStats()
         case "overlay":
             applyOverlay(OverlayState(e))
         case "voice_progress":
@@ -286,7 +289,9 @@ final class AppModel: ObservableObject {
                 return !self.permissions.isEmpty && was != true && now == true
             }
             self.permissions = p
-            if needsRestart { self.engine.restart() }
+            guard needsRestart else { return }
+            // Not in the middle of a recording: the window offers the restart instead.
+            if self.meeting == nil { self.engine.restart() } else { self.needsRestart = true }
         }
     }
     func refreshLLMModels() {
@@ -322,7 +327,7 @@ final class AppModel: ObservableObject {
         agent[claude ? "claude_code_model" : "model"] = m.id
         agent["brain"] = claude ? "claude-code" : "bedrock"
         config["agent"] = agent
-        engine.request("agent_model", ["id": m.id, "kind": m.kind]) { r in
+        engine.request("agent_model", ["model": m.id, "kind": m.kind]) { r in
             self.report(r)
             self.refreshConfig()
         }
@@ -407,7 +412,7 @@ final class AppModel: ObservableObject {
             llm[key] = id
             config["llm"] = llm
         }
-        engine.request("text_model", ["key": key, "id": id]) { r in
+        engine.request("text_model", ["key": key, "model": id]) { r in
             self.report(r)
             self.refreshConfig()
         }
