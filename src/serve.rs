@@ -248,13 +248,19 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         }
         "meeting" => {
             let e = engine()?;
-            match e.manual.toggle(|r| {
-                if let Err(e) = r {
-                    log::error!("meeting not saved: {e:#}");
-                }
-            })? {
+            let toggled = if req.get("room").and_then(Value::as_bool) == Some(true) {
+                e.manual.room()?
+            } else {
+                e.manual.toggle(|r| {
+                    if let Err(e) = r {
+                        log::error!("meeting not saved: {e:#}");
+                    }
+                })?
+            };
+            match toggled {
                 meeting::Toggled::Started(t) => json!({"recording": t}),
                 meeting::Toggled::Stopping => json!({"stopping": true}),
+                meeting::Toggled::Widened => json!({"widened": true}),
             }
         }
         "agent" => {
@@ -578,7 +584,7 @@ fn status_event(s: &status::Status, from_log: u64) -> Value {
         "phase": format!("{:?}", s.live.phase).to_lowercase(),
         "hands_free": s.live.hands_free,
         "meeting": s.meeting.as_ref().map(|(t, at)| json!({
-            "title": t, "at": at,
+            "title": t, "at": at, "room": s.meeting_room,
             "seconds": s.meeting_started.map(|i| i.elapsed().as_secs()).unwrap_or(0),
         })),
         "agent": {"on": agent_on, "wake_word": c.agent.wake_word && agent_on, "listening": agent::wake::listening()},
@@ -595,11 +601,12 @@ fn status_event(s: &status::Status, from_log: u64) -> Value {
 fn status_key(s: &status::Status) -> String {
     let agent_on = ENGINE.get().map(|e| e.agent.on()).unwrap_or(false);
     format!(
-        "{}|{:?}|{}|{:?}|{}|{}|{:?}|{}|{}|{}",
+        "{}|{:?}|{}|{:?}|{}|{}|{}|{:?}|{}|{}|{}",
         s.dictating,
         s.live.phase,
         s.live.hands_free,
         s.meeting,
+        s.meeting_room,
         s.history.len(),
         s.alerts.len(),
         s.update,

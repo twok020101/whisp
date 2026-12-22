@@ -137,7 +137,7 @@ final class AppModel: ObservableObject {
     @Published var captionLines: [String] = []
     @Published var dictating = false
     @Published var phase = "idle"
-    @Published var meeting: (title: String, at: String, seconds: Int)? = nil
+    @Published var meeting: (title: String, at: String, seconds: Int, room: Bool)? = nil
     @Published var agentOn = false
     @Published var wakeWord = false
     @Published var memoryMB: Double?
@@ -219,7 +219,7 @@ final class AppModel: ObservableObject {
         dictating = s["dictating"] as? Bool ?? false
         phase = s["phase"] as? String ?? "idle"
         if let m = s["meeting"] as? [String: Any] {
-            meeting = (m["title"] as? String ?? "", m["at"] as? String ?? "", (m["seconds"] as? NSNumber)?.intValue ?? 0)
+            meeting = (m["title"] as? String ?? "", m["at"] as? String ?? "", (m["seconds"] as? NSNumber)?.intValue ?? 0, m["room"] as? Bool ?? false)
         } else {
             meeting = nil
         }
@@ -361,6 +361,8 @@ final class AppModel: ObservableObject {
 
     func dictate() { engine.request("dictate", done: report) }
     func toggleMeeting() { engine.request("meeting", done: report) }
+    /// Everyone around the laptop, and whatever the Mac plays. During a recording, adds the room to it.
+    func recordRoom() { engine.request("meeting", ["room": true], done: report) }
     func agentListen() { engine.request("agent_listen", done: report) }
     func agentStop() { engine.request("agent_stop") }
     func setAgent(_ on: Bool) {

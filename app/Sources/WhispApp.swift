@@ -100,6 +100,9 @@ struct MenuBarMenu: View {
             Divider().overlay(Night.rule)
             VStack(spacing: 2) {
                 item(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", shortcut: describe(m.setting("meeting", "hotkey"))) { m.toggleMeeting() }
+                if m.meeting?.room != true {
+                    item(m.meeting == nil ? "Start room meeting" : "Record the room too", shortcut: "") { m.recordRoom() }
+                }
                 item(m.dictating ? "Finish dictation" : "Dictate", shortcut: "hold " + describe(m.setting("dictation", "hotkey"))) { m.dictate() }
                 if m.agentOn {
                     item("Ask whisp", shortcut: "hold " + describe(m.setting("agent", "hotkey"))) { m.agentListen() }

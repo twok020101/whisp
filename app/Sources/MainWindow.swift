@@ -185,6 +185,7 @@ struct HomeView: View {
                         .padding(.horizontal, 14).padding(.vertical, 8)
                         .background(RoundedRectangle(cornerRadius: 10).fill(Night.innerCard))
                     }
+                    if m.meeting == nil { RoomButton() }
                     Button { m.toggleMeeting() } label: {
                         Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
                     }.buttonStyle(PrimaryButton())
@@ -272,7 +273,7 @@ struct HomeView: View {
                 }
                 VStack(alignment: .leading, spacing: 6) {
                     if m.captionLines.isEmpty {
-                        Text("Listening to the call…").font(Night.font(11)).foregroundStyle(Night.bubbleText)
+                        Text(m.meeting?.room == true ? "Listening to the room…" : "Listening to the call…").font(Night.font(11)).foregroundStyle(Night.bubbleText)
                     }
                     ForEach(Array(m.captionLines.suffix(2).enumerated()), id: \.offset) { _, l in CaptionLine(line: l) }
                 }
@@ -282,6 +283,12 @@ struct HomeView: View {
                 HStack {
                     Text("\(seconds / 60) min so far").font(Night.font(10)).foregroundStyle(Night.innerMeta)
                     Spacer()
+                    if m.meeting?.room == true {
+                        Label("Room", systemImage: "person.3.fill").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                    } else {
+                        Button("Add the room") { m.recordRoom() }.buttonStyle(GhostButton())
+                            .help("People are sitting around this Mac: record them too")
+                    }
                     Button("End and write notes") { m.toggleMeeting() }.buttonStyle(DangerButton())
                 }
             }
