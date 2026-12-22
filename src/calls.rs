@@ -2,6 +2,7 @@
 //! holds the microphone; Google Meet and other calls in a browser by the browser holding it
 //! while one of its windows shows the call's page. Only window titles are looked at for that,
 //! and only while the browser uses the microphone.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the Mac lists processes
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -49,7 +50,6 @@ const SITES: &[(&str, &str)] = &[
 #[derive(Debug, PartialEq, Eq)]
 pub struct Browser {
     audio: &'static str,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub processes: &'static [&'static str],
 }
 
