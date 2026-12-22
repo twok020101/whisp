@@ -17,6 +17,7 @@ pub struct Config {
     pub llm: Llm,
     pub update: Update,
     pub agent: Agent,
+    pub sync: Sync,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates. Models
     /// without an entry here are priced from LiteLLM's list, the way `ccusage` does.
     pub prices: BTreeMap<String, Price>,
@@ -37,6 +38,17 @@ impl Default for Update {
     fn default() -> Self {
         Self { auto: "install".into(), check_hours: 24 }
     }
+}
+
+/// The same setup on your other Macs, through a folder you choose (also `whisp sync <folder>`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sync {
+    /// Folder every Mac can see (iCloud Drive, OneDrive, a git checkout). Empty: off.
+    pub folder: String,
+    /// Carry voiceprints and the words colleagues use too. Off by default: the folder then holds
+    /// numbers that can recognise people by voice.
+    pub people: bool,
 }
 
 /// The voice agent: talk to whisp and it answers aloud and does things on the Mac.
@@ -153,6 +165,11 @@ pub struct Dictation {
     /// Things Whisper keeps getting wrong, heard → written ("cube control" = "kubectl"). Applied
     /// to dictation and meeting transcripts, whole words, case ignored.
     pub replacements: BTreeMap<String, String>,
+    /// A dictionary shared by your team: a TOML file with `words` and `[replacements]`, in a
+    /// folder or repository you all have. whisp only reads it, and your own entries win.
+    pub team_file: String,
+    #[serde(skip)]
+    pub team: crate::dictionary::Team,
     /// Play a short sound when recording starts and stops.
     pub sounds: bool,
     /// Hands-free dictation (a tap of the key) finishes by itself after this many seconds of
@@ -230,8 +247,17 @@ pub struct Models {
 pub struct Llm {
     /// Where cleanup, meeting notes and catch-ups go. "auto" (default): Bedrock when this Mac has
     /// the AWS profile below, otherwise the Claude Code signed in on this Mac. "bedrock",
-    /// "claude-code" or "none" pick one. Bedrock model IDs work for Claude Code too.
+    /// "claude-code", "openai" or "none" pick one. Bedrock model IDs work for Claude Code too.
+    /// "openai" is any server that speaks OpenAI's chat completions, at `base_url`; "auto" never
+    /// picks it.
     pub provider: String,
+    /// Address of that server: `http://localhost:11434/v1` for Ollama on this Mac, or your
+    /// company's gateway, Azure, Vertex or OpenAI. Used only by `provider = "openai"`.
+    pub base_url: String,
+    /// Name of the environment variable that holds the server's key. Never the key itself.
+    pub api_key_env: String,
+    /// Or a command that prints the key (a Keychain item, `gcloud auth print-access-token`).
+    pub api_key_command: String,
     /// AWS profile from ~/.aws/config.
     pub aws_profile: String,
     /// AWS Region for bedrock-runtime. Empty uses the profile's own Region.
@@ -256,6 +282,8 @@ impl Default for Dictation {
             cleanup: true,
             words: Vec::new(),
             replacements: BTreeMap::new(),
+            team_file: String::new(),
+            team: Default::default(),
             sounds: true,
             auto_stop_seconds: 2.0,
             live_preview: true,
@@ -303,6 +331,9 @@ impl Default for Llm {
     fn default() -> Self {
         Self {
             provider: "auto".into(),
+            base_url: String::new(),
+            api_key_env: String::new(),
+            api_key_command: String::new(),
             aws_profile: "claude-code".into(),
             aws_region: String::new(),
             cleanup_model: "global.anthropic.claude-haiku-5-5".into(),
@@ -383,6 +414,7 @@ impl Config {
             screenshots_on_once(&path, &mut cfg);
             more_call_apps_once(&path, &mut cfg, &data_dir().join("call-apps-default"));
         }
+        cfg.dictation.team = crate::dictionary::Team::load(&cfg.dictation.team_file);
         Ok(cfg)
     }
 

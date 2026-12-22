@@ -116,6 +116,9 @@ struct SettingsView: View {
                 Row("Dictionary", "Names, terms and “heard → written” fixes") {
                     Button("Open Dictionary") { m.screen = .dictionary }.buttonStyle(GhostButton())
                 }
+                Row("Team dictionary", "A TOML file your team shares, read only. Your own entries win.") {
+                    CommitField(section: "dictation", key: "team_file", width: 220, placeholder: "~/team/whisp-words.toml")
+                }
             }
         }
     }
@@ -173,7 +176,7 @@ struct SettingsView: View {
                     ChoiceSetting(section: "agent", key: "brain", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code")], agent: true)
                 }
                 Row("Model", m.llmModelsError ?? "What it thinks with") {
-                    ModelChooser(current: m.agentModelID) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
                 }
                 Row("Claude Code model", "When the brain is Claude Code: haiku, sonnet, opus or a full name") {
                     CommitField(section: "agent", key: "claude_code_model", width: 160, agent: true)
@@ -251,7 +254,18 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             Group_ {
                 Row("Text model", "Who tidies dictation and writes notes") {
-                    ChoiceSetting(section: "llm", key: "provider", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code"), ("none", "Off")])
+                    ChoiceSetting(section: "llm", key: "provider", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code"), ("openai", "OpenAI-compatible"), ("none", "Off")], width: 170)
+                }
+                if (m.setting("llm", "provider") as? String) == "openai" {
+                    Row("Server address", "Ollama, LM Studio, Azure, Vertex or your company's gateway. Your text goes here.") {
+                        CommitField(section: "llm", key: "base_url", width: 240, placeholder: "http://localhost:11434/v1")
+                    }
+                    Row("Key variable", "The name of the variable that holds the key, not the key. Empty for a model on this Mac.") {
+                        CommitField(section: "llm", key: "api_key_env", width: 240, placeholder: "OPENAI_API_KEY")
+                    }
+                    Row("Or a key command", "Prints the key, for example from the Keychain") {
+                        CommitField(section: "llm", key: "api_key_command", width: 240, placeholder: "gcloud auth print-access-token")
+                    }
                 }
                 Row("Dictation cleanup", "Also catch-ups when your name comes up: pick a fast one") {
                     ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }
@@ -260,7 +274,7 @@ struct SettingsView: View {
                     ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }
                 }
                 Row("Agent", "What the agent thinks with") {
-                    ModelChooser(current: m.agentModelID) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
                 }
                 Row("Fast cleanup", "Turns the model's thinking off for cleanup where it allows") {
                     FlagSetting(section: "llm", key: "fast_cleanup", fallback: true)
@@ -344,6 +358,25 @@ struct SettingsView: View {
     }
 
     private var updates: some View {
+        VStack(alignment: .leading, spacing: 20) {
+            updateRows
+            Group_ {
+                Row("Same setup on your Macs", "A folder they all see, like iCloud Drive. Carries your dictionary and settings.") {
+                    HStack(spacing: 8) {
+                        FolderSetting(section: "sync", key: "folder")
+                        if !((m.setting("sync", "folder") as? String) ?? "").isEmpty {
+                            Button("Off") { m.set("sync", "folder", "") }.buttonStyle(GhostButton())
+                        }
+                    }
+                }
+                Row("Carry voices too", "The folder then holds voiceprints of people you named") {
+                    FlagSetting(section: "sync", key: "people", fallback: false)
+                }
+            }
+        }
+    }
+
+    private var updateRows: some View {
         Group_ {
             Row("Version", m.version.isEmpty ? "—" : m.version) { if let u = m.update { Text(u).font(Night.font(11)).foregroundStyle(Night.innerMeta) } }
             Row("Updates", "New versions come through npm") {
