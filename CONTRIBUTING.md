@@ -5,7 +5,7 @@ providers are all welcome.
 
 ## Build and test
 
-You need Rust (1.85 or later) and cmake.
+You need Rust (1.91 or later) and cmake.
 
 ```sh
 git clone https://github.com/twok020101/whisp && cd whisp

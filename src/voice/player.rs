@@ -12,35 +12,122 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 pub const RATE: u32 = chatterbox_turbo_mlx::SAMPLE_RATE;
 
-/// Samples waiting to be played, at the device's rate.
+/// Played sound kept for the echo canceller, in seconds.
+const KEEP_PLAYED_S: usize = 3;
+/// After a hold the voice picks up this many seconds before where it stopped, so the word it
+/// broke off in is heard whole.
+const REWIND_S: f32 = 0.5;
+
+/// Samples waiting to be played, at the device's rate, and what has just been played.
 #[derive(Clone, Default)]
-pub struct Queue(Arc<Mutex<VecDeque<f32>>>);
+pub struct Queue(Arc<Mutex<Sound>>);
+
+#[derive(Default)]
+struct Sound {
+    waiting: VecDeque<f32>,
+    /// Nothing comes out while true, and nothing is lost.
+    held: bool,
+    /// Volume, 0..1: moves over a few milliseconds when held and let go, so there is no click.
+    gain: f32,
+    /// Speech samples taken from `waiting` so far.
+    taken: u64,
+    /// The last of them, to rewind to.
+    tail: VecDeque<f32>,
+    /// The sentences queued, by the sample each starts at.
+    marks: VecDeque<(u64, String)>,
+    /// Everything sent to the speaker (silence too), newest last, and how much in all.
+    played: VecDeque<f32>,
+    played_total: u64,
+    rate: u32,
+}
 
 impl Queue {
+    fn sound(&self) -> std::sync::MutexGuard<'_, Sound> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn clear(&self) {
-        if let Ok(mut q) = self.0.lock() {
-            q.clear();
-        }
+        let mut s = self.sound();
+        s.waiting.clear();
+        s.tail.clear();
+        s.marks.clear();
     }
     pub fn len(&self) -> usize {
-        self.0.lock().map(|q| q.len()).unwrap_or(0)
+        self.sound().waiting.len()
     }
-    fn extend(&self, s: &[f32]) {
-        if let Ok(mut q) = self.0.lock() {
-            q.extend(s.iter().copied());
+    fn extend(&self, samples: &[f32]) {
+        self.sound().waiting.extend(samples.iter().copied());
+    }
+    /// The samples queued from here on say `text`.
+    pub fn mark(&self, text: &str) {
+        let mut s = self.sound();
+        let at = s.taken + s.waiting.len() as u64;
+        s.marks.push_back((at, text.to_owned()));
+    }
+    /// The sentence being heard now (generation runs ahead of the speaker).
+    pub fn saying(&self) -> Option<String> {
+        let s = self.sound();
+        if s.waiting.is_empty() {
+            return None;
+        }
+        s.marks.iter().take_while(|(at, _)| *at <= s.taken).last().map(|(_, t)| t.clone())
+    }
+    /// Falls silent within milliseconds, keeping what was still to be said.
+    pub fn hold(&self) {
+        self.sound().held = true;
+    }
+    /// Goes on from just before where it was held.
+    pub fn release(&self) {
+        let mut s = self.sound();
+        if std::mem::take(&mut s.held) {
+            let tail = std::mem::take(&mut s.tail);
+            s.taken -= tail.len() as u64;
+            for x in tail.into_iter().rev() {
+                s.waiting.push_front(x);
+            }
         }
     }
+    /// How much has gone to the speaker, and its rate (0 before it was ever opened).
+    pub fn played(&self) -> (u64, u32) {
+        let s = self.sound();
+        (s.played_total, s.rate)
+    }
+    /// `n` samples of what went to the speaker, from sample `from` of it. None while they have
+    /// not been played yet, or when they are too old to be kept.
+    pub fn played_from(&self, from: u64, n: usize) -> Option<Vec<f32>> {
+        let s = self.sound();
+        let oldest = s.played_total - s.played.len() as u64;
+        let start = usize::try_from(from.checked_sub(oldest)?).ok()?;
+        (start + n <= s.played.len()).then(|| s.played.range(start..start + n).copied().collect())
+    }
     fn fill(&self, out: &mut [f32], channels: usize) {
-        let mut q = match self.0.lock() {
-            Ok(q) => q,
-            Err(_) => {
-                out.fill(0.0);
-                return;
-            }
-        };
+        let mut guard = self.sound();
+        let s = &mut *guard;
+        let rate = s.rate.max(1) as usize;
+        let step = 200.0 / rate as f32;
+        let rewind = (rate as f32 * REWIND_S) as usize;
         for frame in out.chunks_mut(channels.max(1)) {
-            let s = q.pop_front().unwrap_or(0.0);
-            frame.fill(s);
+            s.gain = if s.held { (s.gain - step).max(0.0) } else { (s.gain + step).min(1.0) };
+            let mut x = 0.0;
+            if s.gain > 0.0 {
+                if let Some(v) = s.waiting.pop_front() {
+                    s.taken += 1;
+                    s.tail.push_back(v);
+                    if s.tail.len() > rewind {
+                        s.tail.pop_front();
+                    }
+                    x = v * s.gain;
+                }
+            }
+            frame.fill(x);
+            s.played.push_back(x);
+        }
+        let n = out.len() / channels.max(1);
+        s.played_total += n as u64;
+        let extra = s.played.len().saturating_sub(rate * KEEP_PLAYED_S);
+        s.played.drain(..extra);
+        // A sentence that has been said is of no more use once the next one is playing.
+        while s.marks.len() > 1 && s.marks[1].0 + rewind as u64 <= s.taken {
+            s.marks.pop_front();
         }
     }
 }
@@ -63,6 +150,7 @@ impl Player {
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let err_fn = |e| log::warn!("speaker stream error: {e}");
+        queue.sound().rate = rate;
         let q = queue.clone();
         let stream = match format {
             cpal::SampleFormat::F32 => device.build_output_stream(&config, move |data: &mut [f32], _| q.fill(data, channels), err_fn, None)?,
@@ -84,7 +172,7 @@ impl Player {
             other => bail!("unsupported speaker sample format {other:?}"),
         };
         stream.play().context("starting the speaker")?;
-        log::info!("natural voice plays on {} at {rate} Hz", device.name().unwrap_or_else(|_| "the speaker".into()));
+        log::info!("voice plays on {} at {rate} Hz", device.name().unwrap_or_else(|_| "the speaker".into()));
         Ok(Self { queue, resampler: Resampler::new(RATE, rate), _stream: stream })
     }
 
@@ -135,6 +223,51 @@ impl Resampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn play(q: &Queue, n: usize) -> Vec<f32> {
+        let mut out = vec![0.0; n * 2];
+        q.fill(&mut out, 2);
+        out.chunks(2).map(|f| f[0]).collect()
+    }
+
+    #[test]
+    fn held_speech_goes_silent_and_goes_on_from_just_before() {
+        let q = Queue::default();
+        q.sound().rate = 1_000;
+        q.mark("One.");
+        q.extend(&vec![0.5; 2_000]);
+        q.mark("Two.");
+        q.extend(&vec![0.25; 2_000]);
+        assert_eq!(play(&q, 1_000)[999], 0.5);
+        assert_eq!(q.saying().as_deref(), Some("One."));
+        q.hold();
+        let quiet = play(&q, 1_000);
+        assert!(quiet[10..].iter().all(|x| *x == 0.0), "silent at once");
+        assert!(q.len() > 2_900, "nothing is lost");
+        q.release();
+        // Half a second again, then the rest: 1.5 s of the first sentence.
+        let on = play(&q, 1_400);
+        assert!(on[10..].iter().all(|x| *x == 0.5));
+        play(&q, 200);
+        assert_eq!(q.saying().as_deref(), Some("Two."));
+        q.clear();
+        assert_eq!(q.saying(), None);
+        assert!(play(&q, 10).iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn what_was_played_can_be_read_back() {
+        let q = Queue::default();
+        q.sound().rate = 1_000;
+        q.extend(&(0..500).map(|i| i as f32).collect::<Vec<_>>());
+        q.sound().gain = 1.0;
+        play(&q, 400);
+        assert_eq!(q.played(), (400, 1_000));
+        assert_eq!(q.played_from(100, 3), Some(vec![100.0, 101.0, 102.0]));
+        assert_eq!(q.played_from(399, 2), None, "not played yet");
+        play(&q, 5_000);
+        assert_eq!(q.played_from(100, 3), None, "too old");
+    }
 
     #[test]
     fn resampling_in_chunks_matches_one_go() {
