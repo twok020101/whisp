@@ -999,7 +999,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     let audio = audio::decode_file(file)?;
     let dict = dictionary::replacements(&cfg.dictation);
     let words = dictionary::vocabulary(&dictionary::words(&cfg.dictation), &dict);
-    let opts = Options { language, words: &words, vad: true };
+    let opts = Options { language, words: &words, i_use: false, vad: true };
     let pieces = stt.transcribe(&audio, &opts)?;
     let mut t = transcript::Transcript::default();
     let lines = pieces

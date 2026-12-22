@@ -438,7 +438,7 @@ fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>
     Some(file)
 }
 
-/// People whose names are hints ahead of the apps on this Mac.
+/// People whose names are hints ahead of the rest of the apps on this Mac.
 const PEOPLE_FIRST: usize = 12;
 
 fn hear_as(
@@ -456,20 +456,20 @@ fn hear_as(
         return Ok(String::new());
     }
     let dict = &dictionary::dictation_replacements(cfg);
-    let mut words = dictionary::dictation_vocabulary(cfg);
-    if called {
-        words.insert(0, "Hey Wisp".to_owned());
-    }
     // Requests name colleagues and apps ("message Asha on Teams", "what's going on in Claude"):
-    // the people the user meets most, then what is on this Mac, are hints too.
+    // the people the user meets most, and what is on this Mac, are hints too.
     let mut people = known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 40);
     let others = people.split_off(people.len().min(PEOPLE_FIRST));
-    dictionary::add(&mut words, people, crate::profiles::MAX_HINTS);
-    dictionary::add(&mut words, crate::mac_words::get(cfg), usize::MAX);
+    let on_mac = crate::mac_words::get(cfg);
+    let mut words = if called { vec![stt::WAKE_HINT.to_owned()] } else { Vec::new() };
+    let mut own = dictionary::dictation_vocabulary(cfg);
+    dictionary::add(&mut own, people, usize::MAX);
+    dictionary::add(&mut words, dictionary::mac_words_first(own, &on_mac), usize::MAX);
     dictionary::add(&mut words, others, crate::profiles::MAX_HINTS);
-    let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
+    let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
-    let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
+    let text = dictionary::spell_names(stt::join_text(&pieces).trim(), &on_mac);
+    let text = dictionary::apply(&text, dict);
     if only_soft && trust == Trust::Proven && !text.is_empty() {
         let sure = stt::mean_confidence(&pieces);
         if sure < SOFT_SURE {
@@ -526,7 +526,7 @@ fn transcribe_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<(
     let mut words: Vec<String> = ["Yes.", "No.", "Send it.", "Go ahead.", "Cancel.", "Haan."].iter().map(|w| (*w).to_owned()).collect();
     words.extend(dictionary::dictation_vocabulary(cfg));
     let language = answer_language(&cfg.dictation.language);
-    let opts = Options { language, words: &words, vad: false };
+    let opts = Options { language, words: &words, i_use: false, vad: false };
     let pieces = stt.transcribe(audio, &opts)?;
     Ok((
         without_noise(stt::join_text(&pieces).trim()),
@@ -612,7 +612,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
                     }
                 }
                 let words = dictionary::spoken_vocabulary(cfg);
-                let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
+                let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
                 let raw = stt::join_text(&stt.transcribe(&audio, &opts)?);
                 println!("    Whisper (all audio):    \"{}\"", raw.trim());
                 let via = hear_called(cfg, &stt, &audio, Trust::Proven)?;

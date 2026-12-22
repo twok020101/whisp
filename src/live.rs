@@ -270,7 +270,7 @@ fn preview(
     language: &str,
     quieter_db: Option<f32>,
 ) {
-    let opts = Options { language, words, vad: false };
+    let opts = Options { language, words, i_use: true, vad: false };
     let mut last_len = 0usize;
     let mut speech = Pause::new(quieter_db);
     let mut read = 0usize;

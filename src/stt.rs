@@ -31,6 +31,9 @@ pub struct Options<'a> {
     pub language: &'a str,
     /// Names and terms to expect.
     pub words: &'a [String],
+    /// The speaker is dictating or asking the agent, and `words` are the things they use: Whisper
+    /// is told "I use Claude, Codex and Cursor.", which it follows far better than a glossary.
+    pub i_use: bool,
     /// Skip silence with the VAD model (meetings).
     pub vad: bool,
 }
@@ -155,11 +158,11 @@ impl Transcriber {
         params.set_suppress_blank(true);
         params.set_n_threads(threads());
         let fits = |w: &[String]| {
-            let prompt = initial_prompt(&lang, w);
+            let prompt = initial_prompt(&lang, w, opts.i_use);
             // Room for one token per byte: whisper-rs doesn't catch a list that is too short.
             loaded.ctx.tokenize(&prompt, prompt.len() + 8).map_or(true, |t| t.len() <= PROMPT_TOKENS)
         };
-        let prompt = initial_prompt(&lang, hints_that_fit(opts.words, fits));
+        let prompt = initial_prompt(&lang, hints_that_fit(opts.words, fits), opts.i_use);
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -180,6 +183,9 @@ impl Transcriber {
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
             if text.is_empty() || is_hallucination(&text) || seg.no_speech_probability() > 0.8 {
+                continue;
+            }
+            if opts.i_use && is_sentence_echo(&text, opts.words) {
                 continue;
             }
             let n = seg.n_tokens();
@@ -303,15 +309,49 @@ fn hints_that_fit(words: &[String], fits: impl Fn(&[String]) -> bool) -> &[Strin
     &words[..low]
 }
 
-/// Whisper treats the prompt as preceding text, so a short list of terms biases spelling.
-fn initial_prompt(lang: &str, words: &[String]) -> String {
+/// The agent's wake phrase as a hint, given first when a request may start with it.
+pub const WAKE_HINT: &str = "Hey Wisp";
+
+/// Whisper treats the prompt as preceding text, so the names in it bias spelling. How it is
+/// written matters: with the same names in the same order, a real "What's going on in my Claude?"
+/// came out as "cloud" after "Glossary: …" and right after "I use …".
+fn initial_prompt(lang: &str, words: &[String], i_use: bool) -> String {
     let words: Vec<&str> = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
-    let glossary = if words.is_empty() { String::new() } else { format!("Glossary: {}.", words.join(", ")) };
-    match (lang, glossary.is_empty()) {
+    let names = match words.as_slice() {
+        [] => String::new(),
+        [WAKE_HINT] if i_use => format!("{WAKE_HINT}."),
+        [WAKE_HINT, rest @ ..] if i_use => format!("{WAKE_HINT}, I use {}.", listed(rest)),
+        _ if i_use => format!("I use {}.", listed(&words)),
+        _ => format!("Glossary: {}.", words.join(", ")),
+    };
+    match (lang, names.is_empty()) {
         ("hi", true) => HINGLISH_STYLE.to_owned(),
-        ("hi", false) => format!("{HINGLISH_STYLE} {glossary}"),
-        _ => glossary,
+        ("hi", false) => format!("{HINGLISH_STYLE} {names}"),
+        _ => names,
     }
+}
+
+/// "A, B and C".
+fn listed(words: &[&str]) -> String {
+    match words {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => words.concat(),
+    }
+}
+
+/// "I use Claude, Codex, Cursor and Warp.": the prompt read back over silence. Someone who names
+/// one or two of them that way is left alone.
+fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
+    let said = plain_words(text);
+    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).collect();
+    let Some(at) = said.windows(2).position(|w| w[0] == "i" && w[1] == "use") else { return false };
+    let (before, after) = (&said[..at], &said[at + 2..]);
+    let names = after.iter().filter(|w| *w != "and").count();
+    names >= 4 && before.iter().chain(after).all(|w| w == "and" || known.contains(w))
+}
+
+fn plain_words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 /// Phrases Whisper is known to invent over silence or noise.
@@ -336,11 +376,8 @@ fn is_hallucination(text: &str) -> bool {
 /// prompt, not someone listing them. One word alone ("Kshitij?") may well be someone calling.
 /// For meetings: in a dictation or a request you may well say two of your own words.
 pub fn is_prompt_echo(text: &str, hints: &[String]) -> bool {
-    let split = |t: &str| -> Vec<String> {
-        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
-    };
-    let known: Vec<String> = hints.iter().flat_map(|h| split(h)).collect();
-    let said = split(text);
+    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).collect();
+    let said = plain_words(text);
     said.len() >= 2 && said.iter().all(|w| known.contains(w))
 }
 
@@ -364,11 +401,31 @@ mod tests {
 
     #[test]
     fn prompt_lists_words() {
-        assert_eq!(initial_prompt("en", &[]), "");
+        assert_eq!(initial_prompt("en", &[], false), "");
         assert_eq!(
-            initial_prompt("en", &["Bedrock".into(), " Kshitij ".into()]),
+            initial_prompt("en", &["Bedrock".into(), " Kshitij ".into()], false),
             "Glossary: Bedrock, Kshitij."
         );
+    }
+
+    #[test]
+    fn what_you_use_is_written_as_a_sentence() {
+        let p = |w: &[&str]| initial_prompt("en", &w.iter().map(|w| w.to_string()).collect::<Vec<_>>(), true);
+        assert_eq!(p(&[]), "");
+        assert_eq!(p(&["Claude"]), "I use Claude.");
+        assert_eq!(p(&["Claude", "Codex", "Warp"]), "I use Claude, Codex and Warp.");
+        assert_eq!(p(&["Hey Wisp", "Claude", "Warp"]), "Hey Wisp, I use Claude and Warp.");
+        assert_eq!(p(&["Hey Wisp"]), "Hey Wisp.");
+    }
+
+    #[test]
+    fn the_sentence_read_back_is_dropped() {
+        let hints: Vec<String> = ["Hey Wisp", "Claude", "Claude Code", "Codex", "Cursor"].map(String::from).to_vec();
+        assert!(is_sentence_echo("I use Claude, Claude Code, Codex and Cursor.", &hints));
+        assert!(is_sentence_echo("Hey Wisp, I use Claude, Codex, Cursor, Claude", &hints));
+        assert!(!is_sentence_echo("I use Claude and Codex.", &hints), "someone may say that");
+        assert!(!is_sentence_echo("I use Claude, Codex and Cursor for work every day.", &hints));
+        assert!(!is_sentence_echo("Open Claude.", &hints));
     }
 
     #[test]
@@ -383,8 +440,8 @@ mod tests {
 
     #[test]
     fn hindi_prompt_shows_hinglish() {
-        assert_eq!(initial_prompt("hi", &[]), HINGLISH_STYLE);
-        let p = initial_prompt("hi", &["Bedrock".into()]);
+        assert_eq!(initial_prompt("hi", &[], false), HINGLISH_STYLE);
+        let p = initial_prompt("hi", &["Bedrock".into()], false);
         assert!(p.starts_with(HINGLISH_STYLE) && p.ends_with("Glossary: Bedrock."));
         assert!(is_hallucination(HINGLISH_STYLE), "its own prompt read back");
     }

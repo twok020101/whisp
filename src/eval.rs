@@ -53,7 +53,7 @@ fn a_colleague_behind_you() {
     let them = decode_file(&dir.join("them.wav")).unwrap();
     let stt = engine();
     let words: Vec<String> = Vec::new();
-    let opts = Options { language: "en", words: &words, vad: false };
+    let opts = Options { language: "en", words: &words, i_use: false, vad: false };
 
     println!("\nYou alone:\n  {}", say(&stt, &me, &opts));
     println!("The colleague alone:\n  {}", say(&stt, &them, &opts));
@@ -88,7 +88,7 @@ fn a_muted_call() {
     for (what, audio) in [("silence", vec![0.0f32; 30 * RATE]), ("comfort noise", hiss)] {
         println!("\n30 s of {what} from a muted Teams call:");
         for vad in [false, true] {
-            let opts = Options { language: "en", words: &old_words, vad };
+            let opts = Options { language: "en", words: &old_words, i_use: false, vad };
             let heard = say(&stt, &audio, &opts);
             let alert = mention::find(&heard, &names).is_some();
             println!("  before (vad {vad}): {heard}{}", if alert { "   <- name alert" } else { "" });
@@ -97,7 +97,7 @@ fn a_muted_call() {
         let after = if keep.is_empty() {
             "(skipped: nothing audible)".to_owned()
         } else {
-            say(&stt, &focus::join(&audio, &keep), &Options { language: "en", words: &new_words, vad: true })
+            say(&stt, &focus::join(&audio, &keep), &Options { language: "en", words: &new_words, i_use: false, vad: true })
         };
         println!("  after: {after}");
     }
@@ -266,17 +266,16 @@ fn whose_voice_is_it() {
 fn names_on_this_mac() {
     let cfg = Config::load(None).unwrap_or_default();
     let base = crate::dictionary::dictation_vocabulary(&cfg);
-    let mut words = base.clone();
     let found = crate::mac_words::look(&cfg.agent.project_roots);
     println!("names: {}", found.join(", "));
-    crate::dictionary::add(&mut words, found, usize::MAX);
+    let words = crate::dictionary::mac_words_first(base.clone(), &found);
     let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("set WHISP_EVAL_DIR")).join("names");
     let mut clips: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
     clips.sort();
     let stt = engine();
     for clip in clips {
         let audio = decode_file(&clip).unwrap();
-        let hear = |words: &[String]| say(&stt, &audio, &Options { language: "en", words, vad: false });
+        let hear = |words: &[String]| crate::dictionary::spell_names(&say(&stt, &audio, &Options { language: "en", words, i_use: true, vad: false }), &found);
         println!("{}\t{}\t{}", clip.file_stem().unwrap().to_string_lossy(), hear(&base), hear(&words));
     }
     stt.unload();

@@ -76,12 +76,67 @@ pub fn dictation_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
     vocabulary(&words, &replacements(&cfg.dictation))
 }
 
-/// `dictation_vocabulary`, then the names of the apps, tools and projects on this Mac
+/// `dictation_vocabulary` with the names of the apps, tools and projects on this Mac
 /// (`mac_words`), which Whisper is often too old to know.
 pub fn spoken_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
-    let mut words = dictation_vocabulary(cfg);
-    add(&mut words, crate::mac_words::get(cfg), usize::MAX);
+    mac_words_first(dictation_vocabulary(cfg), &crate::mac_words::get(cfg))
+}
+
+/// How many names from this Mac come before your own words.
+const FIRST_ON_MAC: usize = 10;
+
+/// The likeliest names on this Mac, your words, then the rest of the names. Whisper follows the
+/// first names of a long list most: with a few words ahead of it, "Claude" came out as "cloud".
+pub fn mac_words_first(own: Vec<String>, on_mac: &[String]) -> Vec<String> {
+    let (first, rest) = on_mac.split_at(on_mac.len().min(FIRST_ON_MAC));
+    let mut words = Vec::new();
+    add(&mut words, first.iter().cloned().chain(own).chain(rest.iter().cloned()), usize::MAX);
     words
+}
+
+/// Writes a name on this Mac the way it is spelled when Whisper got its sound but not its
+/// letters: "Claud" → "Claude", "Ghosty" → "Ghostty". Only for names of five letters or more
+/// that sound the same, so "cloud" stays "cloud".
+pub fn spell_names(text: &str, names: &[String]) -> String {
+    let names: Vec<(String, &str)> = names
+        .iter()
+        .filter(|n| n.chars().count() >= 5 && n.chars().all(char::is_alphabetic))
+        .map(|n| (sound(n, true), n.as_str()))
+        .collect();
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(char::is_alphanumeric) {
+        let end = rest[start..].find(|c: char| !c.is_alphanumeric()).map_or(rest.len(), |n| start + n);
+        let word = &rest[start..end];
+        // A silent e is only added to a word written as a name: "breath" is not the app Breathe.
+        let as_name = word.starts_with(char::is_uppercase);
+        let known = names.iter().any(|(_, n)| n.eq_ignore_ascii_case(word));
+        let same = |(s, n): &&(String, &str)| *s == sound(word, true) && (as_name || sound(n, false) == sound(word, false));
+        out.push_str(&rest[..start]);
+        match names.iter().find(same) {
+            Some((_, name)) if !known && word.chars().count() >= 5 => out.push_str(name),
+            _ => out.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+/// How a name sounds, near enough: double letters once, a last "y", "ie" or "ey" as "i", and
+/// with `silent_e` no last "e".
+fn sound(word: &str, silent_e: bool) -> String {
+    let mut s: Vec<char> = word.to_lowercase().chars().collect();
+    s.dedup();
+    let mut s: String = s.into_iter().collect();
+    for end in ["ie", "ey", "y"] {
+        if let Some(stem) = s.strip_suffix(end) {
+            return format!("{stem}i");
+        }
+    }
+    if silent_e && s.ends_with('e') {
+        s.pop();
+    }
+    s
 }
 
 /// Adds the hints not there yet (case ignored), up to `max` in all.
@@ -200,6 +255,29 @@ mod tests {
         let dict = dictation_replacements(&cfg);
         assert_eq!(apply("Hello, this is Shitij speaking", &dict), "Hello, this is Kshitij speaking");
         assert_eq!(dict.len(), 1, "the name itself is not a replacement");
+    }
+
+    #[test]
+    fn names_on_this_mac_get_their_spelling() {
+        let names = ["Claude", "Claude Code", "Ghostty", "Breathe", "Warp"].map(String::from);
+        let s = |t: &str| spell_names(t, &names);
+        assert_eq!(s("Hey Wisp, what's going on in my Claud?"), "Hey Wisp, what's going on in my Claude?");
+        assert_eq!(s("Claud's answer"), "Claude's answer");
+        assert_eq!(s("Open Ghosty."), "Open Ghostty.");
+        assert_eq!(s("open ghostie, please"), "open Ghostty, please");
+        for same in ["How much do cloud servers cost?", "claude and Claude Code", "take a breath", "it was ghostly", "Warpe", "क्या हाल है", ""] {
+            assert_eq!(s(same), same);
+        }
+        assert_eq!(spell_names("Claud", &[]), "Claud");
+    }
+
+    #[test]
+    fn the_likeliest_names_on_the_mac_lead() {
+        let mac: Vec<String> = (0..12).map(|i| format!("App{i}")).collect();
+        let words = mac_words_first(vec!["Asha".into(), "app3".into()], &mac);
+        assert_eq!(words[..10], mac[..10]);
+        assert_eq!(words[10..], ["Asha", "App10", "App11"]);
+        assert_eq!(mac_words_first(vec!["Asha".into()], &[]), ["Asha"]);
     }
 
     #[test]
