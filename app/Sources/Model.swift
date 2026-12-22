@@ -23,6 +23,8 @@ struct OverlayState: Equatable {
     }
 
     var isAgent: Bool { ["thinking", "acting", "speaking", "asking"].contains(phase) }
+    /// The agent's, also while it listens in the same pill as dictation: its button stops the agent.
+    var fromAgent: Bool { isAgent || title == "whisp" }
 }
 
 struct MeetingInfo: Codable, Identifiable, Hashable {

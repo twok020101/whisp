@@ -2,12 +2,13 @@
 //!
 //! The voice is the natural one (Chatterbox Turbo, see `crate::voice`) on Apple silicon once it
 //! is downloaded, else macOS's own (`say`). Either can be cut off the instant the user starts
-//! talking. Each sentence starts as soon as it is complete, so the first words are heard while
+//! talking, or held mid-word while whisp works out who is talking (`cutin.rs`) and let go again
+//! when it was nothing. Each sentence starts as soon as it is complete, so the first words are heard while
 //! the rest is still being written, and the natural voice starts within a sentence as it is made.
 
 use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -119,6 +120,16 @@ pub fn speakable(text: &str) -> String {
     joined.trim_start_matches(['-', '•', ' ']).trim().to_owned()
 }
 
+/// Who is keeping the voice quiet. Each lets go of its own hold; the voice goes on when both have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Hold {
+    /// Someone may be talking over it: being checked.
+    Checking = 1,
+    /// The user has the floor: they are being listened to.
+    Listening = 2,
+}
+
 /// Says sentences in order on a background thread. `stop` cuts it off mid-word.
 pub struct Speaker {
     inner: Arc<Inner>,
@@ -138,7 +149,11 @@ struct Inner {
     current: Mutex<String>,
     /// Use the natural voice when it is ready.
     natural: bool,
-    /// The natural voice's samples waiting for the speaker (emptied by `stop`).
+    /// The holds in force (`Hold` bits); the voice is silent unless 0.
+    holds: AtomicU8,
+    /// The macOS voice was cut off by a hold: that sentence is said again afterwards.
+    again: AtomicBool,
+    /// The voice's samples waiting for the speaker (emptied by `stop`).
     audio: crate::voice::player::Queue,
     /// Unload the natural voice after this long without speaking.
     idle: Duration,
@@ -174,6 +189,8 @@ impl Speaker {
             quit: AtomicBool::new(false),
             current: Mutex::new(String::new()),
             natural,
+            holds: AtomicU8::new(0),
+            again: AtomicBool::new(false),
             audio: Default::default(),
             idle,
         });
@@ -214,8 +231,42 @@ impl Speaker {
         self.inner.speaking.load(Ordering::SeqCst)
     }
 
+    /// Falls silent at once but forgets nothing: `release` goes on from the same place.
+    pub fn hold(&self, who: Hold) {
+        if self.inner.holds.fetch_or(who as u8, Ordering::SeqCst) != 0 {
+            return;
+        }
+        self.inner.audio.hold();
+        if let Ok(mut c) = self.inner.child.lock() {
+            if let Some(child) = c.as_mut() {
+                self.inner.again.store(true, Ordering::SeqCst);
+                let _ = child.kill();
+            }
+        }
+    }
+
+    /// Lets go of one hold.
+    pub fn release(&self, who: Hold) {
+        let before = self.inner.holds.fetch_and(!(who as u8), Ordering::SeqCst);
+        if before != 0 && before & !(who as u8) == 0 {
+            self.inner.audio.release();
+        }
+    }
+
+    pub fn held(&self, who: Hold) -> bool {
+        self.inner.holds.load(Ordering::SeqCst) & who as u8 != 0
+    }
+
+    /// The sound going to the speaker, for taking it out of what the microphone hears.
+    pub fn audio(&self) -> crate::voice::player::Queue {
+        self.inner.audio.clone()
+    }
+
     /// The sentence being said right now (empty when silent).
     pub fn saying(&self) -> String {
+        if let Some(s) = self.inner.audio.saying() {
+            return s;
+        }
         self.inner.current.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
@@ -277,8 +328,8 @@ impl Inner {
             if let Ok(mut c) = self.current.lock() {
                 c.clone_from(&next);
             }
+            let go_on = || self.epoch.load(Ordering::SeqCst) == epoch && !self.quit.load(Ordering::SeqCst);
             if self.natural {
-                let go_on = || self.epoch.load(Ordering::SeqCst) == epoch && !self.quit.load(Ordering::SeqCst);
                 match natural.speak(&next, &go_on) {
                     Ok(true) => {
                         if !go_on() {
@@ -293,6 +344,28 @@ impl Inner {
                     continue;
                 }
             }
+            match rendered(&voice, self.rate, &next) {
+                Some(samples) if go_on() => match natural.play(&next, &samples) {
+                    Ok(()) => {
+                        if !go_on() {
+                            self.audio.clear();
+                        }
+                        continue;
+                    }
+                    Err(e) => log::warn!("speaker: {e:#}"),
+                },
+                Some(_) => continue,
+                None => {}
+            }
+            // The macOS voice speaking for itself: it can be stopped, but its sound can't be
+            // told from the user's on speakers.
+            while self.holds.load(Ordering::SeqCst) != 0 && go_on() {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !go_on() {
+                continue;
+            }
+            self.again.store(false, Ordering::SeqCst);
             match voice_command(&voice, self.rate, &next) {
                 Some(mut cmd) => match cmd.spawn() {
                     Ok(child) => {
@@ -327,6 +400,11 @@ impl Inner {
                     Err(e) => log::warn!("voice: {e}"),
                 },
                 None => log::info!("(would say) {next}"),
+            }
+            if self.again.swap(false, Ordering::SeqCst) && go_on() {
+                if let Ok(mut q) = self.queue.lock() {
+                    q.push_front(next);
+                }
             }
             if let Ok(mut c) = self.current.lock() {
                 c.clear();
@@ -369,7 +447,39 @@ pub fn best_voice(list: &str) -> Option<String> {
     best.map(|(_, name)| name)
 }
 
-/// The command that says one sentence, where the system has a voice.
+/// A sentence in the macOS voice as 24 kHz samples, so it plays through whisp's own speaker.
+/// None when the voice won't write to a file (some Siri voices don't).
+fn rendered(voice: &str, rate: u32, sentence: &str) -> Option<Vec<f32>> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let file = std::env::temp_dir().join(format!("whisp-say-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let mut cmd = voice_command(voice, rate, "")?;
+    cmd.args(["--file-format=WAVE", "--data-format=LEI16@24000", "-o"]).arg(&file).args(["--", sentence]);
+    let ok = cmd.status().is_ok_and(|s| s.success());
+    let samples = ok.then(|| std::fs::read(&file).ok()).flatten().map(|b| wav_samples(&b)).filter(|s| s.iter().any(|x| x.abs() > 1e-4));
+    let _ = std::fs::remove_file(&file);
+    if samples.is_none() {
+        log::debug!("the macOS voice gave no sound file; it speaks for itself");
+    }
+    samples
+}
+
+/// The samples of a 16-bit mono WAV file (empty when it isn't one).
+fn wav_samples(bytes: &[u8]) -> Vec<f32> {
+    let mut at = 12;
+    while let Some(head) = bytes.get(at..at + 8) {
+        let size = u32::from_le_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        let body = at + 8;
+        if &head[..4] == b"data" {
+            let end = body.saturating_add(size).min(bytes.len());
+            return bytes[body..end].chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / 32_768.0).collect();
+        }
+        at = body.saturating_add(size).saturating_add(size % 2);
+    }
+    Vec::new()
+}
+
+/// The command that says one sentence, where the system has a voice. With an empty sentence,
+/// the caller adds the rest.
 fn voice_command(voice: &str, rate: u32, sentence: &str) -> Option<Command> {
     if !cfg!(target_os = "macos") {
         return None;
@@ -378,7 +488,10 @@ fn voice_command(voice: &str, rate: u32, sentence: &str) -> Option<Command> {
     if !voice.is_empty() {
         cmd.args(["-v", voice]);
     }
-    cmd.args(["-r", &rate.to_string(), "--", sentence]);
+    cmd.args(["-r", &rate.to_string()]);
+    if !sentence.is_empty() {
+        cmd.args(["--", sentence]);
+    }
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     Some(cmd)
 }
@@ -436,6 +549,28 @@ Lekha               hi_IN    # नमस्ते\n";
     fn new_lines_end_a_piece() {
         let mut s = Splitter::default();
         assert_eq!(s.push("One\nTwo\n"), vec!["One", "Two"]);
+    }
+
+    #[test]
+    fn both_holds_must_be_let_go() {
+        let sp = Speaker::new("", 200);
+        sp.hold(Hold::Checking);
+        sp.hold(Hold::Listening);
+        sp.release(Hold::Checking);
+        assert!(sp.held(Hold::Listening) && !sp.held(Hold::Checking));
+        sp.release(Hold::Listening);
+        assert!(!sp.held(Hold::Listening));
+    }
+
+    #[test]
+    fn a_voice_file_is_read() {
+        let file = std::env::temp_dir().join(format!("whisp-wav-{}.wav", std::process::id()));
+        crate::audio::save_wav(&file, 24_000, &[0.0, 0.5, -0.5]).unwrap();
+        let s = wav_samples(&std::fs::read(&file).unwrap());
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(s.len(), 3);
+        assert!((s[1] - 0.5).abs() < 1e-3 && (s[2] + 0.5).abs() < 1e-3);
+        assert!(wav_samples(b"nonsense").is_empty());
     }
 
     #[test]

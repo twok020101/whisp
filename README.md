@@ -305,12 +305,14 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 
 Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
 and talk, or tap it for hands-free, or just say **"wisp"** or **"whisp"** (its small model is
-fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape stops it.
+fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape, or Stop on its card, stops it at any point.
 
 **How it talks.** It speaks only when it has something to tell you: an answer, an address, a
-failure, or a question. "Play Zara Zara" just plays it. Talk over it and it stops and listens until
-you finish: with the key, the wake word, or (with headphones, or once whisp has learnt your voice
-from a few dictations) just by talking. It keeps listening while it works: a new request waits its
+failure, or a question, and keeps it short; ask for more if you want it. "Play Zara Zara" just plays it.
+Talk over it, as you would with a person: it goes quiet at once, listens until you finish, and takes what
+you said as a correction or the next thing you want. No key or wake word needed, on the Mac's speakers or on
+headphones. A cough, an "mm-hmm" or (once whisp has learnt your voice from a few dictations) a colleague
+only makes it pause for a moment. It keeps listening while it works: a new request waits its
 turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. The first time it
 is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
 together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &

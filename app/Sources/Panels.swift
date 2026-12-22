@@ -91,7 +91,7 @@ struct PillView: View {
 
     private var pill: some View {
         HStack(spacing: 12) {
-            Button { m.dictate() } label: {
+            Button { m.overlay.fromAgent ? m.agentStop() : m.dictate() } label: {
                 Mark(size: 13)
                     .frame(width: 32, height: 32)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Night.page))
@@ -110,7 +110,7 @@ struct PillView: View {
         switch o.phase {
         case "listening":
             if o.text.isEmpty {
-                Text(o.handsFree ? "Listening… tap to finish" : "Listening…").font(Night.font(13)).foregroundStyle(Night.pillIdle)
+                Text(o.handsFree && !o.fromAgent ? "Listening… tap to finish" : "Listening…").font(Night.font(13)).foregroundStyle(Night.pillIdle)
             } else {
                 Text(tail(o.text)).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
             }
@@ -118,13 +118,16 @@ struct PillView: View {
             if let left = o.autoStopIn {
                 Text("\(Int(left.rounded(.up)))").font(Night.font(11).monospacedDigit()).foregroundStyle(Night.innerMeta)
             }
-            if o.handsFree {
+            if o.fromAgent {
+                stopAgent
+            } else if o.handsFree {
                 Button("Done") { m.dictate() }.buttonStyle(PrimaryButton())
             }
         case "transcribing", "cleaning":
             ProgressView().controlSize(.small).tint(Night.pillIdle)
             Text(o.text.isEmpty ? (o.phase == "cleaning" ? "Tidying…" : "Writing…") : tail(o.text))
                 .font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
+            if o.fromAgent { stopAgent }
         case "done":
             Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Night.ready)
                 .frame(width: 16, height: 16).background(Circle().fill(Night.ready.opacity(0.15)))
@@ -138,6 +141,10 @@ struct PillView: View {
         default:
             Text(o.text).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
         }
+    }
+
+    private var stopAgent: some View {
+        Button("Stop") { m.agentStop() }.buttonStyle(PrimaryButton())
     }
 
     private var agentCard: some View {
@@ -158,7 +165,7 @@ struct PillView: View {
             HStack {
                 Text(o.phase == "asking" ? "Say yes or no" : "Say “stop” or press Esc").font(Night.font(10)).foregroundStyle(Night.innerMeta)
                 Spacer()
-                Button("Stop") { m.agentStop() }.buttonStyle(PrimaryButton())
+                stopAgent
             }
         }
         .padding(16)

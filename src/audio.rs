@@ -161,12 +161,6 @@ pub fn is_built_in(name: &str) -> bool {
     false
 }
 
-/// Whether sound goes to headphones (so the microphone does not hear whisp talking).
-pub fn output_is_headphones() -> bool {
-    let Some(device) = cpal::default_host().default_output_device() else { return false };
-    is_headset(&device.name().unwrap_or_default())
-}
-
 /// Whether an audio device is worn on the head, by its name.
 pub fn is_headset(name: &str) -> bool {
     let name = name.to_lowercase();

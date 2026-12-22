@@ -5,8 +5,8 @@
 //! macOS voice. The model is fetched on first use and kept in `data_dir()/voice`.
 
 pub mod metallib;
-// Used only where the voice runs (Apple silicon); tested everywhere.
-#[cfg_attr(not(all(target_os = "macos", target_arch = "aarch64")), allow(dead_code))]
+// Used only where there is a voice (macOS); tested everywhere.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod player;
 
 use chatterbox_turbo_mlx as chatterbox;
@@ -175,6 +175,8 @@ pub fn use_metallib() {
 /// speaks (MLX objects stay on one thread), and unloaded after `idle` without speaking.
 pub struct Voice {
     queue: player::Queue,
+    player: Option<player::Player>,
+    last_sound: Option<std::time::Instant>,
     idle: std::time::Duration,
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     state: State,
@@ -184,12 +186,10 @@ pub struct Voice {
 #[derive(Default)]
 struct State {
     engine: Option<Engine>,
-    player: Option<player::Player>,
     /// Loading failed once this run: don't keep trying.
     broken: bool,
     seed: u64,
     last_spoke: Option<std::time::Instant>,
-    last_sound: Option<std::time::Instant>,
 }
 
 /// The speaker is closed after this long without sound, so whisp holds no audio device while
@@ -200,10 +200,30 @@ impl Voice {
     pub fn new(queue: player::Queue, idle: std::time::Duration) -> Self {
         Self {
             queue,
+            player: None,
+            last_sound: None,
             idle,
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             state: State::default(),
         }
+    }
+
+    /// The speaker, opened if it isn't.
+    fn player(&mut self) -> anyhow::Result<&mut player::Player> {
+        if self.player.is_none() {
+            self.player = Some(player::Player::open(self.queue.clone())?);
+        }
+        self.player.as_mut().ok_or_else(|| anyhow::anyhow!("no speaker"))
+    }
+
+    /// Plays speech made elsewhere (the macOS voice, 24 kHz) through the same speaker, so it
+    /// can be held, and told apart from the user's voice, like the natural one.
+    pub fn play(&mut self, text: &str, samples: &[f32]) -> anyhow::Result<()> {
+        self.player()?;
+        self.queue.mark(text);
+        self.player()?.push(samples);
+        self.last_sound = Some(std::time::Instant::now());
+        Ok(())
     }
 
     /// Says `text`. Ok(false) when the natural voice can't speak (not downloaded yet, not
@@ -234,10 +254,11 @@ impl Voice {
                 }
             }
         }
-        if st.player.is_none() {
-            st.player = Some(player::Player::open(self.queue.clone())?);
+        if self.player.is_none() {
+            self.player = Some(player::Player::open(self.queue.clone())?);
         }
-        let (Some(engine), Some(player)) = (st.engine.as_ref(), st.player.as_mut()) else { return Ok(false) };
+        let (Some(engine), Some(player)) = (st.engine.as_ref(), self.player.as_mut()) else { return Ok(false) };
+        self.queue.mark(text);
         st.seed = st.seed.wrapping_add(1);
         let queue = &self.queue;
         let t = std::time::Instant::now();
@@ -259,7 +280,7 @@ impl Voice {
         }
         let now = std::time::Instant::now();
         st.last_spoke = Some(now);
-        st.last_sound = Some(now);
+        self.last_sound = Some(now);
         Ok(true)
     }
 
@@ -275,21 +296,21 @@ impl Voice {
 
     /// Called now and then while quiet: closes the speaker and unloads the model when idle.
     pub fn tidy(&mut self) {
+        if self.queue.len() > 0 {
+            self.last_sound = Some(std::time::Instant::now());
+            return;
+        }
+        if self.player.is_some() && self.last_sound.is_none_or(|t| t.elapsed() > CLOSE_SPEAKER_AFTER) {
+            self.player = None;
+        }
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
             let st = &mut self.state;
-            if self.queue.len() > 0 {
-                st.last_sound = Some(std::time::Instant::now());
-                return;
-            }
-            if st.player.is_some() && st.last_sound.is_none_or(|t| t.elapsed() > CLOSE_SPEAKER_AFTER) {
-                st.player = None;
-            }
             if st.engine.is_some() && st.last_spoke.is_none_or(|t| t.elapsed() > self.idle) {
                 st.engine = None;
                 log::info!("natural voice unloaded after {} idle minutes", self.idle.as_secs() / 60);
             }
         }
-        let _ = (CLOSE_SPEAKER_AFTER, self.idle);
+        let _ = self.idle;
     }
 }
