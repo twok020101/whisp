@@ -117,7 +117,7 @@ impl App {
             item("Switch", "◆", "Name alerts", on(m.alert_on_name), "", Cmd::Toggle(Act::Alerts)),
             item("Switch", "❝", "Live captions in calls", on(m.captions), "", Cmd::Toggle(Act::Captions)),
             item("Switch", "◉", "Tell voices apart", on(m.speakers), "", Cmd::Toggle(Act::Speakers)),
-            item("Switch", "◎", "Record Teams calls automatically", on(m.auto_record), "", Cmd::Toggle(Act::AutoRecord)),
+            item("Switch", "◎", "Record calls automatically", on(m.auto_record), "", Cmd::Toggle(Act::AutoRecord)),
             item("Switch", "⌁", "Dictation language", super::settings::lang_name(&d.language), "", Cmd::Toggle(Act::DictLang)),
             item("Switch", "⌁", "Meeting language", super::settings::lang_name(&m.language), "", Cmd::Toggle(Act::MeetLang)),
             item("whisp", "?", "Keyboard shortcuts", "every key on every screen", "?", Cmd::Help),

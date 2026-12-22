@@ -1797,11 +1797,12 @@ impl Session {
         self.ticks += 1;
         let idle = self.recording.is_none() && self.working.is_none() && !self.speaker.speaking();
         if self.ticks % 3 == 0 {
-            let call = platform::call_state(&self.cfg.meeting.apps).ok().filter(|s| s.in_call);
+            let state = platform::call_state(&self.cfg.meeting.apps).unwrap_or_default();
+            let call = state.on_call();
             let now = match call {
                 None => Call::None,
                 // Teams says whether you are muted; other apps are taken as listening.
-                Some(state) if state.bundle_ids.iter().any(|b| b.to_lowercase().contains("teams")) => {
+                Some(app) if app.is_teams() => {
                     let me = platform::teams_tiles().and_then(|tiles| tiles.iter().filter_map(|t| crate::roster::parse_tile(t)).find(|p| p.me));
                     if me.is_some_and(|p| p.muted) {
                         Call::Muted

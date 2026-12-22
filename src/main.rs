@@ -6,6 +6,7 @@ mod app;
 mod attach;
 mod audio;
 mod background;
+mod calls;
 mod config;
 mod diarize;
 mod dictionary;
@@ -88,7 +89,7 @@ enum VoiceAction {
 enum Command {
     /// The terminal UI: status, model picker, notes and stats (the default in a terminal).
     Ui,
-    /// Dictation and meeting shortcuts plus automatic recording of Teams calls, without the UI.
+    /// Dictation and meeting shortcuts plus automatic recording of calls, without the UI.
     Run {
         /// Don't record calls; dictation only.
         #[arg(long)]
@@ -98,7 +99,7 @@ enum Command {
         #[arg(long)]
         serve: bool,
     },
-    /// Record a meeting now, until Ctrl+C. Captures Teams audio when Teams is running.
+    /// Record a meeting now, until Ctrl+C. Captures the call's audio when a calling app is in use.
     Meeting {
         /// Title for the note.
         title: Vec<String>,
@@ -126,7 +127,7 @@ enum Command {
         #[arg(long)]
         days: Option<i64>,
     },
-    /// Show what Teams is doing right now (call or not, which processes).
+    /// Show what the calling apps are doing right now (call or not, which processes).
     Calls,
     /// Dump what the Teams window shows to Accessibility, to find captions and speaker names.
     ProbeTeams {
@@ -498,8 +499,11 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Calls => {
             let state = platform::call_state(&cfg.meeting.apps)?;
-            println!("in call: {}", state.in_call);
-            println!("apps: {}", if state.bundle_ids.is_empty() { "none using audio".into() } else { state.bundle_ids.join(", ") });
+            println!("in call: {}", state.on_call().map_or("no", |a| a.app.as_str()));
+            for a in &state.apps {
+                println!("  {}: microphone {}, sound {}", a.app, if a.mic { "on" } else { "off" }, if a.sound { "on" } else { "off" });
+            }
+            println!("processes: {}", if state.bundle_ids.is_empty() { "none using audio".into() } else { state.bundle_ids.join(", ") });
             println!("pids: {:?}", state.pids);
             Ok(())
         }
@@ -581,9 +585,9 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Meeting { title } => {
             let title = if title.is_empty() { format!("Meeting {}", chrono::Local::now().format("%H:%M")) } else { title.join(" ") };
             let (stt, llm) = engines(&cfg)?;
-            let objects = platform::call_state(&cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
+            let source = platform::call_state(&cfg.meeting.apps).map(|s| s.source()).unwrap_or_default();
             let quit = ctrl_c()?;
-            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, objects)?;
+            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, source)?;
             println!("  Ctrl+C to stop");
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
@@ -674,7 +678,7 @@ struct Started {
     keys: std::sync::mpsc::Sender<platform::KeyEvent>,
 }
 
-/// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
+/// Starts the shortcuts (dictation, meeting) and, if wanted, the call watcher on their own threads.
 fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
     if !cfg.models.whisper_path().exists() {
         anyhow::bail!("speech model missing. Run `whisp models pull` first.");
@@ -766,7 +770,7 @@ fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
         describe(shortcut::Action::Dictation),
         describe(shortcut::Action::Meeting),
         if switch.on() { format!(" · agent {}", describe(shortcut::Action::Agent)) } else { String::new() },
-        if meetings && cfg.meeting.auto_record { " · Teams calls are recorded automatically" } else { "" }
+        if meetings && cfg.meeting.auto_record { " · calls are recorded automatically" } else { "" }
     );
     Ok(Started { stt, llm, quit, shortcuts, manual, agent: switch, keys })
 }
@@ -957,7 +961,7 @@ fn doctor(cfg: &Config) -> Result<()> {
         println!("{} model   {}", ok(p.exists()), p.display());
     }
     match platform::call_state(&cfg.meeting.apps) {
-        Ok(s) => println!("✓ call detection works (Teams in a call: {})", s.in_call),
+        Ok(s) => println!("✓ call detection works (in a call: {})", s.on_call().map_or("no", |a| a.app.as_str())),
         Err(e) => println!("✗ call detection: {e:#}"),
     }
     match llm::from_config(&cfg.llm, runtime()) {

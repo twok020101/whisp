@@ -179,9 +179,10 @@ pub struct Meeting {
     /// Shortcut that starts and stops a meeting recording from any app, such as "ctrl+option+m".
     /// "" turns it off. Also set in the UI's Shortcuts tab.
     pub hotkey: String,
-    /// Start recording on its own when Teams starts using the microphone.
+    /// Start recording on its own when a call starts in one of `apps`.
     pub auto_record: bool,
-    /// Bundle ID prefixes of the calling apps to watch.
+    /// The calling apps to watch, by the start of their bundle ID, and sites for calls in a
+    /// browser (meet.google.com, web.whatsapp.com, teams.microsoft.com).
     pub apps: Vec<String>,
     /// Your name in transcripts (the microphone track).
     pub my_name: String,
@@ -270,7 +271,7 @@ impl Default for Meeting {
         Self {
             hotkey: "ctrl+option+m".into(),
             auto_record: true,
-            apps: vec!["com.microsoft.teams".into()],
+            apps: crate::calls::DEFAULT_APPS.iter().map(|a| (*a).to_owned()).collect(),
             my_name: "Me".into(),
             language: "auto".into(),
             chunk_seconds: 15,
@@ -380,6 +381,7 @@ impl Config {
         let mut cfg: Self = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
         if own {
             screenshots_on_once(&path, &mut cfg);
+            more_call_apps_once(&path, &mut cfg, &data_dir().join("call-apps-default"));
         }
         Ok(cfg)
     }
@@ -418,6 +420,27 @@ fn screenshots_on_once(path: &Path, cfg: &mut Config) {
                 return;
             }
         }
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, "1\n");
+}
+
+/// whisp watched only Teams at first, and config files written then spell that out. Such a list
+/// gets the other calling apps once; a list the user changed, then or later, is left alone.
+fn more_call_apps_once(path: &Path, cfg: &mut Config, marker: &Path) {
+    if marker.exists() {
+        return;
+    }
+    if cfg.meeting.apps == ["com.microsoft.teams"] {
+        let apps: toml_edit::Array = crate::calls::DEFAULT_APPS.iter().copied().collect();
+        if let Err(e) = save_setting_item(Some(path), "meeting", "apps", toml_edit::value(apps)) {
+            log::warn!("could not add the other calling apps: {e:#}");
+            return;
+        }
+        cfg.meeting.apps = Meeting::default().apps;
+        log::info!("calls in Zoom, Google Meet, WhatsApp, Slack and Webex are recorded too (Settings → Meetings)");
     }
     if let Some(dir) = marker.parent() {
         let _ = std::fs::create_dir_all(dir);
@@ -476,6 +499,26 @@ mod tests {
         assert_eq!(c.meeting.my_name, "Kshitij");
         assert_eq!(c.meeting.chunk_seconds, 15);
         assert!(c.dictation.cleanup);
+    }
+
+    #[test]
+    fn a_teams_only_list_gets_the_other_apps_once() {
+        let dir = std::env::temp_dir().join(format!("whisp-cfg-apps-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, marker) = (dir.join("config.toml"), dir.join("marker"));
+        let load = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            let mut c = Config::load(Some(&p)).unwrap();
+            more_call_apps_once(&p, &mut c, &marker);
+            assert_eq!(Config::load(Some(&p)).unwrap().meeting.apps, c.meeting.apps, "saved as used");
+            c.meeting.apps
+        };
+        let teams = "[meeting]\napps = [\"com.microsoft.teams\"]\n";
+        assert_eq!(load(teams), Meeting::default().apps);
+        assert_eq!(load(teams), ["com.microsoft.teams"], "put back to Teams only: stays");
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(load("[meeting]\napps = [\"us.zoom.xos\"]\n"), ["us.zoom.xos"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

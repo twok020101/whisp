@@ -22,7 +22,8 @@ use crate::stt::{self, Options, Piece, Transcriber};
 use crate::diarize::{Diarizer, TrackFile};
 use crate::voices::{self, Voices};
 use crate::profiles::Profiles;
-use crate::watch::{CallWatch, Step};
+use crate::calls::{Source, TEAMS};
+use crate::watch::{Action, Watches};
 use crate::roster::{self, Basis, Timeline};
 use crate::{mention, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
@@ -35,21 +36,21 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts recording. `app_objects` are the calling app's CoreAudio process objects; empty
-    /// records the microphone only.
+    /// Starts recording. `source` is the call to capture; without one, only the microphone is
+    /// recorded.
     pub fn start(
         cfg: Arc<Config>,
         stt: Arc<Transcriber>,
         llm: Arc<dyn Provider>,
         title: String,
-        app_objects: Vec<u32>,
+        source: Source,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let retap = Arc::new(Mutex::new(None));
         let (s, r) = (stop.clone(), retap.clone());
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let thread = std::thread::Builder::new().name("whisp-meeting".into()).spawn(move || {
-            record(cfg, stt, llm, title, app_objects, s, r, ready_tx)
+            record(cfg, stt, llm, title, source, s, r, ready_tx)
         })?;
         ready_rx.recv().context("meeting recorder ended before starting")??;
         Ok(Self { stop, retap, thread: Some(thread) })
@@ -110,7 +111,7 @@ fn record(
     stt: Arc<Transcriber>,
     llm: Arc<dyn Provider>,
     title: String,
-    app_objects: Vec<u32>,
+    source: Source,
     stop: Arc<AtomicBool>,
     retap: Arc<Mutex<Option<Vec<u32>>>>,
     ready: std::sync::mpsc::Sender<Result<()>>,
@@ -123,7 +124,7 @@ fn record(
             anyhow::bail!(msg);
         }
     };
-    let mut tracks = Tracks { mic, app: open_app_tap(&app_objects) };
+    let mut tracks = Tracks { mic, app: open_app_tap(&source.objects) };
     let _ = ready.send(Ok(()));
 
     let started_wall = chrono::Local::now();
@@ -199,7 +200,7 @@ fn record(
         let mut next_preview = Instant::now() + PREVIEW_EVERY;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
-            people.on_call(tracks.app.is_some());
+            people.on_call(source.teams && tracks.app.is_some());
             if !captions.on {
                 continue;
             }
@@ -841,9 +842,9 @@ impl Manual {
         if status::snapshot().meeting.is_some() {
             anyhow::bail!("a call is already being recorded");
         }
-        let objects = platform::call_state(&self.cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
+        let source = platform::call_state(&self.cfg.meeting.apps).map(|s| s.source()).unwrap_or_default();
         let title = format!("Meeting {}", chrono::Local::now().format("%H:%M"));
-        let s = Session::start(crate::config::live_or(&self.cfg), self.stt.clone(), self.llm.clone(), title.clone(), objects)?;
+        let s = Session::start(crate::config::live_or(&self.cfg), self.stt.clone(), self.llm.clone(), title.clone(), source)?;
         *slot = Some(s);
         Ok(Toggled::Started(title))
     }
@@ -868,8 +869,9 @@ fn stop_requested() -> Option<OnSaved> {
 
 /// Watches the calling apps and records each call from start to end.
 pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, quit: Arc<AtomicBool>) {
-    let mut session: Option<(Session, Vec<u32>)> = None;
-    let mut watch = CallWatch::new(Duration::from_secs(u64::from(cfg.meeting.end_after_seconds)));
+    // The recording, the app its call is on, and that app's process objects.
+    let mut session: Option<(Session, String, Vec<u32>)> = None;
+    let mut watch = Watches::new(Duration::from_secs(u64::from(cfg.meeting.end_after_seconds)));
     let mut next_check = Instant::now();
     let mut warned = false;
     let mut window_said_ended = false;
@@ -877,9 +879,9 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         std::thread::sleep(Duration::from_millis(250));
         if let Some(done) = stop_requested() {
             match session.take() {
-                Some((s, _)) => {
+                Some((s, app, _)) => {
                     WATCHED.store(false, Ordering::Relaxed);
-                    watch.dismiss();
+                    watch.dismiss(&app);
                     log::info!("stopped by hand: writing the call notes…");
                     done(s.stop());
                 }
@@ -902,43 +904,45 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
             }
         };
         // Teams can keep the microphone open after a meeting; its window tells when it ended.
-        let window = if state.in_call { platform::teams_call_window() } else { None };
-        if session.is_some() && state.in_call && window == Some(false) && !window_said_ended {
+        let teams_on = state.apps.iter().any(|a| a.is_teams() && a.mic);
+        let window = if teams_on { platform::teams_call_window() } else { None };
+        let recording = session.as_ref().map(|(_, app, _)| app.clone());
+        if recording.as_deref() == Some(TEAMS) && window == Some(false) && !window_said_ended {
             log::info!("Teams no longer shows the meeting: finishing in {} s unless it comes back", cfg.meeting.end_after_seconds);
         }
         window_said_ended = window == Some(false);
-        match watch.step(session.is_some(), state.in_call, window, Instant::now()) {
-            Step::Start => {
-                let title = format!("Teams call {}", chrono::Local::now().format("%H:%M"));
-                match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, state.process_objects.clone()) {
+        match watch.step(&state, recording.as_deref(), window, Instant::now()) {
+            Action::Start(call) => {
+                let title = format!("{} call {}", call.app, chrono::Local::now().format("%H:%M"));
+                let source = Source { objects: call.objects.clone(), teams: call.is_teams() };
+                match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, source) {
                     Ok(s) => {
-                        session = Some((s, state.process_objects));
+                        session = Some((s, call.app, call.objects));
                         WATCHED.store(true, Ordering::Relaxed);
                     }
                     Err(e) => log::error!("could not start recording the call: {e:#}"),
                 }
             }
-            Step::Keep => {
-                if let Some((s, objects)) = session.as_mut() {
-                    if state.in_call && *objects != state.process_objects && !state.process_objects.is_empty() {
-                        s.update_app_objects(state.process_objects.clone());
-                        *objects = state.process_objects;
+            Action::Nothing => {
+                if let Some((s, app, objects)) = session.as_mut() {
+                    if let Some(now) = state.apps.iter().find(|a| a.app == *app && a.mic && a.objects != *objects) {
+                        s.update_app_objects(now.objects.clone());
+                        *objects = now.objects.clone();
                     }
                 }
             }
-            Step::Stop => {
-                if let Some((s, _)) = session.take() {
+            Action::Stop => {
+                if let Some((s, ..)) = session.take() {
                     WATCHED.store(false, Ordering::Relaxed);
                     if let Err(e) = s.stop() {
                         log::error!("finishing the call notes: {e:#}");
                     }
                 }
             }
-            Step::Idle => {}
         }
     }
     WATCHED.store(false, Ordering::Relaxed);
-    let saved = session.map(|(s, _)| s.stop());
+    let saved = session.map(|(s, ..)| s.stop());
     match (stop_requested(), saved) {
         (Some(done), Some(r)) => done(r),
         (Some(done), None) => done(Err(anyhow::anyhow!("no call is being recorded"))),

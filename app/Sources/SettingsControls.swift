@@ -144,6 +144,66 @@ struct ListSetting: View {
     private func store(_ list: [String]) { save(m, section, key, list, agent: agent) }
 }
 
+/// The calling apps whisp records, one switch each, then any others by bundle ID. The entries
+/// are those of `src/calls.rs`.
+struct CallAppsSetting: View {
+    @EnvironmentObject var m: AppModel
+    @State private var adding = ""
+
+    private static let known: [(name: String, entries: [String])] = [
+        ("Microsoft Teams", ["com.microsoft.teams", "teams.microsoft.com"]),
+        ("Zoom", ["us.zoom"]),
+        ("Google Meet (in a browser)", ["meet.google.com"]),
+        ("WhatsApp", ["net.whatsapp", "web.whatsapp.com"]),
+        ("Slack huddles", ["com.tinyspeck.slackmacgap"]),
+        ("Webex", ["Cisco-Systems.Spark", "com.webex"]),
+        ("FaceTime and iPhone calls", ["com.apple.avconferenced"]),
+    ]
+
+    private var items: [String] { (read(m.config, "meeting", "apps") as? [String]) ?? [] }
+    /// Whether a line of the file belongs to a switch ("us.zoom.xos" is Zoom).
+    private static func belongs(_ item: String, _ entries: [String]) -> Bool {
+        entries.contains { item.lowercased().hasPrefix($0.lowercased()) }
+    }
+    private var others: [String] { items.filter { i in !Self.known.contains { Self.belongs(i, $0.entries) } } }
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 7) {
+            ForEach(Self.known, id: \.name) { app in
+                HStack(spacing: 10) {
+                    Text(app.name).font(Night.font(11)).foregroundStyle(Night.innerTitle)
+                    Toggle(app.name, isOn: Binding(
+                        get: { items.contains { Self.belongs($0, app.entries) } },
+                        set: { on in
+                            let rest = items.filter { !Self.belongs($0, app.entries) }
+                            store(on ? rest + app.entries : rest)
+                        }
+                    )).labelsHidden()
+                }
+            }
+            ForEach(others, id: \.self) { item in
+                HStack(spacing: 6) {
+                    Text(item).font(Night.font(11)).foregroundStyle(Night.innerTitle).lineLimit(1)
+                    Button { store(items.filter { $0 != item }) } label: {
+                        Image(systemName: "xmark").font(.system(size: 8)).foregroundStyle(Night.innerMeta)
+                    }.buttonStyle(.plain).help("Remove")
+                }
+                .padding(.horizontal, 9).padding(.vertical, 4)
+                .background(Capsule().fill(Night.bubble))
+            }
+            TextField("Another app's bundle ID", text: $adding)
+                .textFieldStyle(.roundedBorder).frame(width: 200).font(Night.font(11))
+                .onSubmit {
+                    let t = adding.trimmingCharacters(in: .whitespaces)
+                    adding = ""
+                    if !t.isEmpty && !items.contains(t) { store(items + [t]) }
+                }
+        }
+    }
+
+    private func store(_ list: [String]) { save(m, "meeting", "apps", list, agent: false) }
+}
+
 /// Folders, each with a remove button, and Add folder….
 struct FolderListSetting: View {
     @EnvironmentObject var m: AppModel

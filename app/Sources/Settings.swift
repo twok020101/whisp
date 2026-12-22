@@ -74,7 +74,7 @@ struct SettingsView: View {
                 Row("Ask whisp", "Or say “wisp”") {
                     ChoiceSetting(section: "agent", key: "hotkey", options: keyOptions, width: 130, agent: true)
                 }
-                Row("Start or stop meeting notes", "A key combination such as ctrl+option+m. Teams calls start on their own.") {
+                Row("Start or stop meeting notes", "A key combination such as ctrl+option+m. Calls start on their own.") {
                     CommitField(section: "meeting", key: "hotkey", width: 140, placeholder: "ctrl+option+m")
                 }
             }
@@ -126,8 +126,8 @@ struct SettingsView: View {
                 Row("Record calls", "Starts when a call starts, writes notes when it ends") {
                     FlagSetting(section: "meeting", key: "auto_record", fallback: true)
                 }
-                Row("Calling apps", "Bundle IDs (or their start) of the apps to watch") {
-                    ListSetting(section: "meeting", key: "apps", placeholder: "Add an app, e.g. us.zoom.xos")
+                Row("Calling apps", "Whose calls are recorded. Applies when whisp next starts") {
+                    CallAppsSetting()
                 }
                 Row("Language", "Detect works per turn for English and Hindi calls") {
                     ChoiceSetting(section: "meeting", key: "language", options: [("auto", "Detect"), ("en", "English"), ("hi", "Hindi")])
