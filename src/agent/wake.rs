@@ -208,6 +208,7 @@ fn check(stt: &Transcriber, phrases: &[String], head: &[f32], rate: u32) -> Opti
     let opts = Options {
         language: "en",
         words: &hint,
+        i_use: false,
         vad: false,
     };
     let text = stt::join_text(&stt.transcribe(&audio::leveled(&audio), &opts).ok()?);
@@ -550,7 +551,7 @@ mod tests {
                     checks += 1;
                     let audio16 = audio::resample(&h, rate, WHISPER_RATE);
                     let hint = vec!["Hey Wisp".to_owned()];
-                    let text = stt::join_text(&stt.transcribe(&audio16, &Options { language: "en", words: &hint, vad: false }).unwrap());
+                    let text = stt::join_text(&stt.transcribe(&audio16, &Options { language: "en", words: &hint, i_use: false, vad: false }).unwrap());
                     lines.push(format!("{:>5.1}s {} {text}", i as f32 / 10.0 - 1.0, if is_called(&text, &words) { "WAKE" } else { "    " }));
                 }
             }

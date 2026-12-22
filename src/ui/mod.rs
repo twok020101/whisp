@@ -1244,7 +1244,7 @@ impl App {
                 let audio = mic.finish();
                 let mut words = cfg.dictation.words.clone();
                 words.push(cfg.meeting.my_name.clone());
-                let opts = crate::stt::Options { language: &cfg.meeting.language, words: &words, vad: false };
+                let opts = crate::stt::Options { language: &cfg.meeting.language, words: &words, i_use: false, vad: false };
                 let pieces = stt.transcribe(&audio, &opts).map_err(|e| short_error(&format!("{e:#}")))?;
                 Ok(heard_name(&crate::stt::join_text(&pieces)))
             })();

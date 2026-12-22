@@ -53,7 +53,7 @@ fn a_colleague_behind_you() {
     let them = decode_file(&dir.join("them.wav")).unwrap();
     let stt = engine();
     let words: Vec<String> = Vec::new();
-    let opts = Options { language: "en", words: &words, vad: false };
+    let opts = Options { language: "en", words: &words, i_use: false, vad: false };
 
     println!("\nYou alone:\n  {}", say(&stt, &me, &opts));
     println!("The colleague alone:\n  {}", say(&stt, &them, &opts));
@@ -88,7 +88,7 @@ fn a_muted_call() {
     for (what, audio) in [("silence", vec![0.0f32; 30 * RATE]), ("comfort noise", hiss)] {
         println!("\n30 s of {what} from a muted Teams call:");
         for vad in [false, true] {
-            let opts = Options { language: "en", words: &old_words, vad };
+            let opts = Options { language: "en", words: &old_words, i_use: false, vad };
             let heard = say(&stt, &audio, &opts);
             let alert = mention::find(&heard, &names).is_some();
             println!("  before (vad {vad}): {heard}{}", if alert { "   <- name alert" } else { "" });
@@ -97,7 +97,7 @@ fn a_muted_call() {
         let after = if keep.is_empty() {
             "(skipped: nothing audible)".to_owned()
         } else {
-            say(&stt, &focus::join(&audio, &keep), &Options { language: "en", words: &new_words, vad: true })
+            say(&stt, &focus::join(&audio, &keep), &Options { language: "en", words: &new_words, i_use: false, vad: true })
         };
         println!("  after: {after}");
     }
@@ -257,4 +257,82 @@ fn whose_voice_is_it() {
         pct(soft_all),
         pct(after_all)
     );
+}
+
+/// Someone talking over whisp on a laptop's speakers, with real voices: how soon it falls
+/// silent, whose voice it takes for the user's, and whether its own ever stops it.
+/// `WHISP_EVAL_VOICES` and `WHISP_EVAL_VOICE_MODEL` as for `whose_voice_is_it`.
+#[test]
+#[ignore = "needs the voice model and recordings of several people"]
+fn talking_over_whisp() {
+    use crate::agent::ears::tests::converse;
+    use crate::diarize::Embedder;
+    use crate::voices::cosine;
+
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_VOICES").expect("WHISP_EVAL_VOICES"));
+    let model = PathBuf::from(std::env::var_os("WHISP_EVAL_VOICE_MODEL").expect("WHISP_EVAL_VOICE_MODEL"));
+    let mut cfg = Config::load(None).unwrap_or_default();
+    cfg.models.dir = model.parent().unwrap().to_path_buf();
+    cfg.models.speaker_embedding = model.file_name().unwrap().to_string_lossy().into_owned();
+    let emb = Embedder::load(&cfg.models).expect("the voice model");
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_suffix("-enroll.wav").map(str::to_owned))
+        .collect();
+    names.sort();
+    // At one speaking level, from the first word on.
+    let voice = |name: &str, to: f32| -> Vec<f32> {
+        let x = decode_file(&dir.join(format!("{name}-test.wav"))).unwrap();
+        let mut frames: Vec<f32> = x.chunks(320).map(crate::audio::rms).collect();
+        let first = frames.iter().position(|l| *l > 0.02).unwrap_or(0) * 320;
+        frames.sort_by(f32::total_cmp);
+        let loud = frames[frames.len() * 3 / 4].max(1e-6);
+        x[first..].iter().map(|s| s * to / loud).collect()
+    };
+    println!("{:<11} {:<11} {:>5}  {:<28} {:<28} its own voice alone", "whisp", "user", "echo", "the user talks over it", "a colleague does");
+    for far_name in &names {
+        let far: Vec<f32> = voice(far_name, 0.1).into_iter().cycle().take(16_000 * 13).collect();
+        for me in names.iter().filter(|n| *n != far_name) {
+            let print = emb.embed(&decode_file(&dir.join(format!("{me}-enroll.wav"))).unwrap(), 1.0).unwrap();
+            let mut who = |w: &[f32]| Some(crate::whose::now(w, &mut |w| emb.embed(w, 0.3).map(|e| cosine(&print, &e))).0);
+            let other = names.iter().find(|n| *n != far_name && n.split('_').next() != me.split('_').next()).unwrap();
+            for echo in [0.0, 0.3, 1.0] {
+                let near = |n: &str| voice(n, 0.03).into_iter().take(16_000 * 4).collect::<Vec<_>>();
+                let show = |o: crate::agent::ears::tests::Outcome| {
+                    let early = o.pauses.iter().filter(|p| p.0 < 7.0).count();
+                    let held = o.pauses.iter().find(|p| p.0 >= 7.0).map_or("never".into(), |p| format!("{:.2}", p.0 - 7.0));
+                    let heard = o.listened.map_or("went on".into(), |l| format!("listens {:.2}", l.0 - 7.0));
+                    format!("{held} {heard} (early {early})")
+                };
+                let mine = show(converse(&far, echo, &near(me), 7.0, &mut who));
+                let theirs = show(converse(&far, echo, &near(other), 7.0, &mut who));
+                let alone = converse(&far, echo, &[], 0.0, &mut who);
+                let alone = format!("{} pauses{}", alone.pauses.len(), if alone.listened.is_some() { ", TOOK IT FOR THE USER" } else { "" });
+                println!("{far_name:<11} {me:<11} {echo:>5}  {mine:<28} {theirs:<28} {alone}");
+            }
+        }
+    }
+}
+
+/// The names found on this Mac, and what they change: every WAV in `WHISP_EVAL_DIR/names` with
+/// and without them, as `file<tab>without<tab>with`.
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn names_on_this_mac() {
+    let cfg = Config::load(None).unwrap_or_default();
+    let base = crate::dictionary::dictation_vocabulary(&cfg);
+    let found = crate::mac_words::look(&cfg.agent.project_roots);
+    println!("names: {}", found.join(", "));
+    let words = crate::dictionary::mac_words_first(base.clone(), &found);
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("set WHISP_EVAL_DIR")).join("names");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    clips.sort();
+    let stt = engine();
+    for clip in clips {
+        let audio = decode_file(&clip).unwrap();
+        let hear = |words: &[String]| crate::dictionary::spell_names(&say(&stt, &audio, &Options { language: "en", words, i_use: true, vad: false }), &found);
+        println!("{}\t{}\t{}", clip.file_stem().unwrap().to_string_lossy(), hear(&base), hear(&words));
+    }
+    stt.unload();
 }

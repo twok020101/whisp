@@ -33,7 +33,7 @@ const VERSION: u32 = 1;
 const CARRIED: &[(&str, &[&str])] = &[
     (
         "dictation",
-        &["hotkey", "language", "cleanup", "sounds", "auto_stop_seconds", "live_preview", "overlay", "only_my_voice", "background_db"],
+        &["hotkey", "language", "cleanup", "sounds", "auto_stop_seconds", "live_preview", "overlay", "mac_words", "only_my_voice", "background_db"],
     ),
     (
         "meeting",

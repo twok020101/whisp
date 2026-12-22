@@ -263,7 +263,7 @@ fn record(
             }
             captions.level(&tracks);
             if Instant::now() >= next_preview {
-                let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, vad: false };
+                let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: false };
                 captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, room_from_ms.is_some(), &preview_opts);
                 next_preview = Instant::now() + PREVIEW_EVERY;
             }
@@ -309,7 +309,7 @@ fn record(
 
         let mic_audio = std::mem::take(&mut pending_mic);
         let app_audio = std::mem::take(&mut pending_app);
-        let opts = Options { language: &cfg.meeting.language, words: &call_words, vad: true };
+        let opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: true };
         // Only sound goes to Whisper: over silence (a muted call) it invents words.
         let app_keep = focus::audible(&app_audio);
         // On speakers the microphone hears the call too; that is the call track's, not yours.

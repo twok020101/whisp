@@ -182,7 +182,7 @@ impl Session {
         if cfg.dictation.live_preview {
             let (stop, partial) = (stop.clone(), partial.clone());
             let dict = dictionary::dictation_replacements(cfg);
-            let words = dictionary::dictation_vocabulary(cfg);
+            let words = dictionary::spoken_vocabulary(cfg);
             let language = cfg.dictation.language.clone();
             std::thread::Builder::new()
                 .name("whisp-preview".into())
@@ -270,7 +270,7 @@ fn preview(
     language: &str,
     quieter_db: Option<f32>,
 ) {
-    let opts = Options { language, words, vad: false };
+    let opts = Options { language, words, i_use: true, vad: false };
     let mut last_len = 0usize;
     let mut speech = Pause::new(quieter_db);
     let mut read = 0usize;

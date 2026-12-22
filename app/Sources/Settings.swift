@@ -91,6 +91,9 @@ struct SettingsView: View {
                 Row("Tidy with the model", "Fixes punctuation and filler words with your organization's model") {
                     FlagSetting(section: "dictation", key: "cleanup", fallback: true)
                 }
+                Row("Names on this Mac", "Expects the names of your apps, tools and projects, so Claude isn't heard as Cloud") {
+                    FlagSetting(section: "dictation", key: "mac_words", fallback: true)
+                }
                 Row("Words as you speak", "Shows the words in the pill while you talk (re-reads the last seconds about once a second)") {
                     FlagSetting(section: "dictation", key: "live_preview", fallback: true)
                 }
