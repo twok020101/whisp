@@ -202,6 +202,8 @@ final class Engine {
             }
             let id = self.nextID
             self.nextID += 1
+            // Taken by the request itself: an argument of this name would be lost.
+            assert(args["id"] == nil && args["cmd"] == nil)
             var obj = args
             obj["id"] = id
             obj["cmd"] = cmd

@@ -26,7 +26,7 @@ use crate::calls::{Source, TEAMS};
 use crate::watch::{Action, Watches};
 use crate::roster::{self, Basis, Timeline};
 use crate::room::{self, ROOM};
-use crate::{mention, stats, status};
+use crate::{mention, recover, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
 /// A recording in progress. Dropping it without [`Session::stop`] still writes the note.
@@ -180,8 +180,9 @@ fn record(
     std::fs::create_dir_all(&cfg.meeting.notes_dir)
         .with_context(|| format!("creating {}", cfg.meeting.notes_dir.display()))?;
     let base = format!("{} {}", started_wall.format("%Y-%m-%d %H%M"), safe_file_name(&title));
-    let live_path = cfg.meeting.notes_dir.join(format!("{base}.live.txt"));
-    let mut live = std::fs::File::create(&live_path)?;
+    let base = recover::free_name(&cfg.meeting.notes_dir, &base);
+    let live_path = cfg.meeting.notes_dir.join(format!("{base}{}", recover::LIVE));
+    let mut live = recover::create_live(&live_path)?;
     log::info!("● recording \"{title}\" (live transcript: {})", live_path.display());
     if room_from_ms.is_some() {
         log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the Mac plays" } else { "" });
@@ -204,9 +205,9 @@ fn record(
         }
         None
     };
-    let tmp = crate::config::data_dir().join("tmp");
+    let tmp = recover::audio_dir();
     let mut tracks_on_disk = diarizer.as_ref().map(|_| {
-        (TrackFile::create(tmp.join(format!("{base}.app.pcm"))), TrackFile::create(tmp.join(format!("{base}.mic.pcm"))))
+        (TrackFile::create(tmp.join(format!("{base}{}", recover::AUDIO[0]))), TrackFile::create(tmp.join(format!("{base}{}", recover::AUDIO[1]))))
     });
     if let Some((Err(e), _) | (_, Err(e))) = &tracks_on_disk {
         log::warn!("speakers will not be told apart: {e:#}");
@@ -240,7 +241,7 @@ fn record(
     let mut pending_mic: Vec<f32> = Vec::new();
     let mut pending_app: Vec<f32> = Vec::new();
     let (mut conf_sum, mut conf_len) = (0f64, 0f64);
-    status::set_meeting(Some(title.clone()));
+    let shown = Shown::new(&title);
     if room_from_ms.is_some() {
         status::set_meeting_room();
     }
@@ -466,8 +467,6 @@ fn record(
             if call_spoke {
                 let audio = app_file.finish();
                 heard_voices = tell_voices_apart(d, &known_voices, Some(&people), &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
-            } else {
-                app_file.discard();
             }
             let mut audio = mic_file.finish();
             let before = ms_index(from).min(audio.len());
@@ -475,10 +474,8 @@ fn record(
             name_room(d, &known_voices, &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
         } else {
             let (label, audio) = if app_heard_anything {
-                mic_file.discard();
                 (OTHERS.to_owned(), app_file.finish())
             } else {
-                app_file.discard();
                 (cfg.meeting.my_name.clone(), mic_file.finish())
             };
             let people = if app_heard_anything { Some(&people) } else { None };
@@ -523,7 +520,6 @@ fn record(
         langs,
         notes: notes.is_some(),
     });
-    status::set_meeting(None);
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
@@ -533,9 +529,31 @@ fn record(
         }
     }
     let _ = std::fs::remove_file(&live_path);
+    recover::delete_audio(&tmp, &cfg.meeting.notes_dir);
+    drop(live);
+    drop(shown);
     platform::play_sound("Glass");
     log::info!("■ saved {}", note_path.display());
     Ok(note_path)
+}
+
+/// The meeting shown as being recorded. Gone when dropped, so however the recording ends (even
+/// in a crash of its thread) the app doesn't go on saying it is running.
+struct Shown;
+
+impl Shown {
+    fn new(title: &str) -> Self {
+        status::set_meeting(Some(title.to_owned()));
+        crate::serve::meetings_changed();
+        Self
+    }
+}
+
+impl Drop for Shown {
+    fn drop(&mut self) {
+        status::set_meeting(None);
+        crate::serve::meetings_changed();
+    }
 }
 
 /// How often the Teams window is read for who is in the call and who is muted.

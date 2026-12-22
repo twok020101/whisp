@@ -17,6 +17,7 @@ struct MeetingsView: View {
     @EnvironmentObject var m: AppModel
     @State private var query = ""
     @State private var contents: MeetingContents?
+    @State private var problem: String?
     @State private var tab = 0
     @State private var hits: [String]? = nil
 
@@ -40,7 +41,10 @@ struct MeetingsView: View {
             if let id = m.selectedMeeting ?? m.meetings.first?.id { open(id) }
         }
         .onChange(of: m.meetings) { _, all in
-            if contents == nil, let id = m.selectedMeeting ?? all.first?.id { open(id) }
+            if let shown = contents?.meeting {
+                // The open meeting ended or got its notes: show them.
+                if let now = all.first(where: { $0.id == shown.id }), now != shown { open(now.id) }
+            } else if let id = m.selectedMeeting ?? all.first?.id { open(id) }
         }
     }
 
@@ -123,7 +127,7 @@ struct MeetingsView: View {
                 CardBox {
                     if tab == 0 {
                         if c.notes.isEmpty {
-                            Text("No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
+                            Text(c.meeting.live ? "Still recording. Notes are written when the meeting ends." : "No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
                         } else {
                             Markdown(text: c.notes)
                         }
@@ -136,14 +140,18 @@ struct MeetingsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            CardBox { Text("Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
+            CardBox { Text(problem.map { "This meeting can't be opened: \($0)" } ?? "Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
         }
     }
 
     private func open(_ id: String) {
         m.selectedMeeting = id
-        m.engine.call("meeting_read", ["id": id], as: MeetingContents.self) { r in
-            if case .success(let c) = r { contents = c }
+        m.engine.call("meeting_read", ["meeting": id], as: MeetingContents.self) { r in
+            guard m.selectedMeeting == id else { return } // another was picked meanwhile
+            switch r {
+            case .success(let c): contents = c; problem = nil
+            case .failure(let e): contents = nil; problem = e.localizedDescription
+            }
         }
     }
 

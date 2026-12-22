@@ -192,18 +192,13 @@ impl TrackFile {
         }
     }
 
-    /// Reads the whole track back and deletes the file.
+    /// Reads the whole track back. The file stays until the meeting's note is saved
+    /// (`recover::delete_audio`).
     pub fn finish(mut self) -> Vec<f32> {
         use std::io::Write;
         let _ = self.file.flush();
         let bytes = std::fs::read(&self.path).unwrap_or_default();
-        let _ = std::fs::remove_file(&self.path);
         bytes.chunks_exact(2).map(|b| f32::from(i16::from_le_bytes([b[0], b[1]])) / i16::MAX as f32).collect()
-    }
-
-    /// Deletes the file without reading it.
-    pub fn discard(self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -212,7 +207,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn track_file_round_trips_and_cleans_up() {
+    fn track_file_round_trips() {
         let p = std::env::temp_dir().join(format!("whisp-track-{}.pcm", std::process::id()));
         let mut t = TrackFile::create(p.clone()).unwrap();
         t.append(&[0.0, 0.5, -0.5, 1.0]);
@@ -220,7 +215,7 @@ mod tests {
         let back = t.finish();
         assert_eq!(back.len(), 5);
         assert!((back[1] - 0.5).abs() < 1e-3 && (back[4] - 0.25).abs() < 1e-3);
-        assert!(!p.exists());
+        std::fs::remove_file(p).unwrap();
     }
 
     /// Runs the real models when they are downloaded

@@ -3,13 +3,16 @@
 //!
 //! Notes are the Markdown files whisp writes into `[meeting] notes_dir`: a title, a byline
 //! with the date and length, the model's notes, then the full transcript. A recording still
-//! running has a `<name>.live.txt` beside them with the lines heard so far. Everything here
+//! running has a `<name>.live.txt` beside them with the lines heard so far (one that was cut off
+//! leaves it behind, see `recover.rs`). Everything here
 //! only reads those files: no model is loaded, nothing leaves the Mac, nothing is changed.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
+
+use crate::recover::{self, LIVE};
 
 /// One saved meeting (or the recording running now, with `live`).
 #[derive(Debug, Clone, Serialize)]
@@ -74,8 +77,13 @@ pub fn list(dir: &Path) -> Vec<Meeting> {
     for e in entries.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
-        let live = name.ends_with(".live.txt");
-        if !live && !name.ends_with(".md") {
+        let unfinished = name.ends_with(LIVE);
+        if !unfinished && !name.ends_with(".md") {
+            continue;
+        }
+        let live = unfinished && recover::being_recorded(&path);
+        // A leftover beside its note would be the same meeting twice.
+        if unfinished && !live && path.with_file_name(name.replace(LIVE, ".md")).exists() {
             continue;
         }
         let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
@@ -90,10 +98,11 @@ pub fn list(dir: &Path) -> Vec<Meeting> {
 
 fn describe(path: &Path, live: bool) -> Option<Meeting> {
     let name = path.file_name()?.to_string_lossy().into_owned();
-    let id = name.strip_suffix(if live { ".live.txt" } else { ".md" })?.to_owned();
-    let text = std::fs::read_to_string(path).ok()?;
+    let unfinished = name.ends_with(LIVE);
+    let id = name.strip_suffix(if unfinished { LIVE } else { ".md" })?.to_owned();
+    let text = String::from_utf8_lossy(&std::fs::read(path).ok()?).into_owned();
     let (stem_date, stem_title) = split_stem(&id);
-    if live {
+    if unfinished {
         let transcript = live_lines(&text);
         return Some(Meeting {
             title: stem_title.unwrap_or(&id).to_owned(),
@@ -101,7 +110,7 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
             minutes: None,
             speakers: speakers(&transcript),
             has_notes: false,
-            live: true,
+            live,
             path: path.to_owned(),
             id,
         });
@@ -128,7 +137,7 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
 }
 
 /// "2026-12-17 1030 Standup" → ("2026-12-17 10:30", "Standup").
-fn split_stem(id: &str) -> (Option<String>, Option<&str>) {
+pub fn split_stem(id: &str) -> (Option<String>, Option<&str>) {
     let mut parts = id.splitn(3, ' ');
     let (Some(day), Some(hm)) = (parts.next(), parts.next()) else { return (None, None) };
     let day_ok = day.len() == 10 && day.as_bytes()[4] == b'-' && day.as_bytes()[7] == b'-';
@@ -161,7 +170,7 @@ pub fn parse(md: &str) -> Contents {
 }
 
 /// A live file's transcript lines (name alerts written into it are left out).
-fn live_lines(text: &str) -> Vec<String> {
+pub fn live_lines(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut in_alert = false;
     for l in text.lines() {
@@ -178,8 +187,8 @@ fn live_lines(text: &str) -> Vec<String> {
 
 /// Reads a meeting's contents.
 pub fn read(m: &Meeting) -> Result<Contents> {
-    let text = std::fs::read_to_string(&m.path)?;
-    Ok(if m.live { Contents { notes: String::new(), transcript: live_lines(&text) } } else { parse(&text) })
+    let text = String::from_utf8_lossy(&std::fs::read(&m.path)?).into_owned();
+    Ok(if m.path.to_string_lossy().ends_with(LIVE) { Contents { notes: String::new(), transcript: live_lines(&text) } } else { parse(&text) })
 }
 
 fn speakers(lines: &[String]) -> Vec<String> {
@@ -430,19 +439,22 @@ mod tests {
         crate::transcript::note_markdown(title, date, 30, notes, transcript)
     }
 
-    fn sample(d: &Path) {
+    /// The live recording lasts as long as the file returned.
+    fn sample(d: &Path) -> std::fs::File {
         let t1 = "[00:05] Kshitij: Morning all\n[01:10] Asha Verma (en): The Wakanda release slips to Friday\n[02:00] Kshitij: I will tell the client\n";
         std::fs::write(d.join("2026-12-15 1000 Standup.md"), note("Standup", "2026-12-15 10:00", Some("## Summary\n\n- Release moves to Friday\n\n## Action items\n\n- Kshitij: tell the client"), t1)).unwrap();
         let t2 = "[00:10] Speaker 1 (hi): नमस्ते\n[1:00:02] Rohit: Budget is approved\n";
         std::fs::write(d.join("2026-12-16 1500 Budget review.md"), note("Budget review", "2026-12-16 15:00", None, t2)).unwrap();
         std::fs::write(d.join("2026-12-16 1500 Budget review.voices.json"), "{}").unwrap();
-        std::fs::write(d.join("2026-12-17 0930 Design sync.live.txt"), "[00:01] Kshitij: Can you hear me\n--- Asha said your name ---\nShe asked about Wakanda\n---\n[00:20] Asha Verma: Yes\n").unwrap();
+        let mut live = recover::create_live(&d.join("2026-12-17 0930 Design sync.live.txt")).unwrap();
+        std::io::Write::write_all(&mut live, b"[00:01] Kshitij: Can you hear me\n--- Asha said your name ---\nShe asked about Wakanda\n---\n[00:20] Asha Verma: Yes\n").unwrap();
+        live
     }
 
     #[test]
     fn lists_newest_first_with_the_live_recording_on_top() {
         let d = dir("list");
-        sample(&d);
+        let _live = sample(&d);
         let all = list(&d);
         let ids: Vec<&str> = all.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["2026-12-17 0930 Design sync", "2026-12-16 1500 Budget review", "2026-12-15 1000 Standup"]);
@@ -459,7 +471,7 @@ mod tests {
     #[test]
     fn finds_by_id_words_latest_and_live() {
         let d = dir("find");
-        sample(&d);
+        let _live = sample(&d);
         assert_eq!(find(&d, "latest").unwrap().id, "2026-12-16 1500 Budget review");
         assert_eq!(find(&d, "live").unwrap().id, "2026-12-17 0930 Design sync");
         assert_eq!(find(&d, "standup").unwrap().id, "2026-12-15 1000 Standup");
@@ -471,7 +483,7 @@ mod tests {
     #[test]
     fn reads_notes_and_transcript_and_filters_lines() {
         let d = dir("read");
-        sample(&d);
+        let _live = sample(&d);
         let m = find(&d, "standup").unwrap();
         let c = read(&m).unwrap();
         assert!(c.notes.starts_with("## Summary"));
@@ -491,7 +503,7 @@ mod tests {
     #[test]
     fn searches_titles_notes_and_transcripts() {
         let d = dir("search");
-        sample(&d);
+        let _live = sample(&d);
         let hits = search(&d, "wakanda", &Filter::default(), None, None, 20);
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].part, "transcript");

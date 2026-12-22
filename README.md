@@ -198,7 +198,8 @@ be to count as background. `only_my_voice = false` turns it all off.
   in meetings, and a name alert needs the name in audible call audio.
 - **Files:** `~/Notes/whisp/2026-12-15 1030 Teams call 10:30.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
-  the model is unavailable, the transcript is still saved.
+  the model is unavailable, the transcript is still saved. If whisp is cut off during a call (a
+  crash, an update), the next start turns the `.live.txt` into a normal note.
 
 ### Room meetings
 
