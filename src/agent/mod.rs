@@ -899,6 +899,9 @@ impl Front for VoiceFront {
                 return false;
             }
         };
+        if self.cancel.load(Ordering::Relaxed) {
+            return false;
+        }
         if !self.quiet.load(Ordering::Relaxed) {
             self.speaker.say(question);
             while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
@@ -910,6 +913,10 @@ impl Front for VoiceFront {
                 return false;
             }
             let heard = hear_answer(&self.cfg, &self.stt, &record_answer(&rec, ANSWER_S, &self.cancel));
+            // Stopped while answering: even a "yes" just before it no longer counts.
+            if self.cancel.load(Ordering::Relaxed) {
+                return false;
+            }
             if let Ok(text) = &heard {
                 log::info!("agent: the answer was \"{text}\"");
             }
@@ -1046,7 +1053,8 @@ enum Event {
     /// Listen for a request now, hands-free (from whisp's window).
     Listen,
     /// What a recording said: None when it only seemed to start with the wake word.
-    Heard(Kind, Option<String>),
+    /// Then how often the user had stopped whisp when it was recorded.
+    Heard(Kind, Option<String>, u64),
     /// The user started talking while whisp spoke: what they said so far, and the microphone.
     CutIn(cutin::CutIn),
     /// Switch the agent off.
@@ -1361,6 +1369,8 @@ struct Session {
     call: Call,
     /// Recordings being transcribed.
     hearing: u32,
+    /// How often the user stopped whisp: what was recorded before a stop is not acted on after it.
+    stops: u64,
     /// What whisp was saying when the user took the floor, until it is clear what they want.
     cut_off: Option<String>,
 }
@@ -1462,6 +1472,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         cut_in_stop,
         call: Call::None,
         hearing: 0,
+        stops: 0,
         cut_off: None,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
@@ -1514,9 +1525,12 @@ impl Session {
                     }
                     self.speaker.release(Hold::Checking);
                 }
-                Event::Heard(kind, text) => {
+                Event::Heard(kind, text, asked) => {
                     self.hearing = self.hearing.saturating_sub(1);
-                    self.on_heard(kind, text);
+                    // Stopped while it was being transcribed: they are done, whatever it said.
+                    if asked == self.stops {
+                        self.on_heard(kind, text);
+                    }
                 }
                 Event::Paused(id) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
                     let silent = matches!(event, Event::Silent(_));
@@ -1653,7 +1667,7 @@ impl Session {
     }
 
     fn on_escape(&mut self) {
-        let anything = self.recording.is_some() || self.working.is_some() || self.speaker.speaking();
+        let anything = self.recording.is_some() || self.working.is_some() || self.hearing > 0 || self.speaker.speaking();
         if !anything {
             return;
         }
@@ -1669,6 +1683,9 @@ impl Session {
     /// Stops talking and working, and forgets what was waiting.
     fn stop_work(&mut self) {
         self.queue.clear();
+        self.stops += 1;
+        // Nobody's turn any more: a request still waiting for the brain sees it and never starts.
+        self.current.store(0, Ordering::SeqCst);
         if let Some(w) = &self.working {
             w.cancel.store(true, Ordering::Relaxed);
         }
@@ -1816,7 +1833,7 @@ impl Session {
         if self.working.is_none() && overlay_on() {
             overlay::show(&overlay::State { phase: overlay::Phase::Transcribing, title: "whisp".into(), ..Default::default() });
         }
-        let (cfg, stt, tx) = (self.cfg.clone(), self.stt.clone(), self.tx.clone());
+        let (cfg, stt, tx, stops) = (self.cfg.clone(), self.stt.clone(), self.tx.clone(), self.stops);
         let hearing = std::thread::Builder::new()
             .name("whisp-agent-hear".into())
             .spawn(move || {
@@ -1832,7 +1849,7 @@ impl Session {
                 });
                 log::info!("agent heard ({} ms): {heard}", started.elapsed().as_millis());
                 let text = if kind == Kind::Wake { wake_request(&cfg, &stt, &audio, &heard) } else { Some(heard) };
-                let _ = tx.send(Event::Heard(kind, text));
+                let _ = tx.send(Event::Heard(kind, text, stops));
             });
         if hearing.is_ok() {
             self.hearing += 1;
@@ -2068,9 +2085,17 @@ impl Worker {
         self.current.load(Ordering::SeqCst) == self.id
     }
 
+    /// The user stopped whisp, and nothing new has been asked since.
+    fn stopped(&self) -> bool {
+        self.current.load(Ordering::SeqCst) == 0
+    }
+
     fn run(self, input: Input) {
         let listen = self.handle(input).unwrap_or_else(|e| {
             log::error!("agent: {e:#}");
+            if self.stopped() {
+                return false;
+            }
             activity::log().add(activity::Kind::Failed, &format!("{e:#}"), "", true);
             let short = format!("{e}").lines().next().unwrap_or("").chars().take(140).collect::<String>();
             self.say_now(&format!("Sorry, that didn't work. {short}"));
@@ -2097,6 +2122,11 @@ impl Worker {
 
     fn wait_speaking(&self) {
         while self.speaker.speaking() {
+            // Stopped: a sentence handed over in that very moment goes too.
+            if self.stopped() {
+                self.speaker.stop();
+                return;
+            }
             // A newer request has the voice now.
             if !self.still_wanted() {
                 return;
@@ -2118,6 +2148,11 @@ impl Worker {
             return Ok(false);
         }
         self.cancel.store(false, Ordering::Relaxed);
+        // Stopped in between: that stop's cancel was just cleared, so put it back.
+        if self.stopped() {
+            self.cancel.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
         let asked = matches!(&input, Input::Heard { text, .. } if asks_for_answer(text));
         let request = match input {
             Input::Heard { kind, text, call, over } => {
@@ -2191,7 +2226,7 @@ impl Worker {
             std::thread::sleep(Duration::from_millis(1_500 + 40 * said.len().min(200) as u64));
         }
         // A reply is likely after a question; after a plain report it is still welcome.
-        Ok(!self.cancel.load(Ordering::Relaxed) && !said.trim().is_empty())
+        Ok(!over() && !said.trim().is_empty())
     }
 }
 
@@ -2328,6 +2363,116 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A brain that works on a request until it is stopped.
+    struct Busy(Sender<String>);
+
+    impl Brain for Busy {
+        fn label(&self) -> String {
+            "busy".into()
+        }
+        fn turn(&mut self, user: &str, out: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<String> {
+            out("Let me see. ");
+            let _ = self.0.send(user.to_owned());
+            let started = Instant::now();
+            while !cancel.load(Ordering::Relaxed) {
+                assert!(started.elapsed() < Duration::from_secs(20), "never stopped");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok("Let me see.".into())
+        }
+        fn reset(&mut self, _system: String) {}
+    }
+
+    /// A session without a microphone or a voice, its events, and what its brain was asked.
+    fn silent_session(name: &str) -> (Session, Receiver<Event>, Receiver<String>) {
+        let mut cfg = Config::default();
+        cfg.agent.speak = false;
+        cfg.dictation.sounds = false;
+        let cfg = Arc::new(cfg);
+        let bench = tools::testing::bench(name, true, Arc::new(tools::NoScreen));
+        let (asked_tx, asked) = mpsc::channel();
+        let rt: &'static Runtime = Box::leak(Box::new(tokio::runtime::Builder::new_current_thread().build().unwrap()));
+        let core = Arc::new(Core {
+            cfg: cfg.clone(),
+            tools: bench.tools,
+            brain: Mutex::new(Box::new(Busy(asked_tx))),
+            may_fall_back: AtomicBool::new(false),
+            rt,
+        });
+        let (tx, rx) = mpsc::channel();
+        let session = Session {
+            cfg,
+            stt: Arc::new(Transcriber::new(PathBuf::new(), PathBuf::new(), 0)),
+            core,
+            speaker: Arc::new(Speaker::new("", 200)),
+            quiet: Default::default(),
+            cancel: Default::default(),
+            tx,
+            ids: AtomicU64::new(0),
+            current: Default::default(),
+            gesture: Gesture::default(),
+            swallow_up: false,
+            recording: None,
+            working: None,
+            waiting_notes: Vec::new(),
+            last_active: Instant::now(),
+            fresh: true,
+            ticks: 0,
+            busy: Default::default(),
+            _wake: None,
+            queue: Default::default(),
+            cut_in_stop: Default::default(),
+            call: Call::None,
+            hearing: 0,
+            stops: 0,
+            cut_off: None,
+        };
+        (session, rx, asked)
+    }
+
+    fn request(text: &str) -> Input {
+        Input::Heard { kind: Kind::Key, text: text.into(), call: None, over: None }
+    }
+
+    const SOON: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn stop_ends_the_work_and_does_not_listen_for_more() {
+        let (mut s, rx, asked) = silent_session("stop-work");
+        s.begin(request("how many mails do I have?"));
+        asked.recv_timeout(SOON).unwrap();
+        s.queue.push_back((Kind::Key, "and then this".into()));
+        s.on_escape();
+        assert!(s.queue.is_empty());
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
+    }
+
+    #[test]
+    fn stop_reaches_a_request_still_waiting_for_the_brain() {
+        let (mut s, rx, asked) = silent_session("stop-waiting");
+        let core = s.core.clone();
+        let brain = core.brain.lock().unwrap();
+        s.begin(request("open Ghostty"));
+        s.on_escape();
+        drop(brain);
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
+        assert!(asked.try_recv().is_err(), "the stopped request ran anyway");
+    }
+
+    #[test]
+    fn stop_while_it_transcribes_drops_what_was_said() {
+        let (mut s, rx, asked) = silent_session("stop-hearing");
+        s.hearing = 1;
+        let before = s.stops;
+        let tx = s.tx.clone();
+        tx.send(Event::Escape).unwrap();
+        tx.send(Event::Heard(Kind::FollowUp, Some("open Ghostty".into()), before)).unwrap();
+        tx.send(Event::Stop).unwrap();
+        s.run(rx);
+        assert_eq!((s.hearing, s.stops), (0, before + 1));
+        assert!(asked.recv_timeout(Duration::from_millis(200)).is_err(), "it acted on it after the stop");
+    }
 
     #[test]
     #[allow(clippy::single_range_in_vec_init)]

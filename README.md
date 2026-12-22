@@ -303,7 +303,7 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 
 Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
 and talk, or tap it for hands-free, or just say **"wisp"** or **"whisp"** (its small model is
-fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape stops it.
+fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape, or Stop on its card, stops it at any point.
 
 **How it talks.** It speaks only when it has something to tell you: an answer, an address, a
 failure, or a question, and keeps it short; ask for more if you want it. "Play Zara Zara" just plays it.
