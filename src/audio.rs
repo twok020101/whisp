@@ -164,7 +164,12 @@ pub fn is_built_in(name: &str) -> bool {
 /// Whether sound goes to headphones (so the microphone does not hear whisp talking).
 pub fn output_is_headphones() -> bool {
     let Some(device) = cpal::default_host().default_output_device() else { return false };
-    let name = device.name().unwrap_or_default().to_lowercase();
+    is_headset(&device.name().unwrap_or_default())
+}
+
+/// Whether an audio device is worn on the head, by its name.
+pub fn is_headset(name: &str) -> bool {
+    let name = name.to_lowercase();
     ["airpods", "headphone", "earpods", "buds", "beats", "headset"].iter().any(|w| name.contains(w))
 }
 
@@ -278,8 +283,12 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 /// click: the level one frame in twenty exceeds) are brought to about -20 dBFS, by at most
 /// 36 dB, and never so far that a peak clips. Speech already loud enough is left alone.
 pub fn leveled(samples: &[f32]) -> Vec<f32> {
+    leveled_by(samples, 63.0)
+}
+
+/// `leveled`, by at most `max_gain` times.
+pub fn leveled_by(samples: &[f32], max_gain: f32) -> Vec<f32> {
     const TARGET: f32 = 0.1;
-    const MAX_GAIN: f32 = 63.0;
     let mut frames: Vec<f32> = samples.chunks(320).map(rms).collect();
     if frames.is_empty() {
         return Vec::new();
@@ -291,7 +300,7 @@ pub fn leveled(samples: &[f32]) -> Vec<f32> {
         return samples.to_vec();
     }
     let gain = (TARGET / loud)
-        .min(MAX_GAIN)
+        .min(max_gain)
         .min(0.95 / peak.max(1e-6))
         .max(1.0);
     samples.iter().map(|s| s * gain).collect()

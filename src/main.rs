@@ -30,6 +30,7 @@ mod permissions;
 mod platform;
 mod prices;
 mod profiles;
+mod room;
 mod roster;
 mod serve;
 mod setup;
@@ -102,6 +103,10 @@ enum Command {
     },
     /// Record a meeting now, until Ctrl+C. Captures Teams audio when Teams is running.
     Meeting {
+        /// People are sitting around the laptop: keep everyone the microphone hears, along with
+        /// a call or anything else the Mac plays.
+        #[arg(long)]
+        room: bool,
         /// Title for the note.
         title: Vec<String>,
     },
@@ -637,12 +642,12 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
         Command::Transcribe { file, language, notes } => transcribe_file(&cfg, &file, &language, notes),
-        Command::Meeting { title } => {
-            let title = if title.is_empty() { format!("Meeting {}", chrono::Local::now().format("%H:%M")) } else { title.join(" ") };
+        Command::Meeting { title, room } => {
+            let title = if title.is_empty() { format!("{} {}", if room { "Room meeting" } else { "Meeting" }, chrono::Local::now().format("%H:%M")) } else { title.join(" ") };
             let (stt, llm) = engines(&cfg)?;
             let objects = platform::call_state(&cfg.meeting.apps).map(|s| s.process_objects).unwrap_or_default();
             let quit = ctrl_c()?;
-            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, objects)?;
+            let session = meeting::Session::start(cfg.clone(), stt.clone(), llm, title, objects, room)?;
             println!("  Ctrl+C to stop");
             while !quit.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(200));
@@ -787,6 +792,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
                     }) {
                         Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop"),
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
+                        Ok(meeting::Toggled::Widened) => {} // `toggle` never widens
                         Err(e) => log::warn!("meeting shortcut: {e:#}"),
                     },
                     platform::Hit::Agent(k) => agent.key(k),

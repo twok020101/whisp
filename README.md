@@ -119,6 +119,7 @@ is missing.
 | `whisp run` | The same without the UI (headless, e.g. for a login item) |
 | `whisp run --no-meetings` | Dictation only |
 | `whisp meeting [title]` | Record a meeting now, until Ctrl+C |
+| `whisp meeting --room [title]` | Record a [room meeting](#room-meetings): everyone around the laptop, and a call if there is one |
 | `whisp transcribe file.m4a [--notes]` | Transcribe a recording (WAV, MP3, M4A, FLAC) |
 | `whisp calls` | Is Teams in a call right now, and which processes |
 | `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
@@ -190,6 +191,32 @@ be to count as background. `only_my_voice = false` turns it all off.
 - **Files:** `~/Notes/whisp/2026-12-15 1030 Teams call 10:30.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved.
+
+### Room meetings
+
+For a meeting where people sit around the laptop: everybody in the room, or some in the room and
+some on Teams, Google Meet or any other call. Pick **Room meeting** in the app (window or menu bar),
+press `M` in the terminal, or run `whisp meeting --room`.
+
+- **Everyone is kept.** The microphone is the room, so the filter that keeps only your voice is off,
+  and so is the rule that leaves the microphone out while Teams shows you muted.
+- **The call too.** Whatever the Mac plays is recorded as a second track, in any app or browser,
+  including a call that starts later. Nothing playing is fine.
+- **Already on a call that whisp is recording?** **Add the room** (or `M`) takes in the people
+  around you from that moment. That recording still ends with the call; one you started as a room
+  meeting ends when you stop it.
+- **Names.** Lines from the microphone say `Room` while the meeting runs. When it ends, the voices
+  are told apart: you by your voiceprint (`whisp agent voice` teaches it), colleagues whose voices
+  whisp knows by name, the rest as `Speaker 1`, `Speaker 2`, numbered across the room and the call.
+  Name them once in the note and whisp knows them next time. This needs the speaker models
+  (`whisp models pull`).
+- **Microphone.** The Mac's default input is used, so a conference microphone works. If that is a
+  headset such as AirPods, which hears only you, the Mac's own microphone is used instead.
+- **Limits.** The call heard through the speakers is taken out of the room's track by its loudness,
+  so someone in the room talking quietly over a person on the call can be lost. Two people in the
+  room talking at once share one line. Put the laptop in the middle of the table.
+
+Let people know they are being recorded; many places require it.
 
 ### Names of the other people
 

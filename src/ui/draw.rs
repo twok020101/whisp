@@ -602,7 +602,7 @@ impl App {
     fn draw_meetings_column(&mut self, f: &mut Frame, area: Rect, st: &Status) {
         let alert = st.alerts.first().filter(|a| a.at.elapsed() < Duration::from_secs(3600)).cloned();
         let recording = st.meeting.is_some();
-        let meet_h = if recording { area.height.saturating_sub(if alert.is_some() { 9 } else { 0 }).max(6) } else { 8 };
+        let meet_h = if recording { area.height.saturating_sub(if alert.is_some() { 9 } else { 0 }).max(6) } else { 9 };
         let mut constraints = vec![Constraint::Length(meet_h.min(area.height))];
         if alert.is_some() {
             constraints.push(Constraint::Length(9));
@@ -648,6 +648,11 @@ impl App {
                     keycap("m"),
                     label(" stops and writes the notes"),
                 ]),
+                if st.meeting_room {
+                    Line::from(dim("Everyone here is recorded, and any call."))
+                } else {
+                    Line::from(vec![keycap("M"), label(" adds the people around the laptop")])
+                },
                 Line::default(),
             ];
             let me = m.my_name.clone();
@@ -731,6 +736,7 @@ impl App {
                 },
             ),
             kv("Record now", start),
+            kv("In a room", vec![keycap("M"), label(if narrow { " everyone here" } else { " everyone here, and any call" })]),
             kv("Voices", voices),
             kv("Name alerts", alerts),
         ];
@@ -1539,7 +1545,7 @@ impl App {
 
     fn draw_help(&mut self, f: &mut Frame, area: Rect) {
         let groups: [(&str, &[(&str, &str)]); 7] = [
-            ("Everywhere", &[("ctrl+k", "commands"), ("1 … 6", "go to a screen"), ("m", "record a meeting"), ("?", "this help"), ("q", "quit")]),
+            ("Everywhere", &[("ctrl+k", "commands"), ("1 … 6", "go to a screen"), ("m", "record a meeting"), ("M", "record a room"), ("?", "this help"), ("q", "quit")]),
             ("Now", &[("Enter", "next setup step"), ("c", "copy the last dictation")]),
             ("History", &[("↑↓", "choose"), ("c", "copy"), ("C", "copy as heard"), ("a", "add a word")]),
             ("Agent", &[("o", "switch it on or off"), ("space", "talk to it"), ("/", "search what it did"), ("c", "copy a request")]),
