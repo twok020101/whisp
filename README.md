@@ -37,9 +37,9 @@ whisp is built for workplaces that allow only their own AI accounts.
 - **Who said what.** whisp reads who is in the call and who is muted from the Teams window, the
   way a screen reader does, and learns each voice for the next call. See
   [Names of the other people](#names-of-the-other-people).
-- **Small.** A Rust engine with a SwiftUI app: about 35 MB for the app and 20 MB for the engine
-  when idle. The speech model (about 1 GB) loads on the first dictation or call and is freed
-  after 10 idle minutes.
+- **Small.** A Rust engine with a SwiftUI app: 56 MB on disk, and about 160 MB of memory in all
+  while it waits for its wake word ([measured](bench/README.md#results)). The speech model (about
+  1 GB) loads on the first dictation or call and is freed after 10 idle minutes.
 - **English, Hindi and Hinglish.** Hindi is written in Devanagari, and the English words of
   Hinglish stay in English.
 
@@ -313,7 +313,7 @@ there.
 
 **Resources.** Nothing extra loads until you use it. The wake word adds a small Whisper model
 (base.en, about 60 MB, downloaded the first time) that listens on the built-in microphone (so
-AirPods stay in music quality): a quiet room costs nothing, and each sentence said near the Mac
+AirPods stay in music quality): a quiet room costs little, and each sentence said near the Mac
 costs one short check of its first two seconds. It only wakes the main pipeline when the
 sentence starts with the name. `whisp agent wake-test` shows each step if it never wakes. Run `whisp agent voice` once (30 seconds of reading aloud) and the agent acts only on your voice, or your whisper, when it wakes or listens on its own; see [how it hears only you](docs/hearing-you.md). Speech out uses the Mac's own voices.
 
@@ -441,8 +441,10 @@ people = false               # carry voiceprints too
 
 ## Resource use
 
-About 30 MB when idle. The speech model (about 1 GB) loads on the first dictation or call and is
-freed after 10 idle minutes. Transcribing uses the GPU for a second or two per sentence.
+About 160 MB when idle with the agent's wake word on, for Whisp.app and the engine together; most
+of it is the small model that listens for the word ([how it was measured](bench/README.md#results)).
+With the agent off it needs less. The speech model (about 1 GB) loads on the first dictation or
+call and is freed after 10 idle minutes. Transcribing uses the GPU for a second or two per sentence.
 
 ## Development
 

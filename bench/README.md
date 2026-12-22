@@ -18,3 +18,17 @@ To compare fairly:
 - Publish the first line of the output (the Mac and the macOS version) with the table.
 
 Results, good or bad for whisp, are welcome as an issue or a pull request.
+
+## Results
+
+Apple M3, 16 GB, macOS 27.0.1, 22 December 2026. One run with `SETTLE=180`: each app was opened,
+left alone for three minutes, then measured for 30 seconds.
+
+| App | Version | Memory | Idle CPU | Processes | On disk |
+|---|---|---|---|---|---|
+| Whisp | 2.3.0 | 161 MB | 3.1% | 2 | 56 MB |
+| Wispr Flow | 1.6.1865 | 822 MB | 4.3% | 14 | 624 MB |
+
+whisp's agent was on, listening for its wake word, and its main speech model (about 1 GB) was not
+loaded. The app itself is a small part of the memory; most belongs to the engine, which keeps the
+wake word's model ready. One 30-second reading is too short to call the CPU difference real.

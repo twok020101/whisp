@@ -41,8 +41,9 @@ names work on Teams only today; other apps get `Speaker 1`, `Speaker 2`. Names f
 
 ## How much memory does it use?
 
-About 35 MB for Whisp.app and 20 MB for the engine when idle. The speech model takes about 1 GB
-while loaded: it loads on the first dictation or call and is freed after 10 idle minutes
+About 160 MB when idle, for Whisp.app and the engine together, with the agent on and listening for
+its wake word ([how it was measured](../bench/README.md#results)). With the agent off it needs
+less. The speech model takes about 1 GB while loaded: it loads on the first dictation or call and is freed after 10 idle minutes
 (`unload_after_minutes`).
 
 ## I don't have Bedrock. Can I use it?
