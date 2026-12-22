@@ -170,25 +170,21 @@ struct HomeView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            HStack(alignment: .bottom) {
-                Text(greeting).font(Night.font(22)).tracking(-0.5).foregroundStyle(Night.head)
-                Spacer()
-                HStack(spacing: 16) {
-                    if let s = m.stats {
-                        HStack(spacing: 16) {
-                            stat("\(s.week.words.formatted())", "words this week")
-                            Rectangle().fill(Night.rule).frame(width: 1, height: 22)
-                            stat("\(s.week.minutesSaved) min", "saved typing")
-                            Rectangle().fill(Night.rule).frame(width: 1, height: 22)
-                            stat("\(s.week.meetings)", "meetings")
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, 8)
-                        .background(RoundedRectangle(cornerRadius: 10).fill(Night.innerCard))
+            // The numbers move under the greeting when the window is too narrow for one row.
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .bottom, spacing: 16) {
+                    greetingText
+                    Spacer(minLength: 0)
+                    numbers
+                    meetingButtons
+                }
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(alignment: .bottom, spacing: 16) {
+                        greetingText
+                        Spacer(minLength: 0)
+                        meetingButtons
                     }
-                    if m.meeting == nil { RoomButton() }
-                    Button { m.toggleMeeting() } label: {
-                        Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
-                    }.buttonStyle(PrimaryButton())
+                    numbers
                 }
             }
 
@@ -262,6 +258,53 @@ struct HomeView: View {
         }
     }
 
+    private var greetingText: some View {
+        Text(greeting).font(Night.font(22)).tracking(-0.5).foregroundStyle(Night.head).lineLimit(1)
+    }
+
+    @ViewBuilder private var numbers: some View {
+        if let s = m.stats {
+            HStack(spacing: 16) {
+                stat("\(s.week.words.formatted())", "words this week")
+                Rectangle().fill(Night.rule).frame(width: 1, height: 22)
+                stat("\(s.week.minutesSaved) min", "saved typing")
+                Rectangle().fill(Night.rule).frame(width: 1, height: 22)
+                stat("\(s.week.meetings)", "meetings")
+            }
+            .fixedSize()
+            .padding(.horizontal, 14).padding(.vertical, 8)
+            .background(RoundedRectangle(cornerRadius: 10).fill(Night.innerCard))
+        }
+    }
+
+    private var meetingButtons: some View {
+        HStack(spacing: 16) {
+            if m.meeting == nil { RoomButton() }
+            Button { m.toggleMeeting() } label: {
+                Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
+            }.buttonStyle(PrimaryButton())
+        }
+        .fixedSize()
+    }
+
+    private func soFar(_ seconds: Int) -> some View {
+        Text("\(seconds / 60) min so far").font(Night.font(10)).foregroundStyle(Night.innerMeta).lineLimit(1)
+    }
+
+    private var liveButtons: some View {
+        HStack {
+            if m.meeting?.room == true {
+                Label("Room", systemImage: "person.3.fill").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+            } else {
+                Button("Add the room") { m.recordRoom() }.buttonStyle(GhostButton())
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Night.innerMeta.opacity(0.5), lineWidth: 1))
+                    .help("People are sitting around this Mac: record them too")
+            }
+            Button("End and write notes") { m.toggleMeeting() }.buttonStyle(DangerButton())
+        }
+        .fixedSize()
+    }
+
     private func liveCard(_ title: String, _ seconds: Int) -> some View {
         CardBox {
             VStack(alignment: .leading, spacing: 12) {
@@ -280,16 +323,9 @@ struct HomeView: View {
                 .padding(.horizontal, 12).padding(.vertical, 10)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
-                HStack {
-                    Text("\(seconds / 60) min so far").font(Night.font(10)).foregroundStyle(Night.innerMeta)
-                    Spacer()
-                    if m.meeting?.room == true {
-                        Label("Room", systemImage: "person.3.fill").font(Night.font(10)).foregroundStyle(Night.innerMeta)
-                    } else {
-                        Button("Add the room") { m.recordRoom() }.buttonStyle(GhostButton())
-                            .help("People are sitting around this Mac: record them too")
-                    }
-                    Button("End and write notes") { m.toggleMeeting() }.buttonStyle(DangerButton())
+                ViewThatFits(in: .horizontal) {
+                    HStack { soFar(seconds); Spacer(minLength: 0); liveButtons }
+                    VStack(alignment: .leading, spacing: 8) { soFar(seconds); liveButtons }
                 }
             }
         }
