@@ -4,6 +4,8 @@ Dictation, meeting notes with real speaker names, and a voice agent for macOS. S
 transcribed on your Mac, and text goes only to the AI account you already have, or to a model on
 your own Mac.
 
+[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [Questions](docs/faq.md)
+
 <!-- The demo video goes here. -->
 
 - **Dictation:** hold Right Option (or your own shortcut), speak, let go. The text is pasted where

@@ -1,6 +1,8 @@
-# The page makes no outside requests. This holds it to that: nothing can be fetched or sent,
-# and an analytics script added on the way would not run.
+# The page makes no outside requests, and this holds it to that: nothing can be fetched or sent.
+# no-transform keeps Cloudflare from adding its analytics and bot-check scripts to the page
+# (it also turns off compression, which the page is small enough to do without).
 /*
+  Cache-Control: public, max-age=0, must-revalidate, no-transform
   Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
