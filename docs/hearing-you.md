@@ -67,7 +67,7 @@ The slips are between voices that sound alike (same sex, age and language).
 While whisp talks it listens on the Mac's own microphone, takes its own voice out of what it hears
 (WebRTC's echo canceller, `src/agent/ears.rs`), and falls silent as soon as someone talks. Then it
 finds out who: your voice, and it listens; anything else, and it goes on from where it stopped.
-Before it has learnt your voice, anyone can stop it, except in the first seconds on speakers.
+Before it has learnt your voice, anyone can stop it, except in the first five seconds on speakers.
 
 Measured in a simulated room (an echoing speaker that distorts a little), five public voices as
 whisp, four as you, 16 pairs. "Goes quiet" is the median time after your first sound.
@@ -76,8 +76,8 @@ whisp, four as you, 16 pairs. "Goes quiet" is the median time after your first s
 | --- | --- | --- | --- | --- |
 | Not at all (headphones) | 0.13 s | 0.6 s | 0 of 16 | never |
 | About as loud as you | 0.16 s | 0.6 s | 0 of 16 | never |
-| Louder than you (about 8 dB) | 0.16 s | 0.6 s | 0 of 16 | never |
-| Far louder (about 18 dB) | 0.7 s | 1.2 s | 2 of 16 | a pause in 1 of 5 answers |
+| Louder than you (about 8 dB) | 0.19 s | 0.6 s | 0 of 16 | never |
+| Far louder (about 18 dB) | 0.3 s | 0.7 s | 2 of 16 | once in 16 answers, and once took its own voice for yours |
 
 Not tried yet on a real Mac's speakers and microphone.
 

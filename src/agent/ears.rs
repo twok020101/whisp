@@ -25,12 +25,12 @@ const TALKING: usize = 14;
 const WINDOW: usize = 30;
 /// Until the canceller has heard whisp for this long it still lets some of it through, so only
 /// a voice known to be the user's counts.
-const LEARNING: usize = 5 * FPS / 2;
+const LEARNING: usize = 5 * FPS;
 /// The share of those frames with a pitch: a voice, not a keyboard or a door.
 const VOICED: f32 = 0.3;
 const VOICED_PEAK: f32 = 0.6;
 /// Kept from before the talking was noticed, so its first sound is not lost.
-const BEFORE: usize = 25;
+const BEFORE: usize = 50;
 /// Cleaned sound kept, in frames.
 const KEEP: usize = 8 * FPS;
 
@@ -279,8 +279,12 @@ pub(crate) mod tests {
             for i in 0..n {
                 let t = i as f32 / n as f32;
                 phase += (from + (to - from) * t) / RATE as f32;
-                let buzz: f32 = colour.iter().enumerate().map(|(h, c)| c * (std::f32::consts::TAU * phase * (h + 1) as f32).sin()).sum::<f32>() + breath * (dice() * 2.0 - 1.0);
+                let buzz: f32 = colour.iter().enumerate().map(|(h, c)| c * (std::f32::consts::TAU * phase * (h + 1) as f32).sin()).sum::<f32>() + breath * 3.0 * (dice() * 2.0 - 1.0);
                 out.push(loud * (std::f32::consts::PI * t).sin().sqrt() * buzz);
+            }
+            // Words end, and people breathe.
+            if dice() < 0.4 {
+                out.extend(std::iter::repeat_n(0.0, (RATE as f32 * (0.05 + 0.25 * dice())) as usize));
             }
         }
         out.truncate((secs * RATE as f32) as usize);
