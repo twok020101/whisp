@@ -1,0 +1,6 @@
+# The page makes no outside requests. This holds it to that: nothing can be fetched or sent,
+# and an analytics script added on the way would not run.
+/*
+  Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
