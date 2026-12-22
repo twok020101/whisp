@@ -25,6 +25,10 @@ to disk.
 - **Claude Code**: whisp starts the `claude` program that is already installed and signed in on
   the Mac. That program connects wherever your Claude Code is set up to connect. whisp never reads
   or stores its sign-in.
+- **`provider = "openai"`**: the address you typed in `[llm] base_url`, and no other. whisp does
+  not follow redirects. If that address is on this Mac (Ollama, LM Studio), the text never leaves
+  it. The key comes from an environment variable or a command you name, is sent only to that
+  address, and is never written to the config or the logs. `"auto"` never picks this.
 - **`provider = "none"`**: nothing is sent. Dictation is pasted as heard and meetings are saved as
   transcripts.
 
@@ -51,6 +55,7 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | Data | Where |
 |---|---|
 | Meeting notes and transcripts | `[meeting] notes_dir` (Markdown files) |
+| What `whisp sync` last saw | `sync-state.json` in `~/Library/Application Support/whisp` |
 | Settings and your dictionary | `~/.config/whisp/config.toml` |
 | Voiceprints (numbers, never audio) | `voices.json` in `~/Library/Application Support/whisp` |
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
@@ -65,5 +70,6 @@ what it reads to its own model, so connect only agents your organization allows.
 ## Promises
 
 - No analytics or telemetry in the app.
-- No account and no whisp-run server.
+- No account and no whisp-run server. [Sync](several-macs.md) is off until you choose a folder,
+  and then only reads and writes files in it.
 - A new host is added to this page in the same change that adds it to the code.

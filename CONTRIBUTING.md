@@ -37,8 +37,9 @@ would rewrite every file. Match the style of the code around your change.
   `src/platform/mac/`. `whisp probe-teams` dumps what a call window exposes to Accessibility;
   the same approach works for Zoom, Meet and Slack. Open an issue first so two people don't do
   the same app.
-- **A model provider.** A provider only has to clean a dictation and write meeting notes; see the
-  top of `src/llm.rs`.
+- **A model provider.** Most servers already work through `provider = "openai"`
+  ([docs/models.md](docs/models.md)). For one that doesn't, a provider only has to clean a
+  dictation and write meeting notes; see the top of `src/llm.rs`.
 - **A language.** Meeting language detection is tuned for English and Hindi today.
 - Anything on the [roadmap](ROADMAP.md), and issues labelled `good first issue`.
 

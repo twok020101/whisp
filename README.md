@@ -1,7 +1,8 @@
 # whisp
 
 Dictation, meeting notes with real speaker names, and a voice agent for macOS. Speech is
-transcribed on your Mac, and text goes only to the AI account you already have.
+transcribed on your Mac, and text goes only to the AI account you already have, or to a model on
+your own Mac.
 
 <!-- The demo video goes here. -->
 
@@ -25,8 +26,11 @@ transcribed on your Mac, and text goes only to the AI account you already have.
 whisp is built for workplaces that allow only their own AI accounts.
 
 - **Nothing new to approve.** There is no whisp account, no whisp server and no analytics. whisp
-  uses the AWS profile already on your Mac (Amazon Bedrock) or the Claude Code you are already
-  signed in to. There are no credentials in this repo or in the config.
+  uses the AWS profile already on your Mac (Amazon Bedrock), the Claude Code you are already
+  signed in to, or your company's own gateway, Azure or Vertex. There are no credentials in this
+  repo or in the config.
+- **Fully offline if you want.** Point it at Ollama or LM Studio and nothing leaves the Mac. See
+  [Choosing the model](docs/models.md).
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Voiceprints are numbers,
   never audio. [What leaves your Mac](docs/privacy.md) lists every host whisp
   contacts, so you can check it yourself.
@@ -50,10 +54,10 @@ How it differs from tools you may know (December 2026; corrections are welcome):
 | Built with | Rust, SwiftUI | Electron | Tauri, Rust | Electron |
 
 Limits to know before you install: whisp needs macOS 14.4 or later, speaker names work on Teams
-only (other call apps get `Speaker 1`, `Speaker 2`), and cleanup and notes need Bedrock or Claude
-Code (with `provider = "none"`, whisp pastes what it heard and saves transcripts only). whisp records on your own
-Mac and does not announce itself, so tell the people on the call; see
-[Questions people ask](docs/faq.md).
+only (other call apps get `Speaker 1`, `Speaker 2`), and cleanup and notes need a
+[text model](docs/models.md) (with `provider = "none"`, whisp pastes what it heard and saves
+transcripts only). whisp records on your own Mac and does not announce itself, so tell the people
+on the call; see [Questions people ask](docs/faq.md).
 
 ## Install
 
@@ -64,17 +68,23 @@ transcribe slower.
 npm install -g whisp-cli      # installs the `whisp` command for your Mac's chip
 whisp models pull             # about 575 MB, once
 whisp init-config             # optional: writes ~/.config/whisp/config.toml
-whisp test-llm                # checks Bedrock access
+whisp test-llm                # checks that the text model answers
 whisp                         # start (terminal UI)
 whisp app install             # optional: Whisp.app in the menu bar, using the same engine
 ```
+
+whisp is signed with its own certificate, not one from Apple, and is not notarised. Installed
+through npm it opens without a warning, because npm does not mark what it downloads as coming from
+the internet. macOS still asks you for each permission below. See
+[Why isn't whisp notarised?](docs/faq.md#why-isnt-whisp-notarised)
 
 whisp keeps itself up to date: once a day it checks npm and installs a newer version in the
 background, used from the next start (`[update]` below turns that into a notice, or off). Run
 `whisp update` to update now, or `whisp update --check` to only look.
 
 Each release also attaches the binaries to its [GitHub release](https://github.com/twok020101/whisp/releases).
-Those are not signed, so after downloading run `xattr -d com.apple.quarantine whisp`.
+A browser marks what it downloads, so macOS blocks those until you run
+`xattr -d com.apple.quarantine whisp`.
 
 To build from source instead (needs Rust and cmake):
 
@@ -113,11 +123,13 @@ is missing.
 | `whisp calls` | Is Teams in a call right now, and which processes |
 | `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
 | `whisp models pull` / `list` | Download or list the speech models |
-| `whisp models bedrock [filter]` | Text models your AWS account can call |
-| `whisp stats [--days 30]` | Usage, accuracy proxies and Bedrock cost |
+| `whisp models text [filter]` | Text models your provider offers |
+| `whisp stats [--days 30]` | Usage, accuracy proxies and model cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
+| `whisp sync [folder] [--people] [--off]` | Keep the same dictionary and settings on [several Macs](docs/several-macs.md) through a folder you choose |
+| `whisp export [file]` / `whisp import <file>` | Move them once, as a file |
 | `whisp start` / `whisp stop` | Run in the background without a terminal (log in `whisp.log`) |
 | `whisp agent on` / `off` / `status` | Turn the voice agent on or off, and see which brain it uses |
 | `whisp agent voice` | Teach the agent your voice, so it ignores other people |
@@ -225,7 +237,7 @@ it can contain names and meeting text, so check it before sharing any part of it
 
 - **Home:** settings, current models, the last dictation (what was heard, what was pasted) and a
   live log. `m` starts or stops a manual meeting recording.
-- **Models:** every Bedrock text model and inference profile your account has, listed live.
+- **Models:** every text model your provider offers, listed live.
   `/` filters, `c` uses the selected one for cleanup, `n` for notes (saved to the config file),
   `t` runs a speed test on your last dictation, `i` types a model ID by hand, `r` reloads.
 - **Notes:** your meeting notes, newest first, with a preview. `/` searches, `r` rewrites the notes
@@ -248,9 +260,9 @@ it can contain names and meeting text, so check it before sharing any part of it
 *speech confidence* (Whisper's own mean token probability) and *words kept by cleanup* (how much
 of what you said survived the cleanup model). High both means few corrections.
 
-**About cost:** estimated from the token counts Bedrock returns, at Anthropic list prices. Bedrock
+**About cost:** estimated from the token counts the model returns, at list prices. Bedrock
 prices can differ by region and model; set your own in `[prices]`. Models without a price show
-"no price". The stats log (`stats.jsonl` in the data folder) holds counts and timings only, never text.
+"no price", and a model on your own Mac costs nothing. The stats log (`stats.jsonl` in the data folder) holds counts and timings only, never text.
 
 ## Voice agent
 
@@ -358,6 +370,7 @@ language = "en"
 cleanup = true               # send to the cleanup model before pasting
 words = ["Kubernetes", "Bedrock"]   # your dictionary: names and terms to spell right
 replacements = { "cube control" = "kubectl" }   # heard = written, whole words, any case
+team_file = ""               # a dictionary your team shares (docs/several-macs.md)
 auto_stop_seconds = 2.0      # hands-free dictation ends after this much silence; 0 = press again
 live_preview = true          # show the words while you speak
 overlay = true               # the floating panel while dictating
@@ -381,7 +394,11 @@ unload_after_minutes = 10    # frees ~1 GB when idle
 
 [llm]
 provider = "auto"            # Bedrock if this Mac has aws_profile, else the signed-in Claude Code;
-                             # or "bedrock", "claude-code", "none" (raw dictation, transcript-only meetings)
+                             # or "bedrock", "claude-code", "openai" (any OpenAI-compatible server),
+                             # "none" (raw dictation, transcript-only meetings). See docs/models.md
+base_url = ""                # for "openai": http://localhost:11434/v1 is Ollama on this Mac
+api_key_env = ""             # the name of the variable that holds its key, never the key
+api_key_command = ""         # or a command that prints the key
 aws_profile = "claude-code"
 aws_region = ""              # empty uses the profile's Region
 cleanup_model = "global.anthropic.claude-haiku-5-5"
@@ -413,6 +430,10 @@ quiet_in_calls = true        # answers in the overlay, never aloud, during calls
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"
 check_hours = 24
+
+[sync]                       # `whisp sync <folder>` sets these (docs/several-macs.md)
+folder = ""
+people = false               # carry voiceprints too
 
 [prices]                     # USD per million tokens, matched by part of the model ID
 "haiku-5-5" = { input = 0.10, output = 0.50 }
