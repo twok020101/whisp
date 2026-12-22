@@ -84,6 +84,9 @@ pub fn load() -> Vec<Event> {
         .unwrap_or_default()
 }
 
+/// Put before the name of a model that runs on this Mac: it costs nothing.
+pub const LOCAL: &str = "local/";
+
 /// Price per million tokens for a model: your `[prices]` entry if any (the exact ID, else the
 /// longest entry contained in it), else LiteLLM's price list as ccusage reads it (see prices.rs).
 /// The flag says the price came from your settings.
@@ -93,6 +96,9 @@ pub fn price_for(model: &str, configured: &BTreeMap<String, Price>) -> Option<(P
     }
     if let Some((_, p)) = configured.iter().filter(|(k, _)| model.contains(k.as_str())).max_by_key(|(k, _)| k.len()) {
         return Some((p.clone(), true));
+    }
+    if model.starts_with(LOCAL) {
+        return Some((Price { input: 0.0, output: 0.0 }, false));
     }
     crate::prices::lookup(model, &crate::prices::table()).map(|(input, output)| (Price { input, output }, false))
 }

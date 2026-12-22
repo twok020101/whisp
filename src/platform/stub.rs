@@ -80,6 +80,10 @@ pub fn probe_teams(_out_dir: &Path, _seconds: u64) -> Result<PathBuf> {
     bail!(ONLY_MAC)
 }
 
+pub fn probe_app(_out_dir: &Path, _seconds: u64, _name: &str, _mask: bool) -> Result<PathBuf> {
+    bail!(ONLY_MAC)
+}
+
 pub fn play_sound(_name: &str) {}
 
 pub fn run_overlay() -> Result<()> {

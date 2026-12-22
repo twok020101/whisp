@@ -3,7 +3,8 @@
 ## How is whisp different from other dictation and meeting tools?
 
 Three things together: it names the speakers in Teams calls without a bot, it needs no account
-because it uses the AI access you already have (Amazon Bedrock or Claude Code), and it is a small
+because it uses the AI access you already have (Amazon Bedrock, Claude Code, your company's
+gateway, or a model on your own Mac), and it is a small
 native app. The table in the [README](../README.md#why-whisp) compares it with the tools people
 ask about most. If you only want offline dictation, [Handy](https://github.com/cjpais/Handy) is
 excellent.
@@ -40,15 +41,53 @@ names work on Teams only today; other apps get `Speaker 1`, `Speaker 2`. Names f
 
 ## How much memory does it use?
 
-About 35 MB for Whisp.app and 20 MB for the engine when idle. The speech model takes about 1 GB
-while loaded: it loads on the first dictation or call and is freed after 10 idle minutes
+About 160 MB when idle, for Whisp.app and the engine together, with the agent on and listening for
+its wake word ([how it was measured](../bench/README.md#results)). With the agent off it needs
+less. The speech model takes about 1 GB while loaded: it loads on the first dictation or call and is freed after 10 idle minutes
 (`unload_after_minutes`).
 
 ## I don't have Bedrock. Can I use it?
 
-Yes, with the Claude Code installed on your Mac (`provider = "claude-code"`), or with no model at
-all (`provider = "none"`: raw dictation and transcript-only meetings). Other providers, including
-local models, are on the [roadmap](../ROADMAP.md).
+Yes: with the Claude Code installed on your Mac, with a model on your own Mac (Ollama, LM Studio),
+or with anything that speaks OpenAI's protocol, such as Azure, Vertex or a company gateway.
+[Choosing the model](models.md) has a config for each. With `provider = "none"` it works with no
+model at all: raw dictation and transcript-only meetings.
+
+The voice agent is the exception: it needs Bedrock or Claude Code.
+
+## Can it work with nothing leaving the Mac?
+
+Yes. Speech is always transcribed on the Mac. Add a [local text model](models.md#on-this-mac-offline)
+and set `[update] auto = "off"`, and after the first download of the speech models whisp contacts
+no outside host.
+
+## Why isn't whisp notarised?
+
+Notarising needs a paid Apple Developer account, and whisp doesn't have one today. Whisp.app is
+signed with the project's own certificate, which stays the same between releases, so macOS keeps
+the permissions you gave it after an update.
+
+What that means for you:
+
+- **Installed through npm:** no warning. macOS checks an app when it carries the mark that browsers
+  put on downloads, and npm doesn't put it there. `whisp app install` checks the signature itself
+  and stops if the app was damaged or changed.
+- **Downloaded in a browser:** macOS says it can't check the app for malicious software. If you
+  trust it, open System Settings → Privacy & Security and choose Open Anyway.
+- **On a managed Mac:** your company may allow only notarised apps. Then ask IT to allow it, or
+  [build it from source](../README.md#install).
+
+You don't have to take the binary on trust: releases are built by GitHub Actions from this
+repository and published from there, and you can build the same thing yourself.
+
+## Why is there no Homebrew cask?
+
+Homebrew's own collection takes only apps that pass Apple's check, so it needs notarisation too.
+npm does the job without it. If you have Homebrew but not Node, `brew install node` first.
+
+## Can I have the same setup on two Macs?
+
+Yes, without an account: see [The same setup on several Macs](several-macs.md).
 
 ## Will it stay free and open?
 

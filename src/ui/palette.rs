@@ -106,7 +106,7 @@ impl App {
             item("Do", "↻", "Rewrite this note's summary", "with the notes model", "r", Cmd::Rewrite),
             item("Do", "✎", "Edit this note", "in $EDITOR", "e", Cmd::EditNote),
             item("Do", "⌂", "Open the notes folder", "in Finder", "", Cmd::OpenNotesFolder),
-            item("Do", "◇", "List the models again", "from Bedrock", "", Cmd::ReloadModels),
+            item("Do", "◇", "List the models again", "from your provider", "", Cmd::ReloadModels),
             item("Do", "⚒", "Open the config file", "every setting, as TOML", "", Cmd::OpenConfig),
             item("Switch", "✦", "Clean up dictation", on(d.cleanup), "", Cmd::Toggle(Act::Cleanup)),
             item("Switch", "♪", "Sounds", on(d.sounds), "", Cmd::Toggle(Act::Sounds)),

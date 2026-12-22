@@ -526,7 +526,7 @@ impl App {
                     Row::new(
                         "Model access",
                         vec![theme::label(&self.llm.describe())],
-                        "Bedrock through the AWS profile on this Mac (SSO or keys you already have), or, on a Mac without it, the Claude Code signed in here. whisp never reads or stores credentials.",
+                        "Bedrock through the AWS profile on this Mac (SSO or keys you already have), or, on a Mac without it, the Claude Code signed in here. `provider = \"openai\"` uses your own server, or a model on this Mac. whisp never stores credentials.",
                         Act::Info,
                     )
                     .group("Privacy"),
@@ -1052,6 +1052,10 @@ impl App {
     /// AWS profile) switches the agent to Claude Code; any other is called through Bedrock.
     fn pick_for_agent(&mut self) {
         let Some(m) = self.selected_model_info() else { return };
+        if !crate::llm::agent_can_use(m.kind) {
+            self.notify_tone("The agent works with Bedrock or Claude Code. This model can do cleanup and notes.", Tone::Warn);
+            return;
+        }
         let claude = m.kind == "claude-code";
         let (key, brain) = if claude { ("claude_code_model", "claude-code") } else { ("model", "bedrock") };
         let saved = crate::config::save_setting(self.cfg_path.as_deref(), "agent", key, &m.id)
@@ -1100,6 +1104,9 @@ impl App {
     pub(super) fn model_kind(m: &ModelInfo) -> (&'static str, theme::C) {
         match m.kind {
             "profile" => ("profile", ACCENT2),
+            "local" => ("this Mac", ACCENT2),
+            "openai" => ("server", DIM),
+            "claude-code" => ("Claude Code", DIM),
             "custom" => ("typed in", WARN),
             _ => ("on demand", DIM),
         }

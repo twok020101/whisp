@@ -329,7 +329,8 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
                     .into_iter()
                     .map(|m| {
                         // USD per million tokens, as the cost estimates count it (ccusage's method).
-                        let price = crate::stats::price_for(&m.id, &c.prices).map(|(p, _)| [p.input, p.output]);
+                        let id = if m.kind == "local" { format!("{}{}", crate::stats::LOCAL, m.id) } else { m.id.clone() };
+                        let price = crate::stats::price_for(&id, &c.prices).map(|(p, _)| [p.input, p.output]);
                         json!({"id": m.id, "name": m.name, "provider": m.provider, "kind": m.kind, "price": price})
                     })
                     .collect(),
@@ -338,7 +339,11 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         "agent_model" => {
             // A Claude Code model switches the brain to Claude Code; any other goes through Bedrock.
             let id = str_arg(req, "id")?.to_owned();
-            let claude = req.get("kind").and_then(Value::as_str) == Some("claude-code");
+            let kind = req.get("kind").and_then(Value::as_str).unwrap_or_default();
+            if !crate::llm::agent_can_use(kind) {
+                bail!("the agent works with Bedrock or Claude Code; this model can tidy dictation and write notes");
+            }
+            let claude = kind == "claude-code";
             let (key, brain) = if claude { ("claude_code_model", "claude-code") } else { ("model", "bedrock") };
             config::save_setting(None, "agent", key, &id)?;
             config::save_setting(None, "agent", "brain", brain)?;
@@ -535,7 +540,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 
 /// A JSON value as the TOML the config file holds.
-fn toml_item(v: &Value) -> Result<toml_edit::Item> {
+pub fn toml_item(v: &Value) -> Result<toml_edit::Item> {
     fn value(v: &Value) -> Result<toml_edit::Value> {
         Ok(match v {
             Value::Bool(b) => (*b).into(),
