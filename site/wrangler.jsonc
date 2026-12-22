@@ -1,0 +1,11 @@
+// The website, https://whisp.thetwok.in: static files on Cloudflare, no server code.
+// Publish by hand from this folder, signed in to the account that holds thetwok.in:
+//   npx wrangler deploy
+{
+  "name": "whisp-site",
+  "compatibility_date": "2026-12-01",
+  "assets": { "directory": "." },
+  "routes": [{ "pattern": "whisp.thetwok.in", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false
+}
