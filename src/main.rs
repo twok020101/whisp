@@ -31,6 +31,7 @@ mod prices;
 mod profiles;
 mod roster;
 mod serve;
+mod setup;
 mod shortcut;
 #[cfg(test)]
 mod snapshot;
@@ -144,6 +145,35 @@ enum Command {
         /// Only say whether a newer version exists.
         #[arg(long)]
         check: bool,
+    },
+    /// Keep the same dictionary and settings on your Macs through a folder they all see
+    /// (iCloud Drive, OneDrive, a git checkout). Without a folder: sync now with the one set.
+    Sync {
+        folder: Option<PathBuf>,
+        /// Carry voiceprints and the words colleagues use too.
+        #[arg(long)]
+        people: bool,
+        /// Stop carrying them.
+        #[arg(long, conflicts_with = "people")]
+        no_people: bool,
+        /// Turn sync off.
+        #[arg(long, conflicts_with_all = ["folder", "people", "no_people"])]
+        off: bool,
+    },
+    /// Write your dictionary and settings to a file, for another Mac.
+    Export {
+        #[arg(default_value = "whisp-setup.json")]
+        file: PathBuf,
+        /// Put voiceprints and the words colleagues use in it too.
+        #[arg(long)]
+        people: bool,
+    },
+    /// Read a file made by `whisp export`. What it has wins; what only this Mac has stays.
+    Import {
+        file: PathBuf,
+        /// Take the voiceprints and people in it too.
+        #[arg(long)]
+        people: bool,
     },
     /// Whisp.app, the Mac app: `whisp app install` puts it in Applications and opens it.
     App {
@@ -342,7 +372,8 @@ enum ModelsAction {
     },
     /// List the model files and their state.
     List,
-    /// List the text models your Bedrock account can call.
+    /// List the text models your provider offers (Bedrock, or your OpenAI-compatible server).
+    #[command(name = "text", visible_alias = "bedrock")]
     Bedrock {
         /// Only models whose ID or name contains this.
         filter: Option<String>,
@@ -510,6 +541,12 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Sync { folder, people, no_people, off } => {
+            let people = (people || no_people).then_some(people);
+            setup::sync_command(&cfg, cli.config.as_deref(), folder, people, off)
+        }
+        Command::Export { file, people } => setup::export(cli.config.as_deref(), &file, people),
+        Command::Import { file, people } => setup::import(cli.config.as_deref(), &file, people),
         Command::Ask { text, say } => agent::ask(cfg.clone(), &text.join(" "), say, runtime()),
         Command::Agent { what } => agent::command(&cfg, cli.config.as_deref(), &what),
         Command::ProbeApps => {
@@ -596,7 +633,7 @@ fn real_main(cli: Cli) -> Result<()> {
             if serve {
                 run_serve(cfg, !no_meetings)
             } else {
-                run(cfg, !no_meetings)
+                run(cfg, cli.config, !no_meetings)
             }
         }
         Command::Ui if attach::wanted() => {
@@ -617,7 +654,7 @@ fn real_main(cli: Cli) -> Result<()> {
             result
         }
         Command::Ui => {
-            let bg = start_background(&cfg, true)?;
+            let bg = start_background(&cfg, cli.config.clone(), true)?;
             let quit = bg.quit.clone();
             let ui = ui::Parts { stt: bg.stt.clone(), llm: bg.llm, shortcuts: bg.shortcuts, manual: bg.manual.clone(), agent: Some(bg.agent.clone()), remote: None };
             let result = ui::run(cfg.clone(), cli.config.clone(), ui, quit.clone());
@@ -675,13 +712,14 @@ struct Started {
 }
 
 /// Starts the shortcuts (dictation, meeting) and, if wanted, the Teams call watcher on their own threads.
-fn start_background(cfg: &Arc<Config>, meetings: bool) -> Result<Started> {
+fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: bool) -> Result<Started> {
     if !cfg.models.whisper_path().exists() {
         anyhow::bail!("speech model missing. Run `whisp models pull` first.");
     }
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
+    setup::in_background(config_file);
     if cfg.update.auto.trim() != "off" {
         prices::refresh_in_background();
     }
@@ -798,8 +836,8 @@ fn finish_watcher() {
     }
 }
 
-fn run(cfg: Arc<Config>, meetings: bool) -> Result<()> {
-    let Started { quit, manual, stt, agent, .. } = start_background(&cfg, meetings)?;
+fn run(cfg: Arc<Config>, config_file: Option<PathBuf>, meetings: bool) -> Result<()> {
+    let Started { quit, manual, stt, agent, .. } = start_background(&cfg, config_file, meetings)?;
     let q = quit.clone();
     ctrlc::set_handler(move || {
         if q.swap(true, Ordering::Relaxed) {
@@ -887,7 +925,8 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
         let cfg = cfg.clone();
         serve::listen(move || {
             let cfg = config::live_or(&cfg);
-            let bg = start_background(&cfg, meetings)?;
+            // The app always uses the usual config file.
+            let bg = start_background(&cfg, None, meetings)?;
             let engine = serve::Engine { keys: bg.keys.clone(), manual: bg.manual.clone(), agent: bg.agent.clone(), shortcuts: bg.shortcuts.clone(), llm: bg.llm.clone() };
             STARTED.lock().unwrap_or_else(|e| e.into_inner()).replace(bg);
             Ok(engine)
@@ -925,7 +964,8 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
 fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: bool) -> Result<()> {
     let (stt, llm) = engines(cfg)?;
     let audio = audio::decode_file(file)?;
-    let words = dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
+    let dict = dictionary::replacements(&cfg.dictation);
+    let words = dictionary::vocabulary(&dictionary::words(&cfg.dictation), &dict);
     let opts = Options { language, words: &words, vad: true };
     let pieces = stt.transcribe(&audio, &opts)?;
     let mut t = transcript::Transcript::default();
@@ -936,7 +976,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
             end_ms: p.end_ms,
             speaker: "Speaker".into(),
             lang: p.lang,
-            text: dictionary::apply(&p.text, &cfg.dictation.replacements),
+            text: dictionary::apply(&p.text, &dict),
         })
         .collect();
     t.add_chunk(Vec::new(), lines);
