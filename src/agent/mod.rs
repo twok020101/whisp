@@ -309,6 +309,9 @@ enum Trust {
     /// Nobody pressed anything (the wake word, a reply after an answer, talking over whisp):
     /// it must be their voice, or a whisper, or it is nothing.
     Proven,
+    /// Said over whisp's own voice, traces of which can pass for a short word: proven, and a
+    /// scrap that is hardly like them must also be something people cut in with.
+    Over,
     /// Every voice, for checking what was said at all.
     Anyone,
 }
@@ -320,6 +323,8 @@ struct Mine {
     audio: Vec<f32>,
     /// Only a whisper (or a noise): nothing was matched to their voiceprint.
     only_soft: bool,
+    /// Under a second, and hardly like their voiceprint.
+    scrap: bool,
 }
 
 /// What a sorted recording comes to under `trust`: the stretches to keep, or `None` when the
@@ -329,11 +334,21 @@ fn kept_of(sorted: &crate::whose::Sorted, trust: Trust) -> Option<Vec<std::ops::
     match (sorted.yours(), trust) {
         (true, _) => Some(sorted.keep.clone()),
         // Voices, none of them theirs, and nobody pressed a key: other people.
-        (false, Trust::Proven) => Some(Vec::new()),
+        (false, Trust::Proven | Trust::Over) => Some(Vec::new()),
         // They pressed the key, so they spoke: the voiceprint is wrong today (a cold, a new
         // microphone), not the user.
         (false, _) => None,
     }
+}
+
+/// Too short and too unlike the user to be sure it was them.
+fn is_scrap(sorted: &crate::whose::Sorted) -> bool {
+    sorted.you_s + sorted.soft_s < 1.0 && sorted.best.is_some_and(|b| b < crate::whose::YOU)
+}
+
+/// Whether so little, said over whisp, still counts: "stop", "wait", its name.
+fn cuts_in(text: &str, wake_words: &[String]) -> bool {
+    intent(text) != Intent::Another || wake::strip(text, wake_words).is_some()
 }
 
 /// The user's part of a recording. With a trusted voiceprint each moment is sorted into them,
@@ -343,6 +358,7 @@ fn mine(cfg: &Config, audio: &[f32], trust: Trust) -> Mine {
         return Mine {
             audio: crate::audio::leveled(audio),
             only_soft: false,
+            scrap: false,
         };
     }
     let sorted = crate::myvoice::get().and_then(|me| me.sort(audio));
@@ -350,6 +366,7 @@ fn mine(cfg: &Config, audio: &[f32], trust: Trust) -> Mine {
         return Mine {
             audio: crate::audio::leveled(&crate::dictation::my_voice(cfg, audio)),
             only_soft: false,
+            scrap: false,
         };
     };
     let total_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
@@ -364,6 +381,7 @@ fn mine(cfg: &Config, audio: &[f32], trust: Trust) -> Mine {
         Some(keep) => Mine {
             audio: crate::audio::leveled(&crate::focus::join(audio, &keep)),
             only_soft: sorted.only_soft(),
+            scrap: is_scrap(&sorted),
         },
         None => {
             if sorted.other_s > 0.5 {
@@ -372,6 +390,7 @@ fn mine(cfg: &Config, audio: &[f32], trust: Trust) -> Mine {
             Mine {
                 audio: crate::audio::leveled(&crate::dictation::my_voice(cfg, audio)),
                 only_soft: false,
+                scrap: false,
             }
         }
     }
@@ -448,7 +467,7 @@ fn hear_as(
     if let Some(file) = keep_heard(&heard_dir(), audio, chrono::Local::now()) {
         log::info!("agent recording kept: {}", file.display());
     }
-    let Mine { audio, only_soft } = mine(cfg, audio, trust);
+    let Mine { audio, only_soft, scrap } = mine(cfg, audio, trust);
     if audio.is_empty() {
         return Ok(String::new());
     }
@@ -470,7 +489,7 @@ fn hear_as(
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
-    if only_soft && trust == Trust::Proven && !text.is_empty() {
+    if only_soft && matches!(trust, Trust::Proven | Trust::Over) && !text.is_empty() {
         let sure = stt::mean_confidence(&pieces);
         if sure < SOFT_SURE {
             log::info!(
@@ -479,6 +498,10 @@ fn hear_as(
             return Ok(String::new());
         }
         log::info!("agent: a whisper ({sure:.2} sure)");
+    }
+    if trust == Trust::Over && scrap && !text.is_empty() && !cuts_in(&text, &cfg.agent.wake_words) {
+        log::info!("agent: too little, and not much like your voice: \"{text}\" taken as noise");
+        return Ok(String::new());
     }
     let kept = without_noise(&text);
     if kept.is_empty() && !text.is_empty() {
@@ -496,6 +519,7 @@ fn hear_answer(cfg: &Config, stt: &Transcriber, audio: &[f32]) -> Result<String>
     let Mine {
         audio: mine,
         only_soft,
+        ..
     } = mine(cfg, audio, Trust::Proven);
     if mine.is_empty() {
         let all = transcribe_answer(cfg, stt, audio)
@@ -1237,7 +1261,8 @@ impl Kind {
     fn trust(self) -> Trust {
         match self {
             Kind::Key | Kind::App => Trust::Asked,
-            Kind::Wake | Kind::FollowUp | Kind::CutIn => Trust::Proven,
+            Kind::Wake | Kind::FollowUp => Trust::Proven,
+            Kind::CutIn => Trust::Over,
         }
     }
 
@@ -2435,6 +2460,19 @@ mod tests {
         Input::Heard { kind: Kind::Key, text: text.into(), call: None, over: None }
     }
 
+    #[test]
+    fn a_scrap_over_whisp_counts_only_as_stop_or_its_name() {
+        let said = |you_s: f32, best: f32| crate::whose::Sorted { you_s, best: Some(best), ..Default::default() };
+        assert!(is_scrap(&said(0.5, 0.26)));
+        assert!(!is_scrap(&said(0.5, 0.6)), "short, and clearly them");
+        assert!(!is_scrap(&said(1.5, 0.3)), "long enough to go by");
+        let names = Config::default().agent.wake_words;
+        for real in ["Stop.", "Wait!", "No, the other one", "Wisp"] {
+            assert!(cuts_in(real, &names), "{real}");
+        }
+        assert!(!cuts_in("Claudius: Cloud.", &names));
+    }
+
     const SOON: Duration = Duration::from_secs(10);
 
     #[test]
@@ -2520,7 +2558,8 @@ mod tests {
         );
         assert_eq!(Kind::Key.trust(), Trust::Asked);
         assert_eq!(Kind::App.trust(), Trust::Asked);
-        for kind in [Kind::Wake, Kind::FollowUp, Kind::CutIn] {
+        assert_eq!(Kind::CutIn.trust(), Trust::Over);
+        for kind in [Kind::Wake, Kind::FollowUp] {
             assert_eq!(kind.trust(), Trust::Proven);
         }
     }

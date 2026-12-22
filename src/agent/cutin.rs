@@ -41,7 +41,10 @@ impl Pairing {
         let newest = total.saturating_sub((frames * played_n) as u64);
         // Further apart than a fifth of a second: one of the two stood still for a while.
         let slack = (played_n * 20) as u64;
-        let mut at = self.played_at.filter(|at| at.abs_diff(newest) <= slack).unwrap_or(newest);
+        let mut at = self.played_at.filter(|at| at.abs_diff(newest) <= slack).unwrap_or_else(|| {
+            ears.realign();
+            newest
+        });
         let mut done = 0;
         for f in heard.chunks_exact(mic_n) {
             match self.queue.played_from(at, played_n) {

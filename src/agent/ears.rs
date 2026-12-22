@@ -18,6 +18,8 @@ use crate::whose::{self, Who};
 const FPS: usize = 100;
 /// Quieter than this (RMS) is not someone talking to the Mac.
 const LEAST: f32 = 0.005;
+/// whisp is saying something, by the level of what it plays.
+const AUDIBLE: f32 = 0.003;
 /// Speech stands this many times above the room's quiet moments.
 const ABOVE_ROOM: f32 = 2.5;
 /// This many of the last `WINDOW` frames with sound is someone talking (about a sixth of a second).
@@ -26,6 +28,8 @@ const WINDOW: usize = 30;
 /// Until the canceller has heard whisp for this long it still lets some of it through, so only
 /// a voice known to be the user's counts.
 const LEARNING: usize = 5 * FPS;
+/// The same for the first moments of each answer after that.
+const SETTLING: usize = FPS;
 /// The share of those frames with a pitch: a voice, not a keyboard or a door.
 const VOICED: f32 = 0.3;
 const VOICED_PEAK: f32 = 0.6;
@@ -33,6 +37,19 @@ const VOICED_PEAK: f32 = 0.6;
 const BEFORE: usize = 50;
 /// Cleaned sound kept, in frames.
 const KEEP: usize = 8 * FPS;
+
+/// The echo reaches the microphone this long after the sound it belongs to, by the time the
+/// canceller gets both. The devices keep a different distance each time they open, and what was
+/// learnt in one answer only fits the next at the same distance.
+const LAG_MS: usize = 20;
+/// The furthest apart they are looked for.
+const FURTHEST_MS: usize = 400;
+/// How much of whisp's voice it takes to find the distance.
+const ALIGNING: usize = 40;
+/// How alike the two must be there for it to be whisp in the microphone.
+const ALIKE: f32 = 0.15;
+/// The likeliest distances compared closely.
+const PLACES: usize = 12;
 
 /// Once silent, this much speech is enough to tell whose it is.
 const ENOUGH_S: f32 = 0.6;
@@ -59,6 +76,14 @@ pub struct Ears {
     learnt: usize,
     /// How loud the microphone was in the last of them, before any cleaning.
     under: VecDeque<f32>,
+    /// What whisp played before the next frame, for as far back as an echo is looked for.
+    played: VecDeque<f32>,
+    /// How many samples the played sound is held back to be `LAG_MS` ahead of its echo.
+    shift: usize,
+    /// Until the distance is known: frames waiting for the canceller, microphone and played.
+    waiting: Option<(Vec<f32>, Vec<f32>)>,
+    /// Frames in which whisp could be heard since then.
+    settled: usize,
 }
 
 impl Ears {
@@ -90,6 +115,10 @@ impl Ears {
             levels: VecDeque::new(),
             learnt: 0,
             under: VecDeque::new(),
+            played: VecDeque::new(),
+            shift: 0,
+            waiting: Some(Default::default()),
+            settled: 0,
         }
     }
 
@@ -100,6 +129,35 @@ impl Ears {
 
     /// Takes 10 ms from the microphone and the 10 ms whisp played meanwhile.
     pub fn hear(&mut self, mic: &[f32], played: &[f32]) {
+        let Some((mics, plays)) = &mut self.waiting else { return self.take(mic, played) };
+        // Silence before it starts tells nothing, and has no echo to wait for.
+        if plays.is_empty() && audio::rms(played) <= AUDIBLE {
+            return self.take(mic, played);
+        }
+        mics.extend(mic);
+        plays.extend(played);
+        if plays.len() < ALIGNING * played.len() {
+            return;
+        }
+        let Some((mics, plays)) = self.waiting.take() else { return };
+        if let Some(lag) = lag(&mics, self.mic_rate, &plays, self.played_rate) {
+            log::info!("agent: hears itself {} ms behind", lag * 1_000 / self.played_rate.max(1));
+            self.shift = lag.saturating_sub(LAG_MS * self.played_rate / 1_000);
+        }
+        for (m, p) in mics.chunks(mic.len()).zip(plays.chunks(played.len())) {
+            self.take(m, p);
+        }
+    }
+
+    fn take(&mut self, mic: &[f32], played: &[f32]) {
+        self.played.extend(played);
+        let keep = self.played_rate * FURTHEST_MS / 1_000 + played.len();
+        self.played.drain(..self.played.len().saturating_sub(keep));
+        let end = self.played.len().saturating_sub(self.shift);
+        let mut held: Vec<f32> = self.played.range(end.saturating_sub(played.len())..end).copied().collect();
+        // Nothing was played that long ago.
+        held.splice(0..0, std::iter::repeat_n(0.0, played.len() - held.len()));
+        let played = &held[..];
         let mut render = vec![0.0; played.len()];
         let mut out = vec![0.0; mic.len()];
         let done = self.apm.process_render_f32(&[played], &mut [&mut render]).and_then(|()| self.apm.process_capture_f32(&[mic], &mut [&mut out]));
@@ -107,8 +165,9 @@ impl Ears {
             log::debug!("echo canceller: {e}");
             out.fill(0.0);
         }
-        if audio::rms(played) > 0.003 {
+        if audio::rms(played) > AUDIBLE {
             self.learnt += 1;
+            self.settled += 1;
             self.under.push_back(audio::rms(mic));
             if self.under.len() > 3 * FPS {
                 self.under.pop_front();
@@ -133,10 +192,23 @@ impl Ears {
         l.len() >= FPS / 2 && l[l.len() * 7 / 10] < LEAST
     }
 
+    /// The canceller still lets some of whisp's own voice through.
+    fn learning(&self) -> bool {
+        self.learnt < LEARNING || self.settled < SETTLING
+    }
+
     /// Forgets what was heard but not what was learnt about the echo.
     pub fn fresh(&mut self) {
         self.clean.clear();
         self.levels.clear();
+        self.played.clear();
+        self.realign();
+    }
+
+    /// The microphone and what is played may have moved apart: finds their distance again.
+    pub fn realign(&mut self) {
+        self.waiting.get_or_insert_default();
+        self.settled = 0;
     }
 
     /// The last `frames` frames of cleaned sound (16 kHz).
@@ -181,6 +253,49 @@ impl Ears {
     }
 }
 
+/// How many samples of `played` the microphone is behind it: where the two are most alike. None
+/// when whisp can't be made out in the microphone.
+fn lag(mic: &[f32], mic_rate: usize, played: &[f32], rate: usize) -> Option<usize> {
+    let mic = audio::resample(mic, mic_rate as u32, rate as u32);
+    let alike = |mic: &[f32], played: &[f32], lag: usize| -> f32 {
+        let (dot, m, p) = mic[lag..].iter().zip(played).fold((0.0f32, 1e-9f32, 1e-9f32), |(d, a, b), (m, p)| (d + m * p, a + m * m, b + p * p));
+        dot.abs() / (m * p).sqrt()
+    };
+    // Roughly first, at 8 kHz, then the best few places to the sample. In both, what the voice
+    // makes predictable is taken out: it is much like itself a pitch period on.
+    let step = (rate / 8_000).max(1);
+    let coarse = |x: &[f32]| -> Vec<f32> { x.chunks_exact(step).map(|c| c.iter().sum::<f32>() / step as f32).collect() };
+    let (rough_mic, rough_played) = surprises(&coarse(&mic), &coarse(played));
+    let furthest = (rate * FURTHEST_MS / 1_000 / step).min(rough_mic.len() * 3 / 4);
+    let rough: Vec<f32> = (0..furthest).map(|l| alike(&rough_mic, &rough_played, l)).collect();
+    let mut peaks: Vec<usize> = (0..furthest).filter(|&l| rough[l] >= ALIKE && rough[l.saturating_sub(1)..(l + 2).min(furthest)].iter().all(|v| *v <= rough[l])).collect();
+    peaks.sort_by(|a, b| rough[*b].total_cmp(&rough[*a]));
+    peaks.truncate(PLACES);
+    let (mic, played) = surprises(&mic, played);
+    peaks
+        .into_iter()
+        .flat_map(|l| (l * step).saturating_sub(2 * step)..=(l * step + 2 * step).min(mic.len() - 1))
+        .map(|l| (l, alike(&mic, &played, l)))
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(l, _)| l)
+}
+
+/// What is left of both sounds without what `played`'s last few samples foretell of the next
+/// (linear prediction).
+fn surprises(mic: &[f32], played: &[f32]) -> (Vec<f32>, Vec<f32>) {
+    const ORDER: usize = 20;
+    let r: Vec<f64> = (0..=ORDER).map(|k| played.iter().zip(&played[k.min(played.len())..]).map(|(a, b)| f64::from(a * b)).sum()).collect();
+    let (mut a, mut left) = (vec![1.0f64], r[0] * 1.0001 + 1e-9);
+    for k in 1..=ORDER {
+        let mirror = -a.iter().enumerate().map(|(i, c)| c * r[k - i]).sum::<f64>() / left;
+        a.push(0.0);
+        a = (0..=k).map(|i| a[i] + mirror * a[k - i]).collect();
+        left *= 1.0 - mirror * mirror;
+    }
+    let rest = |x: &[f32]| (0..x.len()).map(|i| a.iter().enumerate().take(i + 1).map(|(k, c)| *c as f32 * x[i - k]).sum()).collect();
+    (rest(mic), rest(played))
+}
+
 /// What to do about what was just heard.
 #[derive(Debug, PartialEq)]
 pub enum Act {
@@ -211,7 +326,7 @@ impl Guard {
         let Some((held, since)) = &mut self.held else {
             let Some(since) = ears.talking() else { return Act::Nothing };
             let sound = ears.last(since.max(FPS));
-            let unsure = if ears.learnt < LEARNING && !ears.alone() { who(&sound) != Some(Who::You) } else { self.wary > 0 && !matches!(who(&sound), None | Some(Who::You)) };
+            let unsure = if ears.learning() && !ears.alone() { who(&sound) != Some(Who::You) } else { self.wary > 0 && !matches!(who(&sound), None | Some(Who::You)) };
             if unsure {
                 return Act::Nothing;
             }
@@ -309,7 +424,12 @@ pub(crate) mod tests {
     /// a room that rings and a small speaker that distorts) while `near` is heard from `at`
     /// seconds on. It stops and goes on as it really would.
     pub(crate) fn converse(far: &[f32], echo: f32, near: &[f32], at: f32, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Outcome {
-        const DELAY: usize = RATE * 6 / 100;
+        answer(&mut Ears::new(RATE as u32, RATE as u32), 60, far, echo, near, at, who)
+    }
+
+    /// `converse` with ears that may have heard an answer before, and the echo `delay` ms behind.
+    pub(crate) fn answer(ears: &mut Ears, delay: usize, far: &[f32], echo: f32, near: &[f32], at: f32, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Outcome {
+        let delay = RATE * delay / 1_000;
         const RING: usize = 3_200;
         let mut seed = 7u32;
         let mut noise = || {
@@ -321,7 +441,7 @@ pub(crate) mod tests {
             let j = 80 + i * (RING - 80) / 150;
             (j, noise() * (-(j as f32) / 640.0).exp())
         }));
-        let (mut ears, mut guard) = (Ears::new(RATE as u32, RATE as u32), Guard::default());
+        let mut guard = Guard::default();
         let mut out = Outcome::default();
         let mut sent: Vec<f32> = Vec::new();
         let (mut far, mut silent) = (far.iter().copied(), false);
@@ -338,7 +458,7 @@ pub(crate) mod tests {
             sent.extend(played.iter().map(|x| (x * 1.5).tanh() / 1.5 + 0.05 * x * x));
             let mic: Vec<f32> = (start..sent.len())
                 .map(|i| {
-                    let back: f32 = paths.iter().filter_map(|(d, g)| Some(sent.get(i.checked_sub(d + DELAY)?)? * g)).sum();
+                    let back: f32 = paths.iter().filter_map(|(d, g)| Some(sent.get(i.checked_sub(d + delay)?)? * g)).sum();
                     back * echo + i.checked_sub(onset).and_then(|i| near.get(i)).unwrap_or(&0.0) + noise() * 0.0006
                 })
                 .collect();
@@ -347,7 +467,7 @@ pub(crate) mod tests {
                 continue;
             }
             let now = frame as f32 / FPS as f32;
-            match guard.step(&ears, 3, who) {
+            match guard.step(ears, 3, who) {
                 Act::Nothing => {}
                 Act::Hold => {
                     silent = true;
@@ -383,6 +503,30 @@ pub(crate) mod tests {
     fn its_own_voice_does_not_stop_it() {
         let heard = converse(&whisp(), 0.2, &[], 0.0, &mut |_| None);
         assert!(heard.pauses.is_empty(), "{:?}", heard.pauses);
+    }
+
+    #[test]
+    fn the_next_answer_does_not_stop_it_either() {
+        // The devices open afresh for each answer, a different distance apart.
+        let mut ears = Ears::new(RATE as u32, RATE as u32);
+        for (delay, pitch, seed) in [(60, 210.0, 3), (150, 190.0, 11), (40, 220.0, 17), (230, 200.0, 23)] {
+            let heard = answer(&mut ears, delay, &speech(8.0, 0.1, pitch, seed), 0.2, &[], 0.0, &mut |_| None);
+            assert!(heard.pauses.is_empty(), "{delay} ms: {:?}", heard.pauses);
+            ears.fresh();
+        }
+    }
+
+    #[test]
+    fn the_distance_is_found_across_rates() {
+        let played = speech(0.4, 0.1, 210.0, 3);
+        let mut mic = vec![0.0; RATE * 90 / 1_000];
+        mic.extend(played.iter().map(|x| x * 0.2));
+        mic.truncate(played.len());
+        let at_48k = audio::resample(&mic, RATE as u32, 48_000);
+        let found = lag(&at_48k, 48_000, &played, RATE).expect("found");
+        assert!(found.abs_diff(RATE * 90 / 1_000) <= 16, "{found}");
+        let other = speech(0.4, 0.05, 120.0, 5);
+        assert_eq!(lag(&other, RATE, &played, RATE), None, "whisp isn't in there");
     }
 
     #[test]
