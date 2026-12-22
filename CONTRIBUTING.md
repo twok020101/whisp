@@ -34,12 +34,14 @@ would rewrite every file. Match the style of the code around your change.
 ## Good places to start
 
 - **Speaker names for another call app.** The Teams reader is in `src/roster.rs` and
-  `src/platform/mac/`. `whisp probe-teams` dumps what a call window exposes to Accessibility;
-  the same approach works for Zoom, Meet and Slack. Open an issue first so two people don't do
-  the same app.
+  `src/platform/mac/`. The first step for any app needs no Rust: during a call, run
+  `whisp probe-app zoom.us --seconds 60` (or `Slack`, `Webex`, `"Google Chrome"`). It writes down
+  what the window tells a screen reader, with every name and sentence turned into `Xxxxx`, so you
+  can attach it to the issue for that app.
 - **A model provider.** Most servers already work through `provider = "openai"`
   ([docs/models.md](docs/models.md)). For one that doesn't, a provider only has to clean a
   dictation and write meeting notes; see the top of `src/llm.rs`.
+- **A measurement.** Run [`bench/apps.sh`](bench/README.md) on your Mac and share the table.
 - **A language.** Meeting language detection is tuned for English and Hindi today.
 - Anything on the [roadmap](ROADMAP.md), and issues labelled `good first issue`.
 

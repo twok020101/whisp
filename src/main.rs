@@ -17,6 +17,7 @@ mod eval;
 mod focus;
 mod live;
 mod logfile;
+mod mask;
 mod llm;
 mod meeting;
 mod myvoice;
@@ -134,6 +135,17 @@ enum Command {
         /// Keep taking snapshots every 3 seconds for this long (run it during a call).
         #[arg(long, default_value_t = 0)]
         seconds: u64,
+    },
+    /// Dump what another call app's window shows to Accessibility, with names and words masked.
+    ProbeApp {
+        /// The app as it is called in Applications: zoom.us, Slack, Webex, "Google Chrome".
+        app: String,
+        /// Keep taking snapshots every 3 seconds for this long (run it during a call).
+        #[arg(long, default_value_t = 0)]
+        seconds: u64,
+        /// Keep names and words as they are. Don't share that file.
+        #[arg(long)]
+        unmasked: bool,
     },
     /// Check models, permissions and settings.
     Doctor,
@@ -538,6 +550,16 @@ fn real_main(cli: Cli) -> Result<()> {
             let path = platform::probe_teams(&config::data_dir().join("probe"), seconds)?;
             println!("\nwrote {}", path.display());
             println!("It stays on this Mac. Look for caption text and names, or share the summary lines above.");
+            Ok(())
+        }
+        Command::ProbeApp { app, seconds, unmasked } => {
+            let path = platform::probe_app(&config::data_dir().join("probe"), seconds, &app, !unmasked)?;
+            println!("\nwrote {}", path.display());
+            if unmasked {
+                println!("It holds the names and words on screen. Keep it to yourself.");
+            } else {
+                println!("Letters are x and digits are 9, so it holds no names. Look through it before you share it.");
+            }
             Ok(())
         }
         Command::Doctor => doctor(&cfg),

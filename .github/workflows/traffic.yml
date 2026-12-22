@@ -1,0 +1,54 @@
+name: Keep traffic numbers
+
+# GitHub forgets views, clones and referrers after 14 days. Once a week this copies them to the
+# `traffic` branch, one file per day. It is about visits to this repository's page, never about
+# people who use whisp.
+#
+# It needs a secret TRAFFIC_TOKEN: a fine-grained token for this repository only, with
+# "Administration: read" (the workflow's own token may not read traffic). Without it, it does
+# nothing. The branch is public, like the repository.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: traffic
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+    steps:
+      - if: env.TOKEN == ''
+        run: echo "::notice::No TRAFFIC_TOKEN secret, so nothing was saved."
+      - if: env.TOKEN != ''
+        env:
+          GH_TOKEN: ${{ secrets.TRAFFIC_TOKEN }}
+          PUSH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          day=$(date -u +%F)
+          for part in views clones popular/referrers popular/paths; do
+            gh api "repos/$GITHUB_REPOSITORY/traffic/$part" > "/tmp/$(basename "$part").json"
+          done
+          stars=$(gh api "repos/$GITHUB_REPOSITORY" --jq .stargazers_count)
+          url="https://x-access-token:$PUSH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code "$url" refs/heads/traffic > /dev/null; then
+            git clone -q --depth 1 --branch traffic "$url" out
+          else
+            git init -q -b traffic out && git -C out remote add origin "$url"
+          fi
+          jq -n --arg day "$day" --argjson stars "$stars" \
+            --slurpfile views /tmp/views.json --slurpfile clones /tmp/clones.json \
+            --slurpfile referrers /tmp/referrers.json --slurpfile paths /tmp/paths.json \
+            '{day: $day, stars: $stars, views: $views[0], clones: $clones[0], referrers: $referrers[0], paths: $paths[0]}' \
+            > "out/$day.json"
+          cd out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$day.json"
+          git diff --cached --quiet || { git commit -qm "Traffic up to $day" && git push -q origin traffic; }
