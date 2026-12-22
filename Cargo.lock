@@ -891,16 +891,16 @@ dependencies = [
 [[package]]
 name = "chatterbox-turbo-mlx"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62d5bde9fe9fd986fef2b8b46c7783c5575415dc905b50ad8399584689500730"
 dependencies = [
  "anyhow",
  "futures-util",
- "hound",
  "log",
  "mlx-rs",
  "reqwest",
  "serde_json",
  "tokenizers",
- "tokio",
 ]
 
 [[package]]

@@ -6,11 +6,8 @@ description = "Local dictation and meeting notes for macOS. Speech stays on the 
 license = "MIT"
 rust-version = "1.91"
 
-[workspace]
-members = [".", "crates/chatterbox-turbo-mlx"]
-
 [dependencies]
-chatterbox-turbo-mlx = { path = "crates/chatterbox-turbo-mlx", version = "0.1.0" }
+chatterbox-turbo-mlx = "0.1"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
