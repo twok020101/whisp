@@ -776,7 +776,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
         // A recording cut off last time (a crash, an update) still gets its note.
         let (cfg, llm) = (cfg.clone(), llm.clone());
         std::thread::Builder::new().name("whisp-recover".into()).spawn(move || {
-            recover::finish_interrupted(&cfg.meeting.notes_dir, |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
+            recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
         })?;
     }
     let switch = agent.clone();

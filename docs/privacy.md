@@ -14,8 +14,11 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 | What you ask the voice agent, and what it reads from app windows as text | Your model | Only while the agent is on and you talk to it |
 | Screenshots | Your model | Only while the agent is on and `[agent] screenshots` is on (the default; set it to `false` to stop them) |
 
-Audio is never sent anywhere. Speech is turned into text on the Mac, and no recording is written
-to disk.
+Audio is never sent anywhere. Speech is turned into text on the Mac. While a meeting is recorded,
+its audio is kept in a temporary file on the Mac (`~/Library/Application Support/whisp/tmp`) to tell
+the voices apart, and deleted once the note is saved. If whisp is cut off during a meeting, that
+happens the next time it starts. The last ten requests to the voice agent are kept as recordings in
+`agent/heard` beside it, to find out why a word was misheard.
 
 "Your model" is whichever one `[llm] provider` and `[agent] brain` point to:
 

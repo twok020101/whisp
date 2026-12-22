@@ -18,6 +18,27 @@ use crate::transcript::{note_markdown, replace_notes};
 
 pub const LIVE: &str = ".live.txt";
 
+/// The call's and the microphone's audio, kept while a recording runs to tell the voices apart.
+pub const AUDIO: [&str; 2] = [".app.pcm", ".mic.pcm"];
+
+pub fn audio_dir() -> PathBuf {
+    crate::config::data_dir().join("tmp")
+}
+
+/// Deletes the temporary audio of every recording whose note is saved. A recording going on, or
+/// one that could not be saved, still has its live file, and keeps its audio.
+pub fn delete_audio(audio: &Path, notes_dir: &Path) {
+    for path in std::fs::read_dir(audio).into_iter().flatten().flatten().map(|e| e.path()) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(base) = AUDIO.iter().find_map(|end| name.strip_suffix(end)) else { continue };
+        if notes_dir.join(format!("{base}.md")).exists() && !notes_dir.join(format!("{base}{LIVE}")).exists() {
+            if let Err(e) = std::fs::remove_file(&path) {
+                log::warn!("temporary audio not deleted: {e}");
+            }
+        }
+    }
+}
+
 /// Where locks don't work (some network folders), a live file untouched for this long is over.
 const QUIET: Duration = Duration::from_secs(30 * 60);
 
@@ -54,7 +75,7 @@ pub fn free_name(dir: &Path, base: &str) -> String {
 /// Turns every live file in `dir` that nobody is recording into a note. The transcript is saved
 /// first, for all of them; then `write_notes` (transcript, title) adds the model's notes.
 /// `changed` is called whenever the folder's meetings changed. Returns the notes saved.
-pub fn finish_interrupted(dir: &Path, write_notes: impl Fn(&str, &str) -> Result<String>, changed: impl Fn()) -> Vec<PathBuf> {
+pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &str) -> Result<String>, changed: impl Fn()) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut saved = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
@@ -67,6 +88,7 @@ pub fn finish_interrupted(dir: &Path, write_notes: impl Fn(&str, &str) -> Result
             Err(e) => log::warn!("a recording that was cut off is not saved as a note yet: {e:#}"),
         }
     }
+    delete_audio(audio, dir);
     if saved.is_empty() {
         return Vec::new();
     }
@@ -147,6 +169,29 @@ mod tests {
         d
     }
 
+    #[test]
+    fn audio_goes_once_the_note_is_saved() {
+        let (d, a) = (dir("audio"), dir("audio-tmp"));
+        let track = |base: &str, i: usize| a.join(format!("{base}{}", AUDIO[i]));
+        for base in ["cut off", "going on", "saved", "unknown"] {
+            std::fs::write(track(base, 0), "x").unwrap();
+            std::fs::write(track(base, 1), "x").unwrap();
+        }
+        std::fs::write(a.join("other.txt"), "x").unwrap();
+        std::fs::write(d.join("cut off.live.txt"), LINES).unwrap();
+        let _going = create_live(&d.join("going on.live.txt")).unwrap();
+        std::fs::write(d.join("saved.md"), "# saved").unwrap();
+        delete_audio(&a, &d);
+        assert!(track("cut off", 0).exists(), "not before its note is saved");
+        finish_interrupted(&d, &a, no_notes, || {});
+        for i in [0, 1] {
+            assert!(!track("cut off", i).exists() && !track("saved", i).exists());
+            assert!(track("going on", i).exists());
+            assert!(track("unknown", i).exists(), "no note to be sure of");
+        }
+        assert!(a.join("other.txt").exists());
+    }
+
     fn no_notes(_: &str, _: &str) -> Result<String> {
         anyhow::bail!("offline")
     }
@@ -163,6 +208,7 @@ mod tests {
 
         let calls = std::cell::Cell::new(0);
         let saved = finish_interrupted(
+            &d,
             &d,
             |t, title| {
                 assert!(t.contains("We ship on Friday") && !t.contains("Catch-up"));
@@ -183,7 +229,7 @@ mod tests {
         let c = notes::read(m).unwrap();
         assert_eq!(c.notes, "## Summary\n\n- Friday");
         assert_eq!(c.transcript.len(), 2);
-        assert!(finish_interrupted(&d, no_notes, || {}).is_empty(), "once is enough");
+        assert!(finish_interrupted(&d, &d, no_notes, || {}).is_empty(), "once is enough");
     }
 
     #[test]
@@ -193,12 +239,12 @@ mod tests {
         let mut f = create_live(&live).unwrap();
         f.write_all(LINES.as_bytes()).unwrap();
         assert!(notes::list(&d)[0].live);
-        assert!(finish_interrupted(&d, no_notes, || {}).is_empty());
+        assert!(finish_interrupted(&d, &d, no_notes, || {}).is_empty());
         assert!(live.exists());
         drop(f);
         assert!(!notes::list(&d)[0].live);
         // Without the model, the transcript is kept.
-        assert_eq!(finish_interrupted(&d, no_notes, || {}).len(), 1);
+        assert_eq!(finish_interrupted(&d, &d, no_notes, || {}).len(), 1);
         assert_eq!(notes::read(&notes::list(&d)[0]).unwrap().transcript.len(), 2);
     }
 
@@ -211,12 +257,12 @@ mod tests {
         std::fs::write(&note, &md).unwrap();
         std::fs::write(&live, LINES).unwrap();
         assert_eq!(notes::list(&d).len(), 1, "one meeting, not two with one id");
-        assert!(finish_interrupted(&d, no_notes, || {}).is_empty());
+        assert!(finish_interrupted(&d, &d, no_notes, || {}).is_empty());
         assert!(!live.exists());
         assert_eq!(std::fs::read_to_string(&note).unwrap(), md);
         // Another meeting of the same minute: kept beside it.
         std::fs::write(&live, "[00:01] Alex: Something else\n").unwrap();
-        assert_eq!(finish_interrupted(&d, no_notes, || {}), [d.join("2026-12-17 1500 Meeting (2).md")]);
+        assert_eq!(finish_interrupted(&d, &d, no_notes, || {}), [d.join("2026-12-17 1500 Meeting (2).md")]);
         assert_eq!(std::fs::read_to_string(&note).unwrap(), md);
         assert_eq!(free_name(&d, "2026-12-17 1500 Meeting"), "2026-12-17 1500 Meeting (3)");
     }

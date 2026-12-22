@@ -205,9 +205,9 @@ fn record(
         }
         None
     };
-    let tmp = crate::config::data_dir().join("tmp");
+    let tmp = recover::audio_dir();
     let mut tracks_on_disk = diarizer.as_ref().map(|_| {
-        (TrackFile::create(tmp.join(format!("{base}.app.pcm"))), TrackFile::create(tmp.join(format!("{base}.mic.pcm"))))
+        (TrackFile::create(tmp.join(format!("{base}{}", recover::AUDIO[0]))), TrackFile::create(tmp.join(format!("{base}{}", recover::AUDIO[1]))))
     });
     if let Some((Err(e), _) | (_, Err(e))) = &tracks_on_disk {
         log::warn!("speakers will not be told apart: {e:#}");
@@ -467,8 +467,6 @@ fn record(
             if call_spoke {
                 let audio = app_file.finish();
                 heard_voices = tell_voices_apart(d, &known_voices, Some(&people), &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
-            } else {
-                app_file.discard();
             }
             let mut audio = mic_file.finish();
             let before = ms_index(from).min(audio.len());
@@ -476,10 +474,8 @@ fn record(
             name_room(d, &known_voices, &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
         } else {
             let (label, audio) = if app_heard_anything {
-                mic_file.discard();
                 (OTHERS.to_owned(), app_file.finish())
             } else {
-                app_file.discard();
                 (cfg.meeting.my_name.clone(), mic_file.finish())
             };
             let people = if app_heard_anything { Some(&people) } else { None };
@@ -533,6 +529,7 @@ fn record(
         }
     }
     let _ = std::fs::remove_file(&live_path);
+    recover::delete_audio(&tmp, &cfg.meeting.notes_dir);
     drop(live);
     drop(shown);
     platform::play_sound("Glass");
