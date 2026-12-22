@@ -15,8 +15,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
-    # Text-only changes need no build (the Mac runner is the slow, costly part).
-    paths-ignore: ["**.md", "docs/**", ".github/ISSUE_TEMPLATE/**"]
+    # Changes to text, the website or the benchmark need no build (the Mac runner is the slow, costly part).
+    paths-ignore: ["**.md", "docs/**", "site/**", "bench/**", ".github/ISSUE_TEMPLATE/**"]
   workflow_dispatch:
     inputs:
       release:

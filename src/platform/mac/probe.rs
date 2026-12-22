@@ -1,6 +1,6 @@
-//! `whisp probe-teams`: dumps what the Teams window exposes to Accessibility, so we can find
-//! where live captions, the participant list and the "speaking" highlight live. Everything is
-//! written to a local file; nothing is sent anywhere.
+//! `whisp probe-teams` and `whisp probe-app`: dump what a call app's window exposes to
+//! Accessibility, so we can find where live captions, the participant list and the "speaking"
+//! highlight live. Everything is written to a local file; nothing is sent anywhere.
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -105,6 +105,13 @@ pub(super) fn teams_pids() -> Vec<i32> {
         .collect()
 }
 
+/// The processes of the app bundle called `name` (`zoom.us`, `Slack`), its helpers left out.
+fn app_pids(name: &str) -> Vec<i32> {
+    let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output();
+    let Ok(out) = out else { return Vec::new() };
+    crate::mask::app_pids(&String::from_utf8_lossy(&out.stdout), name)
+}
+
 /// Asks a Chromium/WebKit-based app to build its accessibility tree, which it otherwise does
 /// only when VoiceOver is running.
 pub(super) fn enable_tree(app: AXUIElementRef) {
@@ -121,6 +128,8 @@ struct Walk<'a> {
     nodes: usize,
     roles: BTreeMap<String, usize>,
     hits: Vec<String>,
+    /// Names and words are replaced by their shape.
+    mask: bool,
 }
 
 impl Walk<'_> {
@@ -136,7 +145,14 @@ impl Walk<'_> {
         for attr in TEXT_ATTRS {
             if let Some(text) = copy_attr(el, attr).as_ref().and_then(as_text) {
                 if !text.is_empty() {
-                    let short: String = text.chars().take(300).collect();
+                    let mut short: String = text.chars().take(300).collect();
+                    if self.mask {
+                        short = match *attr {
+                            "AXRole" | "AXSubrole" | "AXRoleDescription" => short,
+                            "AXIdentifier" | "AXDOMIdentifier" => crate::mask::id(&short),
+                            _ => crate::mask::text(&short),
+                        };
+                    }
                     let lower = short.to_lowercase();
                     if HINTS.iter().any(|h| lower.contains(h)) {
                         self.hits.push(format!("{path} {attr}={short}"));
@@ -157,19 +173,29 @@ impl Walk<'_> {
 
 /// Dumps the Teams window tree to a JSONL file, once, or every 3 seconds for `seconds`.
 pub fn probe_teams(out_dir: &Path, seconds: u64) -> Result<PathBuf> {
+    probe(out_dir, seconds, "teams", "Microsoft Teams", teams_pids, false)
+}
+
+/// The same for any app, by the name of its bundle. With `mask`, no name or sentence is written.
+pub fn probe_app(out_dir: &Path, seconds: u64, name: &str, mask: bool) -> Result<PathBuf> {
+    let file: String = name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
+    probe(out_dir, seconds, &file, name, || app_pids(name), mask)
+}
+
+fn probe(out_dir: &Path, seconds: u64, file: &str, app: &str, find: impl Fn() -> Vec<i32>, mask: bool) -> Result<PathBuf> {
     if !super::accessibility_trusted(true) {
         bail!(
-            "Accessibility permission is needed to read the Teams window. Allow your terminal app \
+            "Accessibility permission is needed to read the {app} window. Allow your terminal app \
              under System Settings → Privacy & Security → Accessibility, then run this again."
         );
     }
-    let pids = teams_pids();
+    let pids = find();
     if pids.is_empty() {
-        bail!("Microsoft Teams is not running");
+        bail!("{app} is not running");
     }
     std::fs::create_dir_all(out_dir)?;
     let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
-    let path = out_dir.join(format!("probe-teams-{stamp}.jsonl"));
+    let path = out_dir.join(format!("probe-{file}-{stamp}.jsonl"));
     let mut file = std::fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
 
     let apps: Vec<Element> = pids.iter().map(|pid| Element(unsafe { AXUIElementCreateApplication(*pid) })).collect();
@@ -183,7 +209,7 @@ pub fn probe_teams(out_dir: &Path, seconds: u64) -> Result<PathBuf> {
     let started = Instant::now();
     let mut snapshot = 0;
     loop {
-        let mut walk = Walk { out: &mut file, nodes: 0, roles: BTreeMap::new(), hits: Vec::new() };
+        let mut walk = Walk { out: &mut file, nodes: 0, roles: BTreeMap::new(), hits: Vec::new(), mask };
         for (i, app) in apps.iter().enumerate() {
             walk.visit(app.0, 0, &format!("pid{}", pids[i]), snapshot)?;
         }

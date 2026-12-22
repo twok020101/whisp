@@ -999,7 +999,7 @@ impl App {
             ("Words dictated", compact(s.dictated_words), String::new(), ACCENT, format!("{} dictations", s.dictations)),
             ("Time saved", saved_v, format!(" {saved_unit}"), OK, format!("vs typing at {TYPING_WPM:.0} wpm")),
             ("In meetings", meet_v, format!(" {meet_unit}"), ACCENT2, format!("{} calls, {} with notes", s.meetings, s.meetings_with_notes)),
-            ("Model cost", format!("${:.2}", s.cost_usd), String::new(), WARN, "estimated, Bedrock".to_owned()),
+            ("Model cost", format!("${:.2}", s.cost_usd), String::new(), WARN, "estimated".to_owned()),
         ];
         let cols = Layout::horizontal([Constraint::Ratio(1, 4); 4]).spacing(1).split(tiles);
         for (i, (name, v, unit, color, sub)) in tiles_data.into_iter().enumerate() {
@@ -1253,7 +1253,7 @@ impl App {
         let role_w = list.iter().map(|m| u16::from(m.id == cleanup) * 10 + u16::from(m.id == notes) * 8 + u16::from(m.id == agent) * 8).max().unwrap_or(0).max(7);
         drop(list);
         let title = if self.models_loading {
-            format!("{} Listing models from Bedrock…", spinner(self.tick))
+            format!("{} Listing models…", spinner(self.tick))
         } else if let Some(e) = &self.models_error {
             format!("Could not list models ({}) · press i to type an ID", ellipsize(e, 50))
         } else if self.input == Input::ModelFilter || !self.model_filter.is_empty() {

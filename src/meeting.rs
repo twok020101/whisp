@@ -217,7 +217,7 @@ fn record(
     let known_voices = Voices::load();
     // Your own name stays out of Whisper's hints: over a quiet call it reads them back as if
     // someone spoke, and a name it invents would raise an alert.
-    let mut words = crate::dictionary::vocabulary(&cfg.dictation.words, &cfg.dictation.replacements);
+    let mut words = crate::dictionary::vocabulary(&crate::dictionary::words(&cfg.dictation), &crate::dictionary::replacements(&cfg.dictation));
     words.retain(|w| mention::find(w, &names).is_none());
     // Colleagues on the call and the terms they use (learnt from earlier calls) join the hints
     // once Teams shows who is there.
@@ -344,7 +344,7 @@ fn record(
                 mic_file.append(&mic_audio);
             }
         }
-        let dict = &cfg.dictation.replacements;
+        let dict = &crate::dictionary::replacements(&cfg.dictation);
         let mut mic_lines = lines(mic_pieces, chunk_start_ms, if in_room { ROOM } else { &cfg.meeting.my_name }, dict);
         let mut app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
         call_spoke |= !app_lines.is_empty();
@@ -627,7 +627,7 @@ fn preview(stt: &Transcriber, tracks: &Tracks, mic_focus: &Focus, cfg: &Config, 
     let talking = |keep: &[std::ops::Range<usize>], len: usize| keep.iter().any(|r| r.end + 2 * WHISPER_RATE as usize > len);
     let say = |audio: &[f32], keep: &[std::ops::Range<usize>]| -> Option<String> {
         let text = crate::stt::join_text(&transcribe_kept(stt, audio, keep, opts).ok()?);
-        let text = crate::dictionary::apply(text.trim(), &cfg.dictation.replacements);
+        let text = crate::dictionary::apply(text.trim(), &crate::dictionary::replacements(&cfg.dictation));
         (!text.is_empty()).then_some(text)
     };
     if let Some(tap) = &tracks.app {

@@ -4,6 +4,53 @@
 
 use std::collections::BTreeMap;
 
+use serde::Deserialize;
+
+/// A team's shared dictionary (`[dictation] team_file`), read with the config.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct Team {
+    pub words: Vec<String>,
+    pub replacements: BTreeMap<String, String>,
+}
+
+impl Team {
+    /// Empty when no file is set. A file that is missing or does not read is reported in the log
+    /// and left out: dictation must not stop because a shared folder is offline.
+    pub fn load(file: &str) -> Self {
+        let file = file.trim();
+        if file.is_empty() {
+            return Self::default();
+        }
+        let path = match file.strip_prefix("~/") {
+            Some(rest) => crate::config::home().join(rest),
+            None => file.into(),
+        };
+        let read = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| toml::from_str(&t).map_err(|e| e.to_string()));
+        read.unwrap_or_else(|e| {
+            log::warn!("team dictionary {} not used: {e}", path.display());
+            Self::default()
+        })
+    }
+}
+
+/// Your words, then the team's. Yours come first: Whisper gives the last hints up when there
+/// are too many.
+pub fn words(cfg: &crate::config::Dictation) -> Vec<String> {
+    cfg.words.iter().chain(&cfg.team.words).cloned().collect()
+}
+
+/// Your replacements and the team's; yours win for the same phrase, case ignored.
+pub fn replacements(cfg: &crate::config::Dictation) -> BTreeMap<String, String> {
+    let mut out = cfg.replacements.clone();
+    for (heard, written) in &cfg.team.replacements {
+        if !out.keys().any(|k| k.trim().to_lowercase() == heard.trim().to_lowercase()) {
+            out.insert(heard.clone(), written.clone());
+        }
+    }
+    out
+}
+
 /// What Whisper and the cleanup model should expect: your words plus every replacement's result,
 /// without duplicates (case ignored), in the order given.
 pub fn vocabulary(words: &[String], replacements: &BTreeMap<String, String>) -> Vec<String> {
@@ -21,18 +68,18 @@ pub fn vocabulary(words: &[String], replacements: &BTreeMap<String, String>) -> 
 /// written forms of your replacements, and your own name, which you say often and which Whisper
 /// rarely knows ("Kshitij" came out as "the Secretary"). Meetings leave the name out on purpose.
 pub fn dictation_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
-    let mut words = cfg.dictation.words.clone();
+    let mut words = words(&cfg.dictation);
     let name = cfg.meeting.my_name.trim();
     if !name.is_empty() && name != "Me" {
         words.push(name.to_owned());
     }
-    vocabulary(&words, &cfg.dictation.replacements)
+    vocabulary(&words, &replacements(&cfg.dictation))
 }
 
 /// Your replacements, plus each way Whisper has misheard your name (`[meeting] name_heard_as`)
 /// written as your name, so dictation fixes it too.
 pub fn dictation_replacements(cfg: &crate::config::Config) -> BTreeMap<String, String> {
-    let mut dict = cfg.dictation.replacements.clone();
+    let mut dict = replacements(&cfg.dictation);
     let name = cfg.meeting.my_name.trim();
     if !name.is_empty() && name != "Me" {
         for heard in &cfg.meeting.name_heard_as {
@@ -110,6 +157,20 @@ pub fn parse_replacement(text: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_team_dictionary_adds_to_yours() {
+        let file = std::env::temp_dir().join(format!("whisp-team-{}.toml", std::process::id()));
+        std::fs::write(&file, "words = [\"Kubernetes\", \"Wakanda\"]\n[replacements]\n\"Cube control\" = \"kubectl\"\n\"sequel\" = \"SQL\"\n").unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.dictation.words = vec!["Bengaluru".into(), "kubernetes".into()];
+        cfg.dictation.replacements = BTreeMap::from([("cube control".into(), "kubecontrol".into())]);
+        cfg.dictation.team = Team::load(&file.to_string_lossy());
+        assert_eq!(dictation_vocabulary(&cfg), ["Bengaluru", "kubernetes", "Wakanda", "kubecontrol", "SQL"]);
+        assert_eq!(apply("use cube control and sequel", &dictation_replacements(&cfg)), "use kubecontrol and SQL");
+        assert_eq!(Team::load("/nowhere/team.toml"), Team::default());
+        let _ = std::fs::remove_file(file);
+    }
 
     #[test]
     fn misheard_names_are_fixed_in_dictation() {

@@ -208,6 +208,8 @@ func tilde(_ p: String) -> String { p.replacingOccurrences(of: NSHomeDirectory()
 struct ModelChooser: View {
     @EnvironmentObject var m: AppModel
     var current: String
+    /// Only the models the agent can think with.
+    var agent = false
     var pick: (LLMModel) -> Void
     @State private var open = false
     @State private var query = ""
@@ -232,10 +234,12 @@ struct ModelChooser: View {
         return m.llmModels.first { $0.id == current }?.name ?? current
     }
 
+    private var choices: [LLMModel] { agent ? m.llmModels.filter(\.agentCanUse) : m.llmModels }
+
     private var found: [LLMModel] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        guard !q.isEmpty else { return m.llmModels }
-        return m.llmModels.filter { ($0.name + " " + $0.id + " " + $0.provider).lowercased().contains(q) }
+        guard !q.isEmpty else { return choices }
+        return choices.filter { ($0.name + " " + $0.id + " " + $0.provider).lowercased().contains(q) }
     }
 
     private var list: some View {
@@ -251,6 +255,8 @@ struct ModelChooser: View {
                 Text(e).font(Night.font(10)).foregroundStyle(Night.live).fixedSize(horizontal: false, vertical: true)
             } else if m.llmModels.isEmpty {
                 Text("Listing the models your account can use…").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+            } else if choices.isEmpty {
+                Text("The agent works with Bedrock or Claude Code. Type a model ID to use one.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {

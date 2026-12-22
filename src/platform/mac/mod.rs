@@ -13,7 +13,7 @@ pub use hotkey::{keyboard_allowed, listen_shortcuts};
 pub use privacy::{ask_system_audio, automation_allowed, mic_allowed, open_privacy_pane, screen_recording_allowed, system_audio_allowed};
 pub use overlay::run_overlay;
 pub use paste::{accessibility_trusted, copy_text, paste_text};
-pub use probe::probe_teams;
+pub use probe::{probe_app, probe_teams};
 pub use tap::AppAudioTap;
 pub use teams::{teams_call_window, teams_captions, teams_sharing, teams_tiles};
 

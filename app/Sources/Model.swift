@@ -70,7 +70,7 @@ struct ModelFile: Codable, Hashable {
     var minBytes: Int
 }
 
-/// A model the agent can think with (Bedrock, or Claude Code's).
+/// A model for cleanup, notes or the agent, as the engine lists it.
 struct LLMModel: Codable, Hashable, Identifiable {
     var id: String
     var name: String
@@ -78,6 +78,10 @@ struct LLMModel: Codable, Hashable, Identifiable {
     var kind: String
     /// USD per million tokens [input, output], when known.
     var price: [Double]? = nil
+
+    /// The agent runs on Bedrock or Claude Code; a model from an OpenAI-compatible server only
+    /// tidies dictation and writes notes.
+    var agentCanUse: Bool { kind != "openai" && kind != "local" }
 }
 
 struct VoiceState: Codable {

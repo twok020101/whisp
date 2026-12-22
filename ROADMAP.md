@@ -5,13 +5,11 @@ to take one of these on, open an issue.
 
 ## Next
 
-- **More model providers.** Any OpenAI-compatible endpoint (which covers Ollama and LM Studio for
-  a fully offline setup, Azure OpenAI, and company gateways) and Google Vertex.
-- **A signed, notarised download and a Homebrew install.**
-- **One setup on several Macs.** `export` and `import` of settings, dictionary, voiceprints and
-  agent memory, then a sync folder you choose (iCloud Drive, OneDrive, a git repo). No account.
-- **A team dictionary.** A shared file of product names and acronyms that every Mac in a team
-  reads.
+- **Speaker names beyond Teams** (below).
+- **The voice agent on other models.** Cleanup and notes work with any OpenAI-compatible server
+  ([how](docs/models.md)); the agent still needs Bedrock or Claude Code.
+- **Encrypted voiceprints in a [sync folder](docs/several-macs.md).** They stay on the Mac unless
+  you ask, and are not encrypted when you do.
 
 ## Wanted: speaker names for more call apps
 
@@ -28,6 +26,8 @@ reader as a model (see [CONTRIBUTING.md](CONTRIBUTING.md)):
 - An optional notice pasted into the meeting chat, saying the call is being transcribed.
 - More languages for meetings, beyond English and Hindi.
 - Windows.
+- A notarised download and a Homebrew cask. Both need a paid Apple Developer account; the npm
+  install works without one ([why](docs/faq.md#why-isnt-whisp-notarised)).
 
 ## Not planned
 

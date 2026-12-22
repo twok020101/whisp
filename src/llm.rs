@@ -1,7 +1,8 @@
 //! Text-only calls to the organization's model. Audio never goes here.
 //!
-//! A provider only has to clean a dictation and write meeting notes, so adding Vertex or another
-//! gateway later means one more implementation of [`Provider`].
+//! A provider only has to clean a dictation and write meeting notes, so adding one means one more
+//! implementation of [`Provider`]. Anything that speaks OpenAI's chat completions (Ollama, Azure,
+//! Vertex, company gateways) already works through `openai`.
 
 use std::collections::HashMap;
 use std::sync::RwLock;
@@ -17,6 +18,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::OnceCell;
 
 mod claude_code;
+mod openai;
 
 use crate::config::Llm as LlmConfig;
 use crate::stats;
@@ -34,8 +36,14 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub provider: String,
-    /// "profile" (cross-Region inference profile) or "on-demand".
+    /// "profile" (cross-Region inference profile) or "on-demand" for Bedrock, "claude-code",
+    /// "openai" (an OpenAI-compatible server) or "local" (such a server on this Mac).
     pub kind: &'static str,
+}
+
+/// Whether the voice agent can think with this model. It runs on Bedrock or Claude Code only.
+pub fn agent_can_use(kind: &str) -> bool {
+    !matches!(kind, "openai" | "local")
 }
 
 pub trait Provider: Send + Sync {
@@ -89,8 +97,9 @@ pub fn from_config(cfg: &LlmConfig, rt: &'static Runtime) -> Result<Box<dyn Prov
             (false, Some(exe)) => Box::new(claude_code::ClaudeCodeText::new(exe, cfg)),
             _ => bedrock(),
         }),
+        "openai" => Ok(Box::new(openai::OpenAi::new(cfg, rt))),
         "none" => Ok(Box::new(NoModel)),
-        other => bail!("unknown llm.provider \"{other}\" (use \"auto\", \"bedrock\", \"claude-code\" or \"none\")"),
+        other => bail!("unknown llm.provider \"{other}\" (use \"auto\", \"bedrock\", \"claude-code\", \"openai\" or \"none\")"),
     }
 }
 
