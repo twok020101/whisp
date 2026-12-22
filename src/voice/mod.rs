@@ -1,5 +1,5 @@
 //! The natural voice (Chatterbox Turbo by Resemble AI, MIT), run on the GPU through MLX by the
-//! `chatterbox-turbo-mlx` crate in `crates/`.
+//! `chatterbox-turbo-mlx` crate (github.com/twok020101/chatterbox-turbo-mlx).
 //!
 //! Apple silicon only: MLX has no Intel or Linux build here, so elsewhere the agent keeps the
 //! macOS voice. The model is fetched on first use and kept in `data_dir()/voice`.
