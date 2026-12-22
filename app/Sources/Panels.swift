@@ -211,7 +211,7 @@ struct CaptionsView: View {
                     CaptionLine(line: line)
                 }
                 if m.captionLines.isEmpty {
-                    Text("Listening to the call…").font(Night.font(11)).foregroundStyle(Night.bubbleText)
+                    Text(m.meeting?.room == true ? "Listening to the room…" : "Listening to the call…").font(Night.font(11)).foregroundStyle(Night.bubbleText)
                 }
                 Text("Hidden while you share your screen").font(Night.font(10)).foregroundStyle(Night.innerMeta)
             }

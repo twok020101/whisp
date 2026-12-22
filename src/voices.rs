@@ -131,7 +131,12 @@ impl Voices {
 
 /// True for the numbered names `name_clusters` gives voices it doesn't know ("Speaker 2").
 pub fn is_placeholder(name: &str) -> bool {
-    name.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok())
+    placeholder_number(name).is_some()
+}
+
+/// The number in such a name.
+pub fn placeholder_number(name: &str) -> Option<u32> {
+    name.strip_prefix("Speaker ")?.parse().ok()
 }
 
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {

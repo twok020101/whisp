@@ -62,6 +62,9 @@ pub struct Status {
     pub dictating: bool,
     pub live: Live,
     pub meeting: Option<(String, String)>,
+    /// The recording in progress keeps everyone in the room (`room.rs`), not only you.
+    #[serde(default)]
+    pub meeting_room: bool,
     /// When the meeting recording began.
     #[serde(skip)]
     pub meeting_started: Option<std::time::Instant>,
@@ -198,7 +201,13 @@ pub fn set_meeting(title: Option<String>) {
     with(|s| {
         s.meeting_started = title.as_ref().map(|_| std::time::Instant::now());
         s.meeting = title.map(|t| (t, now));
+        s.meeting_room = false;
     });
+}
+
+/// The recording in progress is of a room.
+pub fn set_meeting_room() {
+    with(|s| s.meeting_room = s.meeting.is_some());
 }
 
 pub fn set_meeting_partial(text: Option<String>) {

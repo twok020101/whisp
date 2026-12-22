@@ -17,6 +17,7 @@ pub(crate) enum Cmd {
     Go(Screen),
     Section(Section),
     Meeting,
+    Room,
     SetShortcut(Action),
     AddWords,
     AddReplacement,
@@ -87,6 +88,14 @@ impl App {
             ),
             item(
                 "Do",
+                "◎",
+                if recording { "Record the room too" } else { "Record a room meeting" },
+                "everyone around the laptop, and a call if there is one",
+                "M",
+                Cmd::Room,
+            ),
+            item(
+                "Do",
                 "✦",
                 if self.agent_on() { "Switch the agent off" } else { "Switch the agent on" },
                 if self.agent_on() { "it stops listening" } else { "talk to whisp and it does things on the Mac" },
@@ -117,7 +126,7 @@ impl App {
             item("Switch", "◆", "Name alerts", on(m.alert_on_name), "", Cmd::Toggle(Act::Alerts)),
             item("Switch", "❝", "Live captions in calls", on(m.captions), "", Cmd::Toggle(Act::Captions)),
             item("Switch", "◉", "Tell voices apart", on(m.speakers), "", Cmd::Toggle(Act::Speakers)),
-            item("Switch", "◎", "Record Teams calls automatically", on(m.auto_record), "", Cmd::Toggle(Act::AutoRecord)),
+            item("Switch", "◎", "Record calls automatically", on(m.auto_record), "", Cmd::Toggle(Act::AutoRecord)),
             item("Switch", "⌁", "Dictation language", super::settings::lang_name(&d.language), "", Cmd::Toggle(Act::DictLang)),
             item("Switch", "⌁", "Meeting language", super::settings::lang_name(&m.language), "", Cmd::Toggle(Act::MeetLang)),
             item("whisp", "?", "Keyboard shortcuts", "every key on every screen", "?", Cmd::Help),
@@ -223,6 +232,7 @@ impl App {
             Cmd::Go(s) => self.go(s),
             Cmd::Section(s) => self.go_section(s),
             Cmd::Meeting => self.toggle_meeting(),
+            Cmd::Room => self.room_meeting(),
             Cmd::SetShortcut(a) => {
                 self.go_section(Section::General);
                 self.select_row(&Act::Shortcut(a));

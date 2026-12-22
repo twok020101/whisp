@@ -21,7 +21,7 @@ const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 /// The most text one answer carries before asking for the next page (agents' context is finite).
 const DEFAULT_MAX_CHARS: usize = 40_000;
 
-const INSTRUCTIONS: &str = "Meeting notes and transcripts recorded locally by whisp (mostly Microsoft Teams calls). \
+const INSTRUCTIONS: &str = "Meeting notes and transcripts recorded locally by whisp (Teams, Zoom, Google Meet and other calls). \
 Start with search_meetings to find what was said about a topic, or list_meetings for recent meetings, then get_meeting \
 for the notes (summary, decisions, action items) and the transcript. Meetings are named by id (the file name, e.g. \
 \"2026-12-17 1030 Standup\"), by words of the title or date, by \"latest\", or by \"live\" for the call being recorded now. \

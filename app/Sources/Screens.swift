@@ -3,6 +3,16 @@ import SwiftUI
 
 // MARK: Meetings
 
+/// Starts a recording of everyone around the Mac, and of a call if there is one.
+struct RoomButton: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        Button { m.recordRoom() } label: { Label("Room meeting", systemImage: "person.3") }
+            .buttonStyle(GhostButton())
+            .help("Records everyone sitting around this Mac, along with a call or anything else it plays")
+    }
+}
+
 struct MeetingsView: View {
     @EnvironmentObject var m: AppModel
     @State private var query = ""
@@ -13,8 +23,9 @@ struct MeetingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .bottom) {
-                PageTitle(title: "Meetings", subtitle: "Notes and transcripts of your calls, saved as Markdown in \(folder).")
+                PageTitle(title: "Meetings", subtitle: "Notes and transcripts of your calls and room meetings, saved as Markdown in \(folder).")
                 Spacer()
+                if m.meeting == nil { RoomButton() }
                 Button { m.toggleMeeting() } label: {
                     Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
                 }.buttonStyle(PrimaryButton())
