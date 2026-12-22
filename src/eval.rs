@@ -258,3 +258,26 @@ fn whose_voice_is_it() {
         pct(after_all)
     );
 }
+
+/// The names found on this Mac, and what they change: every WAV in `WHISP_EVAL_DIR/names` with
+/// and without them, as `file<tab>without<tab>with`.
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn names_on_this_mac() {
+    let cfg = Config::load(None).unwrap_or_default();
+    let base = crate::dictionary::dictation_vocabulary(&cfg);
+    let mut words = base.clone();
+    let found = crate::mac_words::look(&cfg.agent.project_roots);
+    println!("names: {}", found.join(", "));
+    crate::dictionary::add(&mut words, found, usize::MAX);
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("set WHISP_EVAL_DIR")).join("names");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    clips.sort();
+    let stt = engine();
+    for clip in clips {
+        let audio = decode_file(&clip).unwrap();
+        let hear = |words: &[String]| say(&stt, &audio, &Options { language: "en", words, vad: false });
+        println!("{}\t{}\t{}", clip.file_stem().unwrap().to_string_lossy(), hear(&base), hear(&words));
+    }
+    stt.unload();
+}

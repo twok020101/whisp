@@ -289,7 +289,9 @@ it can contain names and meeting text, so check it before sharing any part of it
   Whisper hear them and tell the cleanup model how to spell them. *Replacements* (`r`, typed as
   `heard = written`) fix what it still gets wrong, as whole words in any capitalisation, in
   dictation, meeting transcripts and `whisp transcribe`. `Enter` edits, `x` removes. Changes are
-  saved to the config file and used from the next dictation, no restart needed.
+  saved to the config file and used from the next dictation, no restart needed. The names of the
+  apps, command-line tools and projects on this Mac are expected without adding them (dictation
+  and the agent; `mac_words = false` turns that off).
 
 **About "accuracy":** there's no reference text to compare against, so whisp shows two proxies:
 *speech confidence* (Whisper's own mean token probability) and *words kept by cleanup* (how much
@@ -407,6 +409,7 @@ words = ["Kubernetes", "Bedrock"]   # your dictionary: names and terms to spell 
 replacements = { "cube control" = "kubectl" }   # heard = written, whole words, any case
 team_file = ""               # a dictionary your team shares (docs/several-macs.md)
 auto_stop_seconds = 2.0      # hands-free dictation ends after this much silence; 0 = press again
+mac_words = true             # also expect the names of your apps, tools and projects
 live_preview = true          # show the words while you speak
 overlay = true               # the floating panel while dictating
 only_my_voice = true         # drop voices behind you and background noise (also your side of calls)

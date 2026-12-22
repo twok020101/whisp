@@ -154,7 +154,12 @@ impl Transcriber {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_n_threads(threads());
-        let prompt = initial_prompt(&lang, opts.words);
+        let fits = |w: &[String]| {
+            let prompt = initial_prompt(&lang, w);
+            // Room for one token per byte: whisper-rs doesn't catch a list that is too short.
+            loaded.ctx.tokenize(&prompt, prompt.len() + 8).map_or(true, |t| t.len() <= PROMPT_TOKENS)
+        };
+        let prompt = initial_prompt(&lang, hints_that_fit(opts.words, fits));
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -275,6 +280,29 @@ fn speech_only(samples: &[f32]) -> Vec<f32> {
 /// "meeting" stays "meeting" instead of "मीटिंग".
 const HINGLISH_STYLE: &str = "हाँ, तो आज की meeting में हम project का status और next steps discuss करेंगे।";
 
+/// What Whisper's prompt holds. It keeps the end of a longer one, so the first hints (your own
+/// words) would be the ones lost.
+const PROMPT_TOKENS: usize = 220;
+
+/// The hints from the start of `words` that fit, per `fits`.
+fn hints_that_fit(words: &[String], fits: impl Fn(&[String]) -> bool) -> &[String] {
+    if fits(words) {
+        return words;
+    }
+    // Most hints that fit: `low` always fits, `high` never does.
+    let (mut low, mut high) = (0, words.len());
+    while high - low > 1 {
+        let mid = (low + high) / 2;
+        if fits(&words[..mid]) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    log::debug!("{low} of {} hints fit the speech model", words.len());
+    &words[..low]
+}
+
 /// Whisper treats the prompt as preceding text, so a short list of terms biases spelling.
 fn initial_prompt(lang: &str, words: &[String]) -> String {
     let words: Vec<&str> = words.iter().map(|w| w.trim()).filter(|w| !w.is_empty()).collect();
@@ -306,7 +334,7 @@ fn is_hallucination(text: &str) -> bool {
 
 /// A piece made only of the hint words, two or more ("Bedrock, Kshitij."): Whisper repeating its
 /// prompt, not someone listing them. One word alone ("Kshitij?") may well be someone calling.
-/// Meetings only: in a dictation you may well say two of your own words.
+/// For meetings: in a dictation or a request you may well say two of your own words.
 pub fn is_prompt_echo(text: &str, hints: &[String]) -> bool {
     let split = |t: &str| -> Vec<String> {
         t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
@@ -341,6 +369,16 @@ mod tests {
             initial_prompt("en", &["Bedrock".into(), " Kshitij ".into()]),
             "Glossary: Bedrock, Kshitij."
         );
+    }
+
+    #[test]
+    fn too_many_hints_lose_the_last_ones() {
+        let words: Vec<String> = (0..50).map(|i| format!("w{i}")).collect();
+        let room = |n: usize| move |w: &[String]| w.len() <= n;
+        assert_eq!(hints_that_fit(&words, room(50)).len(), 50);
+        assert_eq!(hints_that_fit(&words, room(17)), &words[..17]);
+        assert!(hints_that_fit(&words, room(0)).is_empty());
+        assert!(hints_that_fit(&[], room(0)).is_empty());
     }
 
     #[test]

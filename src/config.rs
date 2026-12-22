@@ -170,6 +170,8 @@ pub struct Dictation {
     pub team_file: String,
     #[serde(skip)]
     pub team: crate::dictionary::Team,
+    /// Also expect the names of your apps, command-line tools and projects, found on this Mac.
+    pub mac_words: bool,
     /// Play a short sound when recording starts and stops.
     pub sounds: bool,
     /// Hands-free dictation (a tap of the key) finishes by itself after this many seconds of
@@ -284,6 +286,7 @@ impl Default for Dictation {
             replacements: BTreeMap::new(),
             team_file: String::new(),
             team: Default::default(),
+            mac_words: true,
             sounds: true,
             auto_stop_seconds: 2.0,
             live_preview: true,

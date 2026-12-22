@@ -109,6 +109,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     let mut gesture = Gesture::default();
     let mut recorder: Option<(MicRecorder, Session)> = None;
     let sounds = cfg.dictation.sounds;
+    crate::mac_words::get(&cfg); // found by the time of the first dictation
     // Key events and the end of a pause arrive on one channel, in order.
     let (tx, rx) = mpsc::channel::<Msg>();
     let (pause_tx, pause_rx) = mpsc::channel::<AutoStop>();
@@ -236,7 +237,7 @@ pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
 fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
     let started = Instant::now();
     let dict = &dictionary::dictation_replacements(cfg);
-    let words = dictionary::dictation_vocabulary(cfg);
+    let words = dictionary::spoken_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     status::set_phase(status::Phase::Transcribing);
     let heard = my_voice(cfg, audio);

@@ -34,8 +34,8 @@ impl Team {
     }
 }
 
-/// Your words, then the team's. Yours come first: Whisper gives the last hints up when there
-/// are too many.
+/// Your words, then the team's. Yours come first: the last hints are given up when there are
+/// too many for Whisper (`stt::hints_that_fit`).
 pub fn words(cfg: &crate::config::Dictation) -> Vec<String> {
     cfg.words.iter().chain(&cfg.team.words).cloned().collect()
 }
@@ -74,6 +74,26 @@ pub fn dictation_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
         words.push(name.to_owned());
     }
     vocabulary(&words, &replacements(&cfg.dictation))
+}
+
+/// `dictation_vocabulary`, then the names of the apps, tools and projects on this Mac
+/// (`mac_words`), which Whisper is often too old to know.
+pub fn spoken_vocabulary(cfg: &crate::config::Config) -> Vec<String> {
+    let mut words = dictation_vocabulary(cfg);
+    add(&mut words, crate::mac_words::get(cfg), usize::MAX);
+    words
+}
+
+/// Adds the hints not there yet (case ignored), up to `max` in all.
+pub fn add(words: &mut Vec<String>, more: impl IntoIterator<Item = String>, max: usize) {
+    for w in more {
+        if words.len() >= max {
+            break;
+        }
+        if !words.iter().any(|o| o.eq_ignore_ascii_case(&w)) {
+            words.push(w);
+        }
+    }
 }
 
 /// Your replacements, plus each way Whisper has misheard your name (`[meeting] name_heard_as`)

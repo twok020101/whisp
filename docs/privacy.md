@@ -59,6 +59,7 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | Settings and your dictionary | `~/.config/whisp/config.toml` |
 | Voiceprints (numbers, never audio) | `voices.json` in `~/Library/Application Support/whisp` |
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
+| The names of your apps and command-line tools, so whisp hears them right. They go to your organization's cleanup model with your dictionary, as spellings; `mac_words = false` stops that | `agent/app-map.json`, same folder |
 | What the agent was taught | `agent-memory.json`, same folder |
 | Usage counts and timings (never text) | `stats.jsonl`, same folder |
 | Logs, which hold what you dictated | `logs/`, same folder; kept for 14 days |

@@ -438,6 +438,9 @@ fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>
     Some(file)
 }
 
+/// People whose names are hints ahead of the apps on this Mac.
+const PEOPLE_FIRST: usize = 12;
+
 fn hear_as(
     cfg: &Config,
     stt: &Transcriber,
@@ -457,16 +460,13 @@ fn hear_as(
     if called {
         words.insert(0, "Hey Wisp".to_owned());
     }
-    // Requests name colleagues ("message Asha on Teams"): the people the user meets most are
-    // hints too, within what Whisper's prompt holds.
-    for name in known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 40) {
-        if words.len() >= crate::profiles::MAX_HINTS {
-            break;
-        }
-        if !words.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
-            words.push(name);
-        }
-    }
+    // Requests name colleagues and apps ("message Asha on Teams", "what's going on in Claude"):
+    // the people the user meets most, then what is on this Mac, are hints too.
+    let mut people = known_people(&crate::profiles::Profiles::load(), &crate::voices::Voices::load(), 40);
+    let others = people.split_off(people.len().min(PEOPLE_FIRST));
+    dictionary::add(&mut words, people, crate::profiles::MAX_HINTS);
+    dictionary::add(&mut words, crate::mac_words::get(cfg), usize::MAX);
+    dictionary::add(&mut words, others, crate::profiles::MAX_HINTS);
     let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
@@ -479,6 +479,11 @@ fn hear_as(
             return Ok(String::new());
         }
         log::info!("agent: a whisper ({sure:.2} sure)");
+    }
+    // Near-silence can come back as a run of the hints; five or more in a row is never a request.
+    if text.split_whitespace().count() >= 5 && stt::is_prompt_echo(&text, &words) {
+        log::info!("agent: only the hint words (\"{text}\"), taken as noise");
+        return Ok(String::new());
     }
     let kept = without_noise(&text);
     if kept.is_empty() && !text.is_empty() {
@@ -606,7 +611,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
                         println!("    no trusted voiceprint yet (`whisp agent voice` teaches it): loudness kept {:.1} of {:.1} s", kept.len() as f32 / rate, audio.len() as f32 / rate);
                     }
                 }
-                let words = dictionary::dictation_vocabulary(cfg);
+                let words = dictionary::spoken_vocabulary(cfg);
                 let opts = Options { language: &cfg.dictation.language, words: &words, vad: false };
                 let raw = stt::join_text(&stt.transcribe(&audio, &opts)?);
                 println!("    Whisper (all audio):    \"{}\"", raw.trim());
@@ -1347,6 +1352,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     let front = Arc::new(VoiceFront { cfg: cfg.clone(), stt: stt.clone(), speaker: speaker.clone(), quiet: quiet.clone(), cancel: cancel.clone(), asking: asking.clone() });
     let core = Core::new(cfg.clone(), front, notes_tx, cancel.clone(), rt)?;
     shell::warm();
+    crate::mac_words::get(&cfg); // found by the time of the first request
     {
         let tx = tx.clone();
         std::thread::Builder::new().name("whisp-agent-notes".into()).spawn(move || {

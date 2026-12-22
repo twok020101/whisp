@@ -90,6 +90,7 @@ pub(crate) enum Act {
     CatchUp,
     AutoStop,
     LivePreview,
+    MacWords,
     Overlay,
     OnlyMe,
     /// Your own voiceprint (x forgets it).
@@ -276,6 +277,12 @@ impl App {
                         },
                         "For a busy office: whisp drops voices quieter than yours, like people behind you, and once it knows your voice, other voices close by. Enter: strict (8 dB), normal (12), gentle (18), off. Strict if colleagues still get typed, gentle if your soft words go missing.",
                         Act::OnlyMe,
+                    ),
+                    Row::new(
+                        "Names on this Mac",
+                        on_off(d.mac_words, "your apps, tools and projects are expected by name"),
+                        "Whisper is older than many apps and writes the nearest word it knows (Cloud for Claude). whisp tells it the names of the apps, command-line tools and projects on this Mac, for dictation and the agent. For other words, use the Dictionary.",
+                        Act::MacWords,
                     ),
                     Row::new(
                         "Words as you speak",
@@ -686,6 +693,10 @@ impl App {
                 self.cfg = crate::config::update_live(&self.cfg, |c| c.dictation.auto_stop_seconds = next);
                 let what = if next > 0.0 { format!("Hands-free finishes after {} s of quiet", secs(next)) } else { "Hands-free finishes when you tap again".to_owned() };
                 self.after_save(saved, &what, "from the next dictation");
+            }
+            Act::MacWords => {
+                let on = !self.cfg.dictation.mac_words;
+                self.save_flag("dictation", "mac_words", on, "Names on this Mac", "from the next dictation", |c| c.dictation.mac_words = on);
             }
             Act::LivePreview => {
                 let on = !self.cfg.dictation.live_preview;

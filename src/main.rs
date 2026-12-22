@@ -18,6 +18,7 @@ mod eval;
 mod focus;
 mod live;
 mod logfile;
+mod mac_words;
 mod mask;
 mod llm;
 mod meeting;
