@@ -25,6 +25,11 @@ app_pids() {
 }
 webkit_pids() { ps -axo pid=,comm= | awk '/com\.apple\.WebKit\./ { print $1 }'; }
 
+# An app this script opened is quit again even if a step fails or you press Ctrl-C.
+opened=
+quit_opened() { [ -z "$opened" ] || osascript -e "tell application \"$opened\" to quit" >/dev/null 2>&1 || true; opened=; }
+trap quit_opened EXIT
+
 echo "$(sysctl -n machdep.cpu.brand_string), $(($(sysctl -n hw.memsize) / 1073741824)) GB, macOS $(sw_vers -productVersion), $(date +%Y-%m-%d)"
 echo
 echo "| App | Version | Memory | Idle CPU | Processes | On disk |"
@@ -34,6 +39,7 @@ for name in "$@"; do
   app=$(bundle "$name") || { echo "$name is not in Applications, skipped" >&2; continue; }
   if [ -n "$(app_pids "$app")" ]; then echo "$name is running: quit it and start again" >&2; continue; fi
   before=$(webkit_pids)
+  opened=$app
   open -g "$app"
   if [ -n "$PAUSE" ]; then
     read -r -p "$name is open. Put it in the state to measure, then press Enter. " < /dev/tty
@@ -41,11 +47,11 @@ for name in "$@"; do
     sleep "$SETTLE"
   fi
   pids=$( { app_pids "$app"; webkit_pids | grep -vxF "${before:-none}" || true; } | sort -un)
-  if [ -z "$pids" ]; then echo "$name did not stay open, skipped" >&2; continue; fi
+  if [ -z "$pids" ]; then echo "$name did not stay open, skipped" >&2; opened=; continue; fi
 
   # The first sample of top counts CPU since each process began; only the second is used.
-  read -r mem cpu count < <(top -l 2 -s "$SECONDS_IDLE" -stats pid,cpu,mem | awk -v want="$pids" '
-    BEGIN { n=split(want, w, "\n"); for (i=1; i<=n; i++) mine[w[i]]=1 }
+  read -r mem cpu count < <(top -l 2 -s "$SECONDS_IDLE" -stats pid,cpu,mem | awk -v want="$(echo $pids)" '
+    BEGIN { n=split(want, w, " "); for (i=1; i<=n; i++) mine[w[i]]=1 }
     $1 == "PID" { sample++; next }
     sample == 2 && mine[$1] {
       m=$3; unit=m; gsub(/[^KMGB]/, "", unit); gsub(/[^0-9.]/, "", m)
@@ -53,10 +59,11 @@ for name in "$@"; do
       cpu += $2; k++
     }
     END { printf "%.0f %.1f %d\n", mb, cpu, k }')
+  if [ "$count" -eq 0 ]; then echo "$name could not be measured, skipped" >&2; quit_opened; continue; fi
   version=$(defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null || echo "?")
   disk=$(du -sm "$app" | cut -f1)
   echo "| $name | $version | $mem MB | $cpu% | $count | $disk MB |"
 
-  osascript -e "tell application \"$app\" to quit" >/dev/null 2>&1 || true
+  quit_opened
   sleep 3
 done
