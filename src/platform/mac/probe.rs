@@ -92,6 +92,11 @@ pub(super) fn elements(el: AXUIElementRef, attr: &str) -> Vec<Element> {
 }
 
 pub(super) fn teams_pids() -> Vec<i32> {
+    pids_named(&["MSTeams", "Microsoft Teams"])
+}
+
+/// Running processes whose executable has one of these names.
+pub(super) fn pids_named(names: &[&str]) -> Vec<i32> {
     let out = std::process::Command::new("ps").args(["-axo", "pid=,comm="]).output();
     let Ok(out) = out else { return Vec::new() };
     String::from_utf8_lossy(&out.stdout)
@@ -100,7 +105,7 @@ pub(super) fn teams_pids() -> Vec<i32> {
             let l = l.trim();
             let (pid, comm) = l.split_once(' ')?;
             let name = comm.rsplit('/').next().unwrap_or(comm);
-            (name == "MSTeams" || name == "Microsoft Teams").then(|| pid.trim().parse().ok()).flatten()
+            names.contains(&name).then(|| pid.trim().parse().ok()).flatten()
         })
         .collect()
 }

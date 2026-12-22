@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use anyhow::{bail, Result};
 
-use super::{CallState, Hit};
+use super::Hit;
+use crate::calls::CallState;
 use crate::audio::SharedBuffer;
 
 const ONLY_MAC: &str = "this part of whisp works on macOS only";

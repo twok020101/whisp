@@ -49,7 +49,7 @@ impl Section {
             Section::Models => "The organization's models that tidy dictation, write meeting notes and think for the agent. Text only: audio never leaves this Mac.",
             Section::You => "Your name, how it sounds, and the voices whisp has learned.",
             Section::Dictionary => "Names and terms Whisper should expect, and fixes for what it keeps getting wrong.",
-            Section::Meetings => "Teams calls: recording, telling voices apart, language, and where the notes go.",
+            Section::Meetings => "Calls: recording, telling voices apart, language, and where the notes go.",
             Section::About => "This version, its files, and what stays on this Mac.",
         }
     }
@@ -444,9 +444,9 @@ impl App {
                 };
                 vec![
                     Row::new(
-                        "Record Teams calls",
+                        "Record calls",
                         on_off(m.auto_record, if m.auto_record { "automatically, when a call starts" } else { "only when you start it" }),
-                        "Starts recording on its own when Teams uses the microphone, and writes the notes when the call ends. Applies when whisp next starts.",
+                        "Starts recording on its own when a call starts in Teams, Zoom, Google Meet, Slack or Webex, and writes the notes when the call ends. Applies when whisp next starts.",
                         Act::AutoRecord,
                     )
                     .group("Recording"),
@@ -711,7 +711,7 @@ impl App {
             }
             Act::AutoRecord => {
                 let on = !self.cfg.meeting.auto_record;
-                self.save_flag("meeting", "auto_record", on, "Recording Teams calls automatically", "when whisp next starts", |c| {
+                self.save_flag("meeting", "auto_record", on, "Recording calls automatically", "when whisp next starts", |c| {
                     c.meeting.auto_record = on
                 });
             }

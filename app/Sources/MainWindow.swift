@@ -199,7 +199,7 @@ struct HomeView: View {
                         CardBox {
                             VStack(alignment: .leading, spacing: 6) {
                                 Text("No meetings yet").font(Night.font(12)).foregroundStyle(Night.innerTitle)
-                                Text("Teams calls are recorded on their own. Notes land here when the call ends.")
+                                Text("Calls are recorded on their own. Notes land here when the call ends.")
                                     .font(Night.font(11)).foregroundStyle(Night.innerMeta)
                             }
                         }

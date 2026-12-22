@@ -728,7 +728,7 @@ impl App {
         };
         let lines = vec![
             kv(
-                "Teams calls",
+                "Calls",
                 if m.auto_record {
                     vec![Span::styled(if narrow { "automatic" } else { "recorded automatically" }, fg(FG))]
                 } else {
@@ -827,7 +827,7 @@ impl App {
                 vec![
                     Line::from(label("No notes yet.")),
                     Line::default(),
-                    Line::from(label("Join a Teams call, or press")),
+                    Line::from(label("Join a call, or press")),
                     Line::from(vec![keycap("m"), label(" to record one.")]),
                 ]
             } else {

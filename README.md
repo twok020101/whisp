@@ -8,10 +8,11 @@ your own Mac.
 
 - **Dictation:** hold Right Option (or your own shortcut), speak, let go. The text is pasted where
   your cursor is.
-- **Meeting notes with names:** when a Teams call starts, whisp records it, shows live captions
-  and writes notes in Markdown when the call ends. No bot joins the call and nothing connects to
-  Teams. Each line carries the speaker's real name, worked out on your Mac. Ctrl+Option+M starts
-  and stops a recording by hand, in any call app.
+- **Meeting notes with names:** when a call starts in Teams, Zoom, Google Meet, Slack or
+  Webex, whisp records it, shows live captions and writes notes in Markdown when the call ends. No
+  bot joins the call and nothing connects to the app's servers. In Teams each line carries the
+  speaker's real name, worked out on your Mac; other apps get `Speaker 1`, `Speaker 2` and the
+  voices whisp already knows. Ctrl+Option+M starts and stops a recording by hand, in any call app.
 - **Voice agent (preview, off by default):** hold Right Command, or say "wisp", and ask for
   something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
   out loud and does it: runs projects in the background, opens and drives apps by name, writes
@@ -61,7 +62,7 @@ on the call; see [Questions people ask](docs/faq.md).
 
 ## Install
 
-Needs macOS 14.4 or later (for Teams audio). Apple Silicon is recommended; Intel Macs work but
+Needs macOS 14.4 or later (for call audio). Apple Silicon is recommended; Intel Macs work but
 transcribe slower.
 
 ```sh
@@ -105,8 +106,8 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 |---|---|---|
 | Microphone | asked on first use | dictation and your side of meetings |
 | Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
-| Accessibility | Privacy & Security → Accessibility | pasting, and reading the Teams window |
-| System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in Teams calls |
+| Accessibility | Privacy & Security → Accessibility | pasting, reading the Teams window, and spotting Google Meet in a browser |
+| System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in calls |
 
 Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
 is missing.
@@ -121,7 +122,7 @@ is missing.
 | `whisp meeting [title]` | Record a meeting now, until Ctrl+C |
 | `whisp meeting --room [title]` | Record a [room meeting](#room-meetings): everyone around the laptop, and a call if there is one |
 | `whisp transcribe file.m4a [--notes]` | Transcribe a recording (WAV, MP3, M4A, FLAC) |
-| `whisp calls` | Is Teams in a call right now, and which processes |
+| `whisp calls` | Which app is in a call right now, and which processes |
 | `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
 | `whisp models pull` / `list` | Download or list the speech models |
 | `whisp models text [filter]` | Text models your provider offers |
@@ -163,10 +164,15 @@ be to count as background. `only_my_voice = false` turns it all off.
 
 ## How meetings work
 
-- **Call detection** reads CoreAudio's list of processes using audio, as OpenWhispr does: when a
-  Teams process takes microphone input, a call is on. When Teams leaves the microphone for 20
-  seconds, the call is over. Teams sometimes keeps the microphone after a meeting, so whisp also
-  looks at the Teams window through Accessibility (the permission paste already uses): when no
+- **Call detection** reads CoreAudio's list of processes using audio, as OpenWhispr does. In Zoom,
+  Slack and Webex a call is on when the app uses the microphone and plays sound at the same time.
+  WhatsApp works the same way once you switch it on in Settings → Meetings; it is off at first, as
+  its calls are mostly personal. Google Meet, WhatsApp Web and Teams in a browser count when the browser does the same while one of its windows
+  shows the call's page; whisp reads window titles for that, not pages, and only while the browser
+  uses the microphone. Keep the call's tab in front for a moment as you join; after that any tab
+  can be. When the app is silent and off the microphone for 20 seconds, the call is over.
+- **In Teams** the microphone alone is enough. It sometimes keeps the microphone after a meeting,
+  so whisp also looks at the Teams window through Accessibility (the permission paste already uses): when no
   window shows a meeting's controls for 20 seconds, the call is over too. Press `m` (or Ctrl+Option+M)
   to stop any recording yourself; whisp then leaves that call alone until it ends. Nothing
   connects to Teams or your Microsoft account.
@@ -407,7 +413,11 @@ background_db = 12.0         # how much quieter than you a voice must be to be d
 [meeting]
 hotkey = "ctrl+option+m"     # starts/stops a recording from any app; "" turns it off
 auto_record = true
-apps = ["com.microsoft.teams"]
+# Whose calls are recorded: bundle IDs (their start is enough) and call sites in a browser.
+# Personal calls are left out: add "net.whatsapp" and "web.whatsapp.com" for WhatsApp, and
+# "com.apple.avconferenced" for FaceTime and iPhone calls taken on the Mac.
+apps = ["com.microsoft.teams", "us.zoom", "com.tinyspeck.slackmacgap", "Cisco-Systems.Spark",
+        "com.webex", "meet.google.com", "teams.microsoft.com"]
 my_name = "Me"
 language = "auto"            # per-chunk detection (English / Hindi)
 chunk_seconds = 15

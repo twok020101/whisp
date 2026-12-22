@@ -1,24 +1,28 @@
 //! Call detection the way OpenWhispr's `macos-mic-listener` does it: CoreAudio keeps one
 //! "process object" per process that uses audio, and says whether it is taking microphone
-//! input. A calling app taking input means a call is on. No polling of window titles, no
-//! Teams integration, and nothing is recorded to find out.
+//! input or playing sound. `crate::calls` decides from that whether a call is on. Nothing is
+//! recorded to find out, and only a browser using the microphone has its window titles read.
 
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::NonNull;
+use std::sync::{LazyLock, Mutex};
+use std::time::Instant;
 
+use accessibility_sys::{AXUIElementCreateApplication, AXUIElementSetMessagingTimeout};
 use anyhow::{bail, Result};
 use objc2_core_audio::{
     kAudioHardwarePropertyProcessObjectList, kAudioHardwarePropertyTranslatePIDToProcessObject,
     kAudioObjectPropertyElementMain,
     kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject, kAudioProcessPropertyBundleID,
-    kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyPID, AudioObjectGetPropertyData,
+    kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput, kAudioProcessPropertyPID, AudioObjectGetPropertyData,
     AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
     AudioObjectPropertySelector,
 };
 use objc2_core_foundation::{CFRetained, CFString};
 
-use crate::platform::CallState;
+use super::probe::{as_text, copy_attr, elements, pids_named, Element};
+use crate::calls::{self, AudioProcess, Browser, CallState, SeenSites};
 
 fn address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
     AudioObjectPropertyAddress {
@@ -118,31 +122,44 @@ pub(crate) fn own_process_object() -> Option<AudioObjectID> {
     (status == 0 && object != 0).then_some(object)
 }
 
-/// Matches a bundle ID against the configured prefixes ("com.microsoft.teams" covers
-/// com.microsoft.teams2 and its helper processes).
-pub(crate) fn matches_app(bundle_id: &str, apps: &[String]) -> bool {
-    let id = bundle_id.to_ascii_lowercase();
-    apps.iter().any(|a| !a.is_empty() && id.starts_with(&a.to_ascii_lowercase()))
+/// Every process CoreAudio lists, and whether it takes microphone input or plays sound.
+fn audio_processes() -> Result<Vec<AudioProcess>> {
+    Ok(process_objects()?
+        .into_iter()
+        .filter_map(|object| {
+            let on = |selector| read_u32(object, selector).unwrap_or(0) != 0;
+            Some(AudioProcess {
+                object,
+                pid: read_u32(object, kAudioProcessPropertyPID).unwrap_or(0) as i32,
+                bundle_id: read_bundle_id(object)?,
+                mic: on(kAudioProcessPropertyIsRunningInput),
+                sound: on(kAudioProcessPropertyIsRunningOutput),
+            })
+        })
+        .collect())
 }
+
+/// The titles of a browser's windows, nothing inside them. Empty without the Accessibility
+/// permission.
+fn window_titles(browser: &Browser) -> Vec<String> {
+    if !super::accessibility_trusted(false) {
+        return Vec::new();
+    }
+    let mut titles = Vec::new();
+    for pid in pids_named(browser.processes) {
+        let app = Element(unsafe { AXUIElementCreateApplication(pid) });
+        unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) };
+        titles.extend(elements(app.0, "AXWindows").iter().filter_map(|w| copy_attr(w.0, "AXTitle").as_ref().and_then(as_text)));
+    }
+    titles
+}
+
+/// Calls seen in browsers, shared by everyone who asks (the recorder, the agent).
+static SEEN: LazyLock<Mutex<SeenSites>> = LazyLock::new(Default::default);
 
 /// Looks at every process using audio and reports what the calling apps are doing.
 pub fn call_state(apps: &[String]) -> Result<CallState> {
-    let mut state = CallState::default();
-    for object in process_objects()? {
-        let Some(bundle) = read_bundle_id(object) else { continue };
-        if !matches_app(&bundle, apps) {
-            continue;
-        }
-        if read_u32(object, kAudioProcessPropertyIsRunningInput).unwrap_or(0) != 0 {
-            state.in_call = true;
-        }
-        state.process_objects.push(object);
-        if let Some(pid) = read_u32(object, kAudioProcessPropertyPID) {
-            state.pids.push(pid as i32);
-        }
-        if !state.bundle_ids.contains(&bundle) {
-            state.bundle_ids.push(bundle);
-        }
-    }
-    Ok(state)
+    let processes = audio_processes()?;
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(calls::call_state(&processes, apps, &mut seen, window_titles, Instant::now()))
 }
