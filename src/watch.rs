@@ -83,19 +83,25 @@ const SURE_AFTER: u32 = 2;
 pub struct Watches {
     end_after: Duration,
     apps: BTreeMap<String, (CallWatch, u32)>,
+    /// The calls seen at the next look are left alone too.
+    dismiss_next: bool,
 }
 
 impl Watches {
     pub fn new(end_after: Duration) -> Self {
-        Self { end_after, apps: BTreeMap::new() }
+        Self { end_after, apps: BTreeMap::new(), dismiss_next: false }
     }
 
     /// `recording`: the app whose call is being recorded. `teams_window`: whether the Teams
     /// window shows a meeting.
     pub fn step(&mut self, state: &CallState, recording: Option<&str>, teams_window: Option<bool>, now: Instant) -> Action {
         for a in &state.apps {
-            self.apps.entry(a.app.clone()).or_insert_with(|| (CallWatch::new(self.end_after), 0));
+            let (watch, _) = self.apps.entry(a.app.clone()).or_insert_with(|| (CallWatch::new(self.end_after), 0));
+            if self.dismiss_next {
+                watch.dismiss();
+            }
         }
+        self.dismiss_next = false;
         let mut action = Action::Nothing;
         for (app, (watch, looks)) in &mut self.apps {
             let audio = state.apps.iter().find(|a| a.app == *app);
@@ -118,6 +124,11 @@ impl Watches {
         if let Some((w, _)) = self.apps.get_mut(app) {
             w.dismiss();
         }
+    }
+
+    /// Whatever call is on now is part of another recording: leave each alone until it ends.
+    pub fn dismiss_all(&mut self) {
+        self.dismiss_next = true;
     }
 }
 
@@ -149,6 +160,20 @@ mod tests {
         assert_eq!(w.step(&on(&[("WhatsApp", false, true)]), rec, None, at(t0, 120)), Action::Nothing);
         assert_eq!(w.step(&on(&[]), rec, None, at(t0, 122)), Action::Nothing);
         assert_eq!(w.step(&on(&[]), rec, None, at(t0, 142)), Action::Stop);
+    }
+
+    #[test]
+    fn a_call_taken_during_a_room_meeting_is_left_alone_after_it() {
+        let t0 = Instant::now();
+        let mut w = Watches::new(END);
+        let zoom = on(&[("Zoom", true, true)]);
+        w.dismiss_all(); // Zoom was never seen before the room meeting ended
+        for s in [0, 2, 4] {
+            assert_eq!(w.step(&zoom, None, None, at(t0, s)), Action::Nothing);
+        }
+        w.step(&on(&[]), None, None, at(t0, 60));
+        w.step(&zoom, None, None, at(t0, 90));
+        assert_eq!(started(&w.step(&zoom, None, None, at(t0, 92))), Some("Zoom"), "the next call");
     }
 
     #[test]

@@ -201,7 +201,17 @@ fn every_screen_draws() {
     assert!(text.contains("line 39 of a long call"), "the newest line shows");
     assert!(text.contains("the pricing deck goes out"), "with what is being said now under it");
     status::set_meeting_partial(None);
+
+    // The room taken into the call.
+    assert!(text.contains("adds the people around"), "the key for it shows during a call");
+    status::set_meeting(Some("Room meeting 14:30".into()));
+    status::set_meeting_room();
+    status::push_log("14:41:05 [00:05] Room (en): shall we start with the budget?".into());
+    let text = draw(&mut app, &mut term, "130-now-room");
+    assert!(text.contains("Everyone here is recorded, and any call."));
+    assert!(text.contains("shall we start with"));
     status::set_meeting(None);
+    assert!(!status::snapshot().meeting_room, "the next recording starts as an ordinary one");
 
     // Small and tiny terminals still draw.
     for (w, h) in [(80, 24), (60, 16), (30, 8)] {

@@ -573,6 +573,7 @@ impl App {
             KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
             KeyCode::Char(c @ '1'..='6') => self.go(Screen::ALL[c as usize - '1' as usize]),
             KeyCode::Char('m') if self.screen != Screen::Settings || self.section != Section::Models => self.toggle_meeting(),
+            KeyCode::Char('M') if self.screen != Screen::Settings || self.section != Section::Models => self.room_meeting(),
             _ => match self.screen {
                 Screen::Now => self.now_key(key),
                 Screen::History => self.history_key(key),
@@ -743,6 +744,19 @@ impl App {
         }
     }
 
+    /// Starts a room meeting, or takes the room into the recording in progress.
+    fn room_meeting(&mut self) {
+        let widened = match self.remote.clone() {
+            Some(r) => r.request("meeting", serde_json::json!({"room": true})).map(|v| v.get("widened").is_some()),
+            None => self.manual.room().map(|t| t == Toggled::Widened),
+        };
+        match widened {
+            Ok(true) => self.notify_tone("The people in the room are recorded too from now on", Tone::Info),
+            Ok(false) => self.notify_tone("Recording the room. Press m (or your meeting shortcut) to stop", Tone::Info),
+            Err(e) => self.notify_tone(format!("Could not record the room: {e:#}"), Tone::Bad),
+        }
+    }
+
     fn toggle_meeting(&mut self) {
         if let Some(r) = self.remote.clone() {
             match r.request("meeting", serde_json::json!({})) {
@@ -758,6 +772,7 @@ impl App {
         }) {
             Ok(Toggled::Started(_)) => self.notify_tone("Recording. Press m (or your meeting shortcut) to stop", Tone::Info),
             Ok(Toggled::Stopping) => self.notify_tone("Finishing: telling voices apart and writing notes…", Tone::Info),
+            Ok(Toggled::Widened) => {} // `toggle` never widens
             Err(e) => self.notify_tone(format!("Could not start: {e:#}"), Tone::Bad),
         }
     }

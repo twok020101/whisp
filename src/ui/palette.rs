@@ -17,6 +17,7 @@ pub(crate) enum Cmd {
     Go(Screen),
     Section(Section),
     Meeting,
+    Room,
     SetShortcut(Action),
     AddWords,
     AddReplacement,
@@ -84,6 +85,14 @@ impl App {
                 if recording { "and write its notes" } else { "transcribe the call and write notes after" },
                 "m",
                 Cmd::Meeting,
+            ),
+            item(
+                "Do",
+                "◎",
+                if recording { "Record the room too" } else { "Record a room meeting" },
+                "everyone around the laptop, and a call if there is one",
+                "M",
+                Cmd::Room,
             ),
             item(
                 "Do",
@@ -223,6 +232,7 @@ impl App {
             Cmd::Go(s) => self.go(s),
             Cmd::Section(s) => self.go_section(s),
             Cmd::Meeting => self.toggle_meeting(),
+            Cmd::Room => self.room_meeting(),
             Cmd::SetShortcut(a) => {
                 self.go_section(Section::General);
                 self.select_row(&Act::Shortcut(a));

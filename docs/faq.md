@@ -35,8 +35,8 @@ guess. [Names of the other people](../README.md#names-of-the-other-people) expla
 
 ## Does it work with Zoom, Google Meet, WhatsApp or Slack?
 
-Yes. Calls in Teams, Zoom, Google Meet, WhatsApp, Slack and Webex are recorded on their own; turn any
-of them off in Settings → Meetings. FaceTime is off until you switch it on. Ctrl+Option+M records anything else. Real
+Yes. Calls in Teams, Zoom, Google Meet, Slack and Webex are recorded on their own; turn any of
+them off in Settings → Meetings. WhatsApp and FaceTime are off until you switch them on there. Ctrl+Option+M records anything else. Real
 names work on Teams only today; other apps get `Speaker 1`, `Speaker 2`. Names for other apps are the most wanted contribution: see
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 

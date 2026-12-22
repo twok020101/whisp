@@ -446,7 +446,7 @@ impl App {
                     Row::new(
                         "Record calls",
                         on_off(m.auto_record, if m.auto_record { "automatically, when a call starts" } else { "only when you start it" }),
-                        "Starts recording on its own when a call starts in Teams, Zoom, Google Meet, WhatsApp, Slack or Webex, and writes the notes when the call ends. Applies when whisp next starts.",
+                        "Starts recording on its own when a call starts in Teams, Zoom, Google Meet, Slack or Webex, and writes the notes when the call ends. Applies when whisp next starts.",
                         Act::AutoRecord,
                     )
                     .group("Recording"),

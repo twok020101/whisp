@@ -9,16 +9,15 @@ use std::time::{Duration, Instant};
 
 pub const TEAMS: &str = "Teams";
 
-/// What `[meeting] apps` holds unless changed: bundle ID prefixes, and sites for calls in a browser.
+/// What `[meeting] apps` holds unless changed: bundle ID prefixes, and sites for calls in a
+/// browser. WhatsApp and FaceTime are left out: calls there are mostly personal.
 pub const DEFAULT_APPS: &[&str] = &[
     "com.microsoft.teams",
     "us.zoom",
-    "net.whatsapp",
     "com.tinyspeck.slackmacgap",
     "Cisco-Systems.Spark",
     "com.webex",
     "meet.google.com",
-    "web.whatsapp.com",
     "teams.microsoft.com",
 ];
 
@@ -133,9 +132,10 @@ impl CallState {
     pub fn source(&self) -> Source {
         match self.on_call() {
             Some(a) => Source { objects: a.objects.clone(), teams: a.is_teams() },
-            None => match self.apps.iter().find(|a| a.is_teams()) {
-                Some(t) => Source { objects: t.objects.clone(), teams: true },
-                None => Source::default(),
+            // A Teams call may still be joined: its window says nothing until then.
+            None => Source {
+                objects: self.apps.iter().find(|a| a.is_teams()).map(|a| a.objects.clone()).unwrap_or_default(),
+                teams: true,
             },
         }
     }
@@ -146,7 +146,8 @@ impl CallState {
 pub struct Source {
     /// The calling app's CoreAudio process objects; empty records the microphone only.
     pub objects: Vec<u32>,
-    /// The call is in the Teams app, whose window says who is there and who is muted.
+    /// The call is (or may come to be) in the Teams app, whose window says who is there and who
+    /// is muted. False during another app's call.
     pub teams: bool,
 }
 
@@ -276,12 +277,13 @@ mod tests {
         AudioProcess { object, pid: object as i32, bundle_id: bundle_id.into(), mic, sound }
     }
 
-    fn defaults() -> Vec<String> {
-        DEFAULT_APPS.iter().map(|s| (*s).to_owned()).collect()
+    /// The default apps, with WhatsApp switched on.
+    fn watched() -> Vec<String> {
+        DEFAULT_APPS.iter().chain(&["net.whatsapp", "web.whatsapp.com"]).map(|s| (*s).to_owned()).collect()
     }
 
     fn state(processes: &[AudioProcess]) -> CallState {
-        call_state(processes, &defaults(), &mut SeenSites::default(), |_| Vec::new(), Instant::now())
+        call_state(processes, &watched(), &mut SeenSites::default(), |_| Vec::new(), Instant::now())
     }
 
     #[test]
@@ -298,6 +300,8 @@ mod tests {
         }
         assert_eq!(state(&[p(1, "com.spotify.client", false, true)]), CallState::default());
         assert_eq!(state(&[p(1, "com.apple.avconferenced", true, true)]), CallState::default(), "FaceTime only when added");
+        let personal = call_state(&[p(1, "net.whatsapp.WhatsApp", true, true)], &crate::config::Config::default().meeting.apps, &mut SeenSites::default(), |_| Vec::new(), Instant::now());
+        assert_eq!(personal, CallState::default(), "WhatsApp too");
         let own = call_state(&[p(1, "org.example.Talk.helper", true, true)], &["org.example.Talk".into()], &mut SeenSites::default(), |_| Vec::new(), Instant::now());
         assert_eq!(own.apps[0].app, "Talk");
     }
@@ -332,7 +336,7 @@ mod tests {
         let on = [p(7, "com.google.Chrome.helper", true, true)];
         let mut go = |ps: &[AudioProcess], title: &str, s| {
             let titles = vec![title.to_owned()];
-            call_state(ps, &defaults(), &mut seen, |_| titles.clone(), at(s)).on_call().map(|a| a.app.clone())
+            call_state(ps, &watched(), &mut seen, |_| titles.clone(), at(s)).on_call().map(|a| a.app.clone())
         };
         assert_eq!(go(&on, "Voice search - Google Chrome", 0), None, "the browser's microphone alone is not a call");
         assert_eq!(go(&on, "Meet - abc-defg-hij - Google Chrome", 2).as_deref(), Some("Google Meet"));
@@ -350,7 +354,7 @@ mod tests {
         let mut seen = SeenSites::default();
         let mut go = |mic, title: &str| {
             let titles = vec![title.to_owned()];
-            call_state(&[p(7, "com.google.Chrome.helper", mic, true)], &defaults(), &mut seen, |_| titles.clone(), now)
+            call_state(&[p(7, "com.google.Chrome.helper", mic, true)], &watched(), &mut seen, |_| titles.clone(), now)
                 .apps
                 .first()
                 .is_some_and(AppAudio::lasting)

@@ -472,7 +472,7 @@ fn more_call_apps_once(path: &Path, cfg: &mut Config, marker: &Path) {
             return;
         }
         cfg.meeting.apps = Meeting::default().apps;
-        log::info!("calls in Zoom, Google Meet, WhatsApp, Slack and Webex are recorded too (Settings → Meetings)");
+        log::info!("calls in Zoom, Google Meet, Slack and Webex are recorded too (Settings → Meetings)");
     }
     if let Some(dir) = marker.parent() {
         let _ = std::fs::create_dir_all(dir);
