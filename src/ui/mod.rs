@@ -1061,6 +1061,13 @@ impl App {
             *sel = (*sel as i64 + d).max(0) as usize;
             return;
         }
+        if let Some(n) = self.naming.as_mut() {
+            // Not while a name is typed: it would go to another voice.
+            if self.input != Input::SpeakerName {
+                n.sel = (n.sel as i64 + d).clamp(0, n.speakers.len().saturating_sub(1) as i64) as usize;
+            }
+            return;
+        }
         match self.screen {
             Screen::Notes if over_preview => {
                 self.scroll = if d > 0 { self.scroll.saturating_add(3) } else { self.scroll.saturating_sub(3) };

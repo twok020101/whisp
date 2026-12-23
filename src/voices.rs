@@ -311,4 +311,24 @@ mod tests {
         assert!(Voices::load_from(&store).voices.contains_key("Asha"));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn two_numbers_given_one_name_become_one_person_who_is_known_next_time() {
+        let dir = std::env::temp_dir().join(format!("whisp-voices-twice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, store) = (dir.join("n.md"), dir.join("voices.json"));
+        let said = "[00:00] Speaker 1 (en): hi\n[00:05] Speaker 12 (en): and me\n[00:09] Speaker 2 (en): bye\n";
+        std::fs::write(&note, crate::transcript::note_markdown("T", "2026-12-15 10:00", 1, None, said)).unwrap();
+        let voices = [("Speaker 1", vec![1.0, 0.1, 0.0]), ("Speaker 12", vec![1.0, -0.1, 0.0]), ("Speaker 2", vec![0.0, 0.0, 1.0])];
+        save_sidecar(&note, &voices.into_iter().map(|(n, v)| (n.to_owned(), v)).collect()).unwrap();
+        assert!(name_speaker_in(&note, "Speaker 1", "Asha", &store).unwrap());
+        assert!(name_speaker_in(&note, "Speaker 12", "Asha", &store).unwrap());
+        let md = std::fs::read_to_string(&note).unwrap();
+        assert_eq!(crate::transcript::speakers_in(&md), ["Asha", "Speaker 2"]);
+        let known = Voices::load_from(&store);
+        assert_eq!(known.voices["Asha"].samples, 2);
+        assert_eq!(known.identify(&[1.0, 0.0, 0.1]).unwrap().0, "Asha");
+        assert!(known.identify(&[0.0, 0.0, 1.0]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

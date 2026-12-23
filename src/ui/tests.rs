@@ -88,6 +88,52 @@ fn selection_stays_in_range() {
     assert_eq!(s.selected(), None);
 }
 
+/// A big call: 18 people, counted as 32 voices.
+#[test]
+fn a_call_with_32_speakers_can_be_read_and_named() {
+    let dir = temp_dir("many");
+    let mut cfg = Config::default();
+    cfg.llm.provider = "none".into();
+    cfg.meeting.my_name = "Me".into();
+    cfg.meeting.notes_dir = dir.clone();
+    let mut said = "[00:00] Me (en): hello everyone\n".to_owned();
+    for i in 1..=32 {
+        said.push_str(&format!("[00:{i:02}] Speaker {i} (en): this is voice {i}\n"));
+    }
+    std::fs::write(dir.join("2026-12-15 1000 Town hall.md"), transcript::note_markdown("Town hall", "2026-12-15 10:00", 60, Some("## Summary\n- Plans"), &said)).unwrap();
+    let _live = live_lock();
+    let (mut app, _, _) = app_with(cfg, None);
+    app.reload_notes();
+    app.go(Screen::Notes);
+    for (w, h) in [(130, 40), (96, 30), (80, 24), (60, 20), (30, 5)] {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        app.load_preview();
+        let notes = draw(&mut app, &mut term, &format!("many-{w}-notes"));
+        if h >= 24 {
+            assert!(notes.contains("32 voices without a name"), "{w}x{h}: the note asks for names\n{notes}");
+            assert!(notes.contains("SUMMARY"), "{w}x{h}: the speakers leave room for the notes\n{notes}");
+        }
+        app.start_naming();
+        for i in 0..32 {
+            app.naming.as_mut().unwrap().sel = i;
+            app.input = Input::None;
+            let list = draw(&mut app, &mut term, &format!("many-{w}-naming-{i}"));
+            app.input = Input::SpeakerName;
+            app.buffer = "Asha".into();
+            let typing = draw(&mut app, &mut term, &format!("many-{w}-typing-{i}"));
+            if h >= 20 {
+                assert!(list.contains(&format!("▌ ● Speaker {}", i + 1)), "{w}x{h}: the chosen speaker is on screen\n{list}");
+                assert!(typing.contains(&format!("▌ ● Speaker {}", i + 1)), "{w}x{h}: and stays there while typing\n{typing}");
+                assert!(typing.contains(&format!("Speaker {} is Asha", i + 1)), "{w}x{h}: the name being typed shows\n{typing}");
+                assert!(typing.contains("save"), "{w}x{h}: the keys show\n{typing}");
+            }
+        }
+        app.input = Input::None;
+        app.buffer.clear();
+        app.naming = None;
+    }
+}
+
 #[test]
 fn every_screen_draws() {
     theme::set_true_color(true);
