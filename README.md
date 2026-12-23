@@ -241,12 +241,15 @@ nothing is stored but the names in your notes.
 - **Two or more unmuted:** mute state alone can't tell them apart, so whisp doesn't guess from it.
   When the call ends, the voice step splits the call audio by voice, and each voice gets a name
   from (in this order) the names Teams' live captions gave its lines (at least 15 seconds, 80% of
-  them one person's); a voiceprint from an earlier call, provided that person was unmuted while
-  the voice spoke; moments when that person was the only one unmuted; or being the one person left
-  once everyone else's voice is named. A voice with nothing to go on stays `Speaker 1`, `Speaker
-  2`. Where two people talk over each other, the line goes to whoever spoke most of it.
+  them one person's); a voiceprint from an earlier call, unless Teams showed that person muted
+  while the voice spoke; fewer captioned lines (from 3 seconds); moments when that person was the
+  only one unmuted; sounding like a voice already named (the voice step sometimes counts one person
+  twice); or being the one person left once everyone else's voice is named. A voice with nothing to
+  go on stays `Speaker 1`, `Speaker 2`, and `whisp logs` says what was missing. Turning on Teams'
+  live captions gives whisp the most to go on. Where two people talk over each other, the line goes
+  to whoever spoke most of it.
 - **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
-  named by the captions as above, is remembered under that name (numbers only, in `voices.json`),
+  named by the captions for at least 15, is remembered under that name (numbers only, in `voices.json`),
   so the next call can name them even when several people are unmuted or captions are off. Each
   call blends into what is known, so the voiceprint gets surer over time.
 - **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
