@@ -2095,10 +2095,13 @@ const READ_AFTER_S: f32 = 0.3;
 /// How long the end of a recording waits for a reading under way.
 const READ_WAIT: Duration = Duration::from_secs(5);
 
+/// Turns a recording into its words.
+type Hearing = Box<dyn Fn(&[f32]) -> String + Send + Sync>;
+
 /// Reads a recording while it is still open, at each pause.
 struct Reader {
     /// What the recording says so far, in the user's voice.
-    hear: Box<dyn Fn(&[f32]) -> String + Send + Sync>,
+    hear: Hearing,
     /// The request in that, without the wake word.
     request: Box<dyn Fn(&str) -> String + Send + Sync>,
     /// Opens the app the request starts with, when more follows.
