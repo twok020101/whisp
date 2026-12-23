@@ -257,14 +257,18 @@ impl Policy {
         if secret_field && action != "wait" && action != "read" {
             return Verdict::Deny("password fields are yours to fill in".into());
         }
-        if matches!(action, "press" | "click") {
+        // Menu commands count like buttons: "Send" in the Message menu sends just the same.
+        if matches!(action, "press" | "click" | "menu") {
             const RISKY: &[&str] = &[
                 "send", "delete", "remove", "pay", "buy", "purchase", "place order", "submit", "erase", "format",
                 "sign out", "log out", "empty trash", "post", "publish", "merge", "transfer", "confirm", "discard",
                 "uninstall", "reset", "allow", "approve", "authorize", "install",
             ];
-            if let Some(word) = RISKY.iter().find(|w| label_l == **w || label_l.starts_with(&format!("{w} "))) {
-                return self.settle(Verdict::Ask(format!("press \"{}\" in {app} ({word})", label.trim())));
+            let name = label_l.trim_end_matches(['…', '.']).trim_end();
+            let word = RISKY.iter().find(|w| name == **w || name.starts_with(&format!("{w} "))).copied().or(name.contains("trash").then_some("trash"));
+            if let Some(word) = word {
+                let verb = if action == "menu" { "choose" } else { "press" };
+                return self.settle(Verdict::Ask(format!("{verb} \"{}\" in {app} ({word})", label.trim())));
             }
         }
         if matches!(app_l.as_str(), "system settings" | "system preferences") && !matches!(action, "wait" | "read" | "find") {
@@ -273,6 +277,34 @@ impl Policy {
         match (self.mode, action) {
             (Mode::All, "press" | "click" | "set" | "type" | "keys" | "menu") => Verdict::Ask(format!("{action} in {app}")),
             _ => Verdict::Allow,
+        }
+    }
+
+    /// Pressing a key combination in an app. Some keys do what a risky button does: Cmd+Return
+    /// sends in mail and chat apps and on many web pages, Return sends in a chat, Cmd+Delete
+    /// moves to the Trash. `in_search`: the keys go to a search box the same plan just typed
+    /// into, where Return only searches.
+    pub fn ui_keys(&self, app: &str, combo: &str, in_search: bool) -> Verdict {
+        let base = self.ui_step(app, "keys", "", combo);
+        if base != Verdict::Allow {
+            return base;
+        }
+        let lower = combo.to_lowercase();
+        let mut parts: Vec<&str> = lower.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
+        let key = parts.pop().unwrap_or("");
+        let cmd = parts.iter().any(|m| matches!(*m, "cmd" | "command" | "meta" | "super"));
+        let bare = parts.is_empty();
+        let app_l = app.to_lowercase();
+        const TALK: &[&str] = &["outlook", "mail", "teams", "slack", "messages", "whatsapp", "discord", "telegram", "signal", "spark", "airmail", "zoom", "webex"];
+        let why = match key {
+            "return" | "enter" if cmd => Some("it may send"),
+            "return" | "enter" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
+            "delete" | "backspace" | "forwarddelete" if cmd => Some("it may delete"),
+            _ => None,
+        };
+        match why {
+            Some(why) => self.settle(Verdict::Ask(format!("press {} in {app} ({why})", combo.trim()))),
+            None => Verdict::Allow,
         }
     }
 }
@@ -595,6 +627,35 @@ mod tests {
     }
     fn ask(v: Verdict) -> bool {
         matches!(v, Verdict::Ask(_))
+    }
+
+    #[test]
+    fn keys_and_menus_that_send_or_delete_are_asked_about() {
+        let p = policy(Mode::Risky);
+        assert!(ask(p.ui_step("Microsoft Outlook", "press", "Button", "Send")));
+        assert!(ask(p.ui_step("Microsoft Outlook", "menu", "MenuItem", "Send")));
+        assert!(ask(p.ui_step("Finder", "menu", "MenuItem", "Empty Trash…")));
+        assert!(ask(p.ui_step("Finder", "menu", "MenuItem", "Move to Trash")));
+        assert!(ask(p.ui_step("Finder", "press", "Button", "Move to Trash")));
+        assert!(ask(p.ui_step("Notes", "menu", "MenuItem", "Delete Note")));
+        assert_eq!(p.ui_step("Notes", "menu", "MenuItem", "New Note"), Verdict::Allow);
+        assert_eq!(p.ui_step("Notes", "menu", "MenuItem", "Export as PDF…"), Verdict::Allow);
+
+        assert!(ask(p.ui_keys("Microsoft Outlook", "cmd+return", false)));
+        assert!(ask(p.ui_keys("Google Chrome", "Cmd+Enter", false)));
+        assert!(ask(p.ui_keys("Microsoft Teams", "return", false)));
+        assert!(ask(p.ui_keys("Finder", "cmd+delete", false)));
+        assert!(ask(p.ui_keys("Finder", "cmd+shift+backspace", false)));
+        // Return after typing into a search box only searches; elsewhere it is an ordinary key.
+        assert_eq!(p.ui_keys("Microsoft Teams", "return", true), Verdict::Allow);
+        assert_eq!(p.ui_keys("Google Chrome", "return", false), Verdict::Allow);
+        assert_eq!(p.ui_keys("Microsoft Teams", "shift+return", false), Verdict::Allow);
+        assert_eq!(p.ui_keys("Microsoft Outlook", "cmd+n", false), Verdict::Allow);
+        assert_eq!(p.ui_keys("Finder", "delete", false), Verdict::Allow);
+        // Off-limits apps stay off limits, and "never ask" still means never ask.
+        assert!(deny(p.ui_keys("1Password", "cmd+c", false)));
+        assert_eq!(policy(Mode::Never).ui_keys("Microsoft Outlook", "cmd+return", false), Verdict::Allow);
+        assert!(ask(policy(Mode::All).ui_keys("Notes", "cmd+n", false)));
     }
 
     #[test]

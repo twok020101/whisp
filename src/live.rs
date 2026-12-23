@@ -142,6 +142,16 @@ impl Pause {
         }
     }
 
+    /// How much speech has been heard so far, in seconds.
+    pub fn speech_seconds(&self) -> f32 {
+        self.speech_s
+    }
+
+    /// How long it has been quiet, in seconds.
+    pub fn silence_seconds(&self) -> f32 {
+        self.silence_s
+    }
+
     pub fn heard_speech(&self) -> bool {
         self.speech_s >= 0.3
     }

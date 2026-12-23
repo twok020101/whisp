@@ -24,7 +24,7 @@ use crate::voices::{self, Voices};
 use crate::profiles::Profiles;
 use crate::calls::{Source, TEAMS};
 use crate::watch::{Action, Watches};
-use crate::roster::{self, Basis, Timeline};
+use crate::roster::{self, Basis, Clues, Timeline, TEAMS_SURE_MS};
 use crate::room::{self, ROOM};
 use crate::{mention, recover, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
@@ -562,9 +562,10 @@ const PEOPLE_EVERY: Duration = Duration::from_secs(3);
 const SHARING_EVERY: Duration = Duration::from_secs(1);
 /// Heard this long while one person alone was unmuted, a voice is remembered as theirs.
 const LEARN_ALONE_MS: u64 = 10_000;
-/// Speech this long, nearly all under one name Teams gave (its captions, or one person
-/// unmuted), names a voice and is remembered as theirs.
-const LEARN_NAMED_MS: u64 = 15_000;
+/// Speech this long under names Teams gave (its captions, or one person unmuted), nearly all of
+/// it one person's and no small part of what the voice said, names a voice.
+const NAMED_MS: u64 = 3_000;
+const NAMED_OF_SPEECH: f32 = 0.1;
 const NAMED_SHARE: f32 = 0.8;
 
 /// How often the live captions re-read the words being said, and how much of them.
@@ -795,51 +796,49 @@ fn tell_voices_apart(
     if clusters.is_empty() || (need_two && clusters.len() < 2) {
         return Default::default();
     }
-    let mut names = known.name_clusters(&clusters);
-    if let Some(people) = people.filter(|p| !p.is_empty()) {
-        let mut by_voice: std::collections::BTreeMap<usize, String> =
-            names.iter().filter(|(_, n)| !voices::is_placeholder(n)).map(|(id, n)| (*id, n.clone())).collect();
-        // What Teams said during the call (captions, one person unmuted) beats an old voiceprint.
-        let from_lines = named_by_lines(transcript.lines(), &turns, &[me, label]);
-        for (id, (name, ms)) in &from_lines {
-            log::debug!("voice {id}: {name} by the lines Teams named ({:.0} s)", *ms as f32 / 1000.0);
-            by_voice.retain(|_, n| n != name);
-            by_voice.insert(*id, name.clone());
-        }
-        let named = people.name_voices(&turns, &by_voice);
-        let mut learned = Voices::load();
-        let mut learn = false;
-        for (id, emb) in &clusters {
-            match named.get(id) {
-                Some((name, basis)) => {
-                    let by_lines = from_lines.get(id).is_some_and(|(n, _)| n == name);
-                    log::info!("voice {id}: {name} ({})", if by_lines { "named by Teams".to_owned() } else { format!("{basis:?}") });
-                    if by_lines || matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
-                        learned.learn(name, emb);
-                        learn = true;
-                    }
-                    names.insert(*id, name.clone());
-                }
-                None => {
-                    names.remove(id);
+    let mut known_as = known.name_clusters(&clusters);
+    known_as.retain(|_, n| !voices::is_placeholder(n));
+    let no_tiles = Timeline::default();
+    let people = people.unwrap_or(&no_tiles);
+    let teams = named_by_lines(transcript.lines(), &turns, &[me, label]);
+    let clues = Clues { teams, known: known_as, voices: clusters.clone() };
+    let named = people.name_voices(&turns, &clues);
+    let mut names: std::collections::BTreeMap<usize, String> = named.iter().map(|(id, (n, _))| (*id, n.clone())).collect();
+    roster::number_the_rest(&mut names, &turns, &clusters);
+    if need_two && names.values().collect::<std::collections::BTreeSet<_>>().len() < 2 {
+        return Default::default(); // one person, counted twice
+    }
+    let spoke = |id: usize| turns.iter().filter(|t| t.speaker == id).map(|t| t.end_ms - t.start_ms).sum::<u64>();
+    let mut learned = Voices::load();
+    let mut learn = false;
+    for (id, emb) in &clusters {
+        match named.get(id) {
+            Some((name, basis)) => {
+                log::info!("voice {id}: {name} ({basis:?})");
+                if matches!(basis, Basis::Teams(ms) if *ms >= TEAMS_SURE_MS) || matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
+                    learned.learn(name, emb);
+                    learn = true;
                 }
             }
+            // No names or words here, so these lines can be shared to find out why.
+            None => log::info!(
+                "voice {id}: no name ({} s of speech, {} s of it named by Teams, up to {} unmuted at once, {} voices known)",
+                spoke(*id) / 1000,
+                named_ms(transcript.lines(), &turns, *id, &[me, label]) / 1000,
+                people.most_unmuted(&turns, *id),
+                known.voices.len(),
+            ),
         }
-        // Voices nobody could be named for are numbered again, in order.
-        let mut n = 0;
-        for (id, _) in &clusters {
-            if !names.contains_key(id) {
-                n += 1;
-                names.insert(*id, format!("Speaker {n}"));
-            }
-        }
-        if learn {
-            if let Err(e) = learned.save() {
-                log::warn!("voices heard on the call not remembered: {e:#}");
-            }
+    }
+    if learn {
+        if let Err(e) = learned.save() {
+            log::warn!("voices heard on the call not remembered: {e:#}");
         }
     }
     voices::relabel(transcript.lines_mut(), label, &turns, &names);
+    // A person counted twice is kept by the voice heard longest.
+    let mut clusters = clusters;
+    clusters.sort_by_key(|(id, _)| spoke(*id));
     clusters.into_iter().filter_map(|(id, e)| Some((names.get(&id)?.clone(), e))).collect()
 }
 
@@ -866,13 +865,10 @@ fn name_room(
     }
 }
 
-/// Voices whose lines Teams named during the call: a voice heard for at least
-/// `LEARN_NAMED_MS` under names given by Teams, nearly all of it (`NAMED_SHARE`) one person's, is
-/// that person. Each name goes to one voice, the one heard longest under it. Lines under `skip`
+/// How long each voice spoke under each name Teams gave during the call. Lines under `skip`
 /// (you, the unnamed) and numbered speakers count for nothing.
-fn named_by_lines(lines: &[Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, (String, u64)> {
-    use std::collections::BTreeMap;
-    let mut heard: BTreeMap<usize, BTreeMap<&str, u64>> = BTreeMap::new();
+fn heard_as<'a>(lines: &'a [Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, std::collections::BTreeMap<&'a str, u64>> {
+    let mut heard = std::collections::BTreeMap::<usize, std::collections::BTreeMap<&str, u64>>::new();
     for l in lines {
         if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || voices::is_placeholder(&l.speaker) {
             continue;
@@ -881,23 +877,27 @@ fn named_by_lines(lines: &[Line], turns: &[voices::Turn], skip: &[&str]) -> std:
             *heard.entry(voice).or_default().entry(l.speaker.as_str()).or_default() += l.end_ms.saturating_sub(l.at_ms);
         }
     }
-    let mut picks: Vec<(u64, usize, &str)> = Vec::new();
-    for (voice, by) in &heard {
-        let total: u64 = by.values().sum();
-        if let Some((name, ms)) = by.iter().max_by_key(|(_, ms)| **ms) {
-            if *ms >= LEARN_NAMED_MS && *ms as f32 >= NAMED_SHARE * total as f32 {
-                picks.push((*ms, *voice, name));
-            }
-        }
-    }
-    picks.sort_by_key(|p| std::cmp::Reverse(p.0));
-    let mut out: BTreeMap<usize, (String, u64)> = BTreeMap::new();
-    for (ms, voice, name) in picks {
-        if !out.values().any(|(n, _)| n == name) {
-            out.insert(voice, (name.to_owned(), ms));
-        }
-    }
-    out
+    heard
+}
+
+fn named_ms(lines: &[Line], turns: &[voices::Turn], voice: usize, skip: &[&str]) -> u64 {
+    heard_as(lines, turns, skip).get(&voice).map_or(0, |by| by.values().sum())
+}
+
+/// Voices whose lines Teams named during the call: a voice heard for at least `NAMED_MS` under
+/// names given by Teams, nearly all of it (`NAMED_SHARE`) one person's, is that person. Two voices
+/// can be one person: the voice step counts someone twice when their sound changes.
+fn named_by_lines(lines: &[Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, (String, u64)> {
+    heard_as(lines, turns, skip)
+        .into_iter()
+        .filter_map(|(voice, by)| {
+            let total: u64 = by.values().sum();
+            let spoke: u64 = turns.iter().filter(|t| t.speaker == voice).map(|t| t.end_ms - t.start_ms).sum();
+            let (name, ms) = by.into_iter().max_by_key(|(_, ms)| *ms)?;
+            let enough = ms >= NAMED_MS && ms as f32 >= NAMED_OF_SPEECH * spoke as f32;
+            (enough && ms as f32 >= NAMED_SHARE * total as f32).then(|| (voice, (name.to_owned(), ms)))
+        })
+        .collect()
 }
 
 /// Shows a catch-up on screen, written by the model when it answers in time.
@@ -1163,22 +1163,25 @@ mod tests {
             line("Others", 18_000, 20_000),
             line("Rohan Das", 20_000, 30_000),
             line("Asha Verma", 30_000, 40_000), // half each: not sure
-            line("Neha Kapoor", 40_000, 44_000), // too little to go on
+            line("Neha Kapoor", 40_000, 44_000), // little, but all hers
             line("Alex Lee", 0, 20_000),         // you, on the mic
         ];
         let named = named_by_lines(&lines, &turns, &["Alex Lee", "Others"]);
         assert_eq!(named.get(&0), Some(&("Asha Verma".to_owned(), 18_000)));
         assert_eq!(named.get(&1), None, "split between two names");
-        assert_eq!(named.get(&2), None, "4 s is not enough");
+        assert_eq!(named.get(&2), Some(&("Neha Kapoor".to_owned(), 4_000)));
+        let brief = named_by_lines(&[line("Neha Kapoor", 40_000, 42_000)], &turns, &[]);
+        assert!(brief.is_empty(), "2 s is not enough");
+        let long = named_by_lines(&[line("Neha Kapoor", 0, 4_000)], &[turn(0, 0, 60_000)], &[]);
+        assert!(long.is_empty(), "nor 4 s of a minute");
     }
 
     #[test]
-    fn a_name_goes_to_one_voice() {
+    fn a_person_counted_as_two_voices_has_both() {
         let turns = vec![turn(0, 0, 20_000), turn(1, 20_000, 36_000)];
         let lines = vec![line("Asha Verma", 0, 20_000), line("Asha Verma", 20_000, 36_000)];
         let named = named_by_lines(&lines, &turns, &[]);
-        assert_eq!(named.len(), 1);
-        assert_eq!(named.get(&0).map(|n| n.0.as_str()), Some("Asha Verma"), "the voice heard longest");
+        assert_eq!(named.values().map(|n| n.0.as_str()).collect::<Vec<_>>(), vec!["Asha Verma", "Asha Verma"]);
     }
 
     #[test]

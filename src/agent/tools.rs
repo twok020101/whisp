@@ -469,6 +469,12 @@ impl Toolbox {
         }
     }
 
+    /// Whether these words name a job ("mail", "browser") that `open` turns into this user's app.
+    pub fn names_job(&self, asked: &str) -> bool {
+        let word = asked.trim().to_lowercase();
+        JOBS.iter().any(|(words, _)| words.contains(&word.as_str()))
+    }
+
     /// Reads a window's main list past what is in view: reads, scrolls the list, reads again,
     /// until `rows` of it have been seen or it ends. Scrolling selects and opens nothing.
     fn read_rows(&self, app: &str, rows: usize) -> Result<String> {

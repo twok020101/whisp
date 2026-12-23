@@ -211,6 +211,15 @@ struct SettingsView: View {
                 Row("Keep listening after", "Seconds to wait for a reply without the key. 0 turns it off.") {
                     NumberSetting(section: "agent", key: "follow_up_seconds", range: 0...30, step: 1, fallback: 6, unit: "s", whole: false, agent: true)
                 }
+                Row("Stop listening after", "Hands-free: this much silence means you have finished. Shorter answers sooner but may cut in while you think.") {
+                    NumberSetting(section: "agent", key: "pause_seconds", range: 0.5...3, step: 0.1, fallback: 1.4, unit: "s", whole: false, agent: true)
+                }
+                Row("Flexible wait", "Reads what you said at each pause: a whole command ends sooner, “and…” waits longer") {
+                    FlagSetting(section: "agent", key: "flexible_pause", fallback: true, agent: true)
+                }
+                Row("Instant commands", "“Open Chrome”, “next tab” and menu commands are done at once, without the model") {
+                    FlagSetting(section: "agent", key: "instant", fallback: true, agent: true)
+                }
                 Row("Ask before", "What it checks with you first") {
                     ChoiceSetting(section: "agent", key: "confirm", options: [("risky", "Risky things"), ("all", "Every change"), ("never", "Nothing")], agent: true)
                 }
