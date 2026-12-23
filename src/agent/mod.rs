@@ -18,6 +18,7 @@ pub mod appmap;
 pub mod brain;
 pub mod claude_code;
 pub mod docs;
+pub mod instant;
 pub mod mcp;
 pub mod memory;
 pub mod policy;
@@ -57,8 +58,6 @@ use speech::{Hold, Speaker, Splitter};
 use tasks::{Note, Tasks};
 use tools::{Front, Toolbox};
 
-/// A pause this long ends what you are saying to the agent.
-const PAUSE_S: f32 = 1.4;
 /// A yes/no answer is short: stop listening for it after this long.
 const ANSWER_S: f32 = 7.0;
 
@@ -74,6 +73,8 @@ struct Core {
     brain: Mutex<Box<dyn Brain>>,
     /// Set when the brain in use is Claude Code chosen by "auto", so it may fall back.
     may_fall_back: AtomicBool,
+    /// What whisp did by rule, without the brain, since the brain's last turn.
+    did: Mutex<Vec<String>>,
     rt: &'static Runtime,
 }
 
@@ -104,7 +105,7 @@ impl Core {
         let brain = choose_brain(&cfg, tools.clone(), &system(&cfg, &tools), rt)?;
         log::info!("agent brain: {}", brain.label());
         let auto = a.brain.trim().eq_ignore_ascii_case("auto") && brain.label().starts_with("Claude Code");
-        Ok(Arc::new(Self { cfg, tools, brain: Mutex::new(brain), may_fall_back: AtomicBool::new(auto), rt }))
+        Ok(Arc::new(Self { cfg, tools, brain: Mutex::new(brain), may_fall_back: AtomicBool::new(auto), did: Mutex::new(Vec::new()), rt }))
     }
 
     fn fresh_system(&self) -> String {
@@ -120,7 +121,10 @@ impl Core {
         let tasks = if tasks.is_empty() { "none".to_owned() } else { shell::clip(&tasks.join(", "), 300) };
         let open = open_apps();
         let open = if open.is_empty() { String::new() } else { format!(" Apps open now: {}.", shell::clip(&open.join(", "), 400)) };
-        format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}</context>\n")
+        // What whisp did by rule since the brain last heard anything: it was not there for it.
+        let did = std::mem::take(&mut *self.did.lock().unwrap_or_else(|e| e.into_inner()));
+        let did = if did.is_empty() { String::new() } else { format!(" Since your last turn whisp itself, at the user's spoken request, {}.", shell::clip(&did.join("; "), 400)) };
+        format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}{did}</context>\n")
     }
 
     /// Runs one request through the brain. Falls back from Claude Code to Bedrock once when
@@ -1831,10 +1835,11 @@ impl Session {
                 .only_my_voice
                 .then_some(self.cfg.dictation.background_db);
             let watch = Watch::new(&self.cfg);
+            let pause_s = self.cfg.agent.pause_seconds.clamp(0.5, 3.0);
             let lead = source.lead();
             std::thread::Builder::new()
                 .name("whisp-agent-meter".into())
-                .spawn(move || meter(id, buffer, start, lead, stop, free, follow_up, quieter, watch, tx))
+                .spawn(move || meter(id, buffer, start, lead, stop, free, follow_up, quieter, pause_s, watch, tx))
                 .ok();
         }
         // Get the brain and the speech model ready while the user speaks.
@@ -1856,6 +1861,7 @@ impl Session {
         let Recording { source, _meter, began, .. } = rec;
         drop(_meter);
         note_spoken_to_agent(began, Instant::now());
+        log::info!("agent: listened for {:.1} s", began.elapsed().as_secs_f32());
         if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Pop");
         }
@@ -2038,6 +2044,8 @@ fn meter(
     free: Arc<AtomicBool>,
     follow_up: Option<f32>,
     quieter: Option<f32>,
+    // A silence this long ends what they are saying, hands-free.
+    pause_s: f32,
     mut watch: Option<Watch>,
     tx: Sender<Event>,
 ) {
@@ -2076,7 +2084,7 @@ fn meter(
         pause.someone_else(other);
         // Other people's talk shows as a flat line: whisp is not taking it in.
         push_level(&mut levels, if other { 0.0 } else { display_level(rms) });
-        let heard = pause.frame(rms, secs, hands_free.then_some(PAUSE_S));
+        let heard = pause.frame(rms, secs, hands_free.then_some(pause_s));
         if show {
             overlay::show(&overlay::State {
                 phase: overlay::Phase::Listening,
@@ -2185,6 +2193,26 @@ impl Worker {
             return Ok(false);
         }
         let asked = matches!(&input, Input::Heard { text, .. } if asks_for_answer(text));
+        // A plain command ("open Chrome", "next tab") is done by rule, with no wait for the
+        // model. Not in a meeting and not when it was said over an answer: those need thought.
+        if let Input::Heard { kind, text, call: None, over: None } = &input {
+            let started = Instant::now();
+            if let Some(done) = (self.cfg.agent.instant && !asked).then(|| instant::run(text, &self.core.tools)).flatten() {
+                let took = started.elapsed().as_millis();
+                activity::log().begin(kind.source(), text);
+                activity::log().add(activity::Kind::Step, &done.what, &format!("by rule, without the model, in {took} ms"), false);
+                activity::log().add(activity::Kind::Answer, "", &format!("done in {took} ms"), false);
+                let mut did = self.core.did.lock().unwrap_or_else(|e| e.into_inner());
+                did.push(done.what);
+                let extra = did.len().saturating_sub(8);
+                did.drain(..extra);
+                drop(did);
+                if overlay_on() {
+                    overlay::flash(overlay::State { phase: overlay::Phase::Done, text: "Done".into(), title: "whisp".into(), ..Default::default() }, Duration::from_millis(900));
+                }
+                return Ok(false);
+            }
+        }
         let request = match input {
             Input::Heard { kind, text, call, over } => {
                 activity::log().begin(kind.source(), &text);
@@ -2429,6 +2457,7 @@ mod tests {
             tools: bench.tools,
             brain: Mutex::new(Box::new(Busy(asked_tx))),
             may_fall_back: AtomicBool::new(false),
+            did: Mutex::new(Vec::new()),
             rt,
         });
         let (tx, rx) = mpsc::channel();

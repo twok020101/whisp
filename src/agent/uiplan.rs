@@ -181,12 +181,14 @@ pub type Confirm<'a> = &'a dyn Fn(&str) -> bool;
 /// screen instead, so the model can correct the plan in one go.
 pub fn run(screen: &dyn Screen, policy: &Policy, app: &str, steps: &[Step], confirm: Confirm, cancel: &AtomicBool) -> Report {
     let mut lines = Vec::new();
+    // The control this plan last pressed, focused or typed into: where its keys go.
+    let mut field: Option<Node> = None;
     for (i, step) in steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             lines.push(format!("{}. stopped by the user", i + 1));
             return Report { done: false, text: lines.join("\n") };
         }
-        match run_step(screen, policy, app, step, confirm, cancel) {
+        match run_step(screen, policy, app, step, confirm, cancel, &mut field) {
             Ok(said) => lines.push(format!("{}. {} — {said}", i + 1, step.action)),
             Err(e) => {
                 lines.push(format!("{}. {} — FAILED: {e:#}", i + 1, step.action));
@@ -241,10 +243,10 @@ fn wait_for(screen: &dyn Screen, app: &str, step: &Step, cancel: &AtomicBool, go
     }
 }
 
-fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confirm: Confirm, cancel: &AtomicBool) -> Result<String> {
+fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confirm: Confirm, cancel: &AtomicBool, field: &mut Option<Node>) -> Result<String> {
     let action = step.action.trim().to_lowercase();
-    let guard = |role: &str, label: &str| -> Result<()> {
-        match policy.ui_step(app, &action, role, label) {
+    let settle = |verdict: Verdict| -> Result<()> {
+        match verdict {
             Verdict::Allow => Ok(()),
             Verdict::Deny(why) => bail!("not allowed: {why}"),
             Verdict::Ask(what) => {
@@ -256,6 +258,7 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
             }
         }
     };
+    let guard = |role: &str, label: &str| settle(policy.ui_step(app, &action, role, label));
     match action.as_str() {
         "activate" | "open" => {
             screen.activate(app)?;
@@ -274,7 +277,9 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
                 _ => Act::Set(step.value.clone()),
             };
             screen.perform(app, node.id, &act)?;
-            Ok(format!("{} {}", node.role, quoted(&label(&node))))
+            let said = format!("{} {}", node.role, quoted(&label(&node)));
+            *field = Some(node);
+            Ok(said)
         }
         "type" => {
             // With a `find`, the element is focused first; without, the text goes to the caret.
@@ -282,6 +287,7 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
                 let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
                 guard(&node.role, &label(&node))?;
                 screen.perform(app, node.id, &Act::Focus)?;
+                *field = Some(node);
                 std::thread::sleep(Duration::from_millis(40));
             } else {
                 guard("", "")?;
@@ -290,7 +296,11 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
             Ok(format!("typed {} characters", step.value.chars().count()))
         }
         "keys" | "key" => {
-            guard("", &step.value)?;
+            let in_search = field.as_ref().is_some_and(|n| {
+                let name = format!("{} {} {}", n.role, label(n), n.ident).to_lowercase();
+                ["search", "find", "filter", "address", "url"].iter().any(|w| name.contains(w))
+            });
+            settle(policy.ui_keys(app, &step.value, in_search))?;
             screen.keys(&step.value)?;
             Ok(step.value.clone())
         }
@@ -733,6 +743,30 @@ mod tests {
         assert!(report.text.contains("Button \"New Note\""), "the model sees what it could press: {}", report.text);
         assert!(report.text.contains("(steps 2–2 were not run)"));
         assert!(screen.log().is_empty());
+    }
+
+    #[test]
+    fn return_asks_in_a_chat_box_but_not_in_a_search_box() {
+        let screen = FakeScreen::new(vec![vec![node(0, "Window", "Teams"), node(1, "TextField", "Search"), node(1, "TextArea", "Type a message")]], 1);
+        let asked = std::sync::Mutex::new(Vec::new());
+        let no = |what: &str| {
+            asked.lock().unwrap().push(what.to_owned());
+            false
+        };
+        let never = AtomicBool::new(false);
+        let search = steps(r#"[{"do":"type","find":{"title":"Search"},"value":"Asha"},{"do":"keys","value":"return"}]"#);
+        assert!(run(&screen, &policy(), "Microsoft Teams", &search, &no, &never).done);
+        assert!(asked.lock().unwrap().is_empty());
+        let message = steps(r#"[{"do":"type","find":{"title":"Type a message"},"value":"On my way"},{"do":"keys","value":"return"}]"#);
+        let report = run(&screen, &policy(), "Microsoft Teams", &message, &no, &never);
+        assert!(!report.done, "{}", report.text);
+        assert_eq!(*asked.lock().unwrap(), ["press return in Microsoft Teams (it may send)"]);
+        assert_eq!(screen.log().iter().filter(|l| l.starts_with("keys")).count(), 1, "only the search's Return was pressed");
+        // A menu command that sends is asked about too.
+        let menus = FakeScreen::new(vec![vec![node(0, "MenuBar", ""), node(1, "MenuBarItem", "Message"), node(2, "Menu", "Message"), node(3, "MenuItem", "Send")]], 1);
+        let send = steps(r#"[{"do":"menu","value":"Message > Send"}]"#);
+        assert!(!run(&menus, &policy(), "Microsoft Outlook", &send, &no, &never).done);
+        assert!(menus.log().is_empty());
     }
 
     #[test]

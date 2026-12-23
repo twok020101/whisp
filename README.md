@@ -471,6 +471,8 @@ project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this
 quiet_in_calls = true        # answers in the overlay, never aloud, during calls
+instant = true               # "open Chrome", "next tab", menu commands: done by rule, no model
+pause_seconds = 1.4          # hands-free: this much silence means you have finished
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"
