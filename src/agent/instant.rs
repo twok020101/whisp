@@ -393,9 +393,12 @@ mod tests {
     fn simple_requests_are_done_and_risky_ones_are_left_alone() {
         let screen = Arc::new(FakeScreen::new(vec![menus()], 1));
         let b = with_apps("instant", screen.clone());
-        // An app that is installed opens; one that is not is the model's to work out.
-        let opened = run("open Chrome", &b.tools).expect("opens");
-        assert!(opened.what.contains("Google Chrome"), "{opened:?}");
+        // An app that is installed opens; one that is not is the model's to work out. (On a
+        // Mac the `open` tool is real, and a test must not start apps on someone's machine.)
+        if !cfg!(target_os = "macos") {
+            let opened = run("open Chrome", &b.tools).expect("opens");
+            assert!(opened.what.contains("Google Chrome"), "{opened:?}");
+        }
         assert!(run("open Wakanda", &b.tools).is_none());
         // The fake screen's front app is Finder: no browser, so no tab keys; scrolling is fine.
         assert!(run("next tab", &b.tools).is_none());
