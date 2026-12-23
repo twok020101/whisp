@@ -119,6 +119,10 @@ pub struct Agent {
     /// Hands-free: how long a silence means you have finished speaking. Shorter answers sooner
     /// but may cut in when you stop to think. Between 0.5 and 3.
     pub pause_seconds: f32,
+    /// Read what you said as soon as you pause, and let the words set the wait: about half a
+    /// second after a whole command, longer when you stop on "and" or "um". `pause_seconds`
+    /// stays the longest wait after a finished request. `false`: always wait `pause_seconds`.
+    pub flexible_pause: bool,
 }
 
 impl Default for Agent {
@@ -147,6 +151,7 @@ impl Default for Agent {
             quiet_in_calls: true,
             instant: true,
             pause_seconds: 1.4,
+            flexible_pause: true,
         }
     }
 }

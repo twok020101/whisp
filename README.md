@@ -473,6 +473,7 @@ idle_minutes = 10            # forget the conversation after this
 quiet_in_calls = true        # answers in the overlay, never aloud, during calls
 instant = true               # "open Chrome", "next tab", menu commands: done by rule, no model
 pause_seconds = 1.4          # hands-free: this much silence means you have finished
+flexible_pause = true        # read at each pause; wait less after a whole command, more after "and…"
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"

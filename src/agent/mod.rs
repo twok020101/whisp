@@ -27,6 +27,7 @@ pub mod shell;
 pub mod speech;
 pub mod tasks;
 pub mod tools;
+pub mod turn;
 pub mod uiplan;
 mod cutin;
 pub(crate) mod ears;
@@ -474,6 +475,12 @@ fn hear_as(
     if let Some(file) = keep_heard(&heard_dir(), audio, chrono::Local::now()) {
         log::info!("agent recording kept: {}", file.display());
     }
+    hear_unkept(cfg, stt, audio, trust, called)
+}
+
+/// `hear_as` without keeping the recording: for listening in at a pause, where the recording
+/// is kept once it has ended.
+fn hear_unkept(cfg: &Config, stt: &Transcriber, audio: &[f32], trust: Trust, called: bool) -> Result<String> {
     let Mine { audio, only_soft, scrap } = mine(cfg, audio, trust);
     if audio.is_empty() {
         return Ok(String::new());
@@ -1076,8 +1083,9 @@ enum Event {
     Escape,
     Wake(wake::Capture),
     Note(Note),
-    /// The recording with this id heard a pause after speech.
-    Paused(u64),
+    /// The recording with this id heard a pause after speech. With what it said, when that
+    /// was already read during the pause.
+    Paused(u64, Option<String>),
     /// The follow-up recording with this id heard nothing.
     Silent(u64),
     /// The request with this id is over; listen for a reply when true.
@@ -1567,18 +1575,19 @@ impl Session {
                         self.on_heard(kind, text);
                     }
                 }
-                Event::Paused(id) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
+                Event::Paused(id, _) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
                     let silent = matches!(event, Event::Silent(_));
+                    let read = if let Event::Paused(_, read) = event { read } else { None };
                     let rec = self.recording.take();
                     if silent {
                         drop(rec);
                         overlay::hide();
                         self.give_floor_back();
                     } else if let Some(rec) = rec {
-                        self.finish(rec);
+                        self.finish(rec, read);
                     }
                 }
-                Event::Paused(_) | Event::Silent(_) => {}
+                Event::Paused(..) | Event::Silent(_) => {}
                 Event::Note(n) => {
                     self.waiting_notes.push(n);
                     self.pass_on_notes();
@@ -1670,7 +1679,7 @@ impl Session {
                 if k == KeyEvent::Down {
                     self.swallow_up = true;
                     if let Some(rec) = self.recording.take() {
-                        self.finish(rec);
+                        self.finish(rec, None);
                     }
                 }
                 return;
@@ -1687,7 +1696,7 @@ impl Session {
             }
             Some(Action::Finish) => {
                 if let Some(rec) = self.recording.take() {
-                    self.finish(rec);
+                    self.finish(rec, None);
                 }
             }
             Some(Action::Cancel) => {
@@ -1812,6 +1821,39 @@ impl Session {
         self.start_from(kind, source);
     }
 
+    /// What reads a recording at each pause, while it is still open.
+    fn reader(&self, kind: Kind) -> Arc<Reader> {
+        let (cfg, stt) = (self.cfg.clone(), self.stt.clone());
+        let hear = move |audio: &[f32]| hear_unkept(&cfg, &stt, audio, kind.trust(), kind == Kind::Wake).unwrap_or_default();
+        let cfg = self.cfg.clone();
+        // What was asked, without the name it was called by.
+        let request = move |heard: &str| {
+            if kind == Kind::Wake {
+                wake::request(heard, &cfg.agent.wake_words).unwrap_or_default()
+            } else {
+                heard.to_owned()
+            }
+        };
+        // "Open Chrome and…": Chrome is opened while the rest is still being said. Not in a
+        // call, and not for words said over an answer, which may be a correction.
+        let early = self.cfg.agent.instant && self.call == Call::None && kind != Kind::CutIn;
+        let core = self.core.clone();
+        let opened = Mutex::new(None::<String>);
+        let open_first = move |request: &str| {
+            let Some(app) = instant::opens_first(request).filter(|_| early) else { return };
+            let mut opened = opened.lock().unwrap_or_else(|e| e.into_inner());
+            if opened.as_deref() == Some(app.as_str()) {
+                return;
+            }
+            if let Some(done) = instant::open_app(&app, &core.tools) {
+                log::info!("agent: {} while you were still speaking", done.what);
+                core.did.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} while they were still speaking", done.what));
+                *opened = Some(app);
+            }
+        };
+        Arc::new(Reader { hear: Box::new(hear), request: Box::new(request), open_first: Box::new(open_first) })
+    }
+
     fn start_from(&mut self, kind: Kind, source: Source) {
         self.last_active = Instant::now();
         if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
@@ -1836,10 +1878,11 @@ impl Session {
                 .then_some(self.cfg.dictation.background_db);
             let watch = Watch::new(&self.cfg);
             let pause_s = self.cfg.agent.pause_seconds.clamp(0.5, 3.0);
+            let reader = self.cfg.agent.flexible_pause.then(|| self.reader(kind));
             let lead = source.lead();
             std::thread::Builder::new()
                 .name("whisp-agent-meter".into())
-                .spawn(move || meter(id, buffer, start, lead, stop, free, follow_up, quieter, pause_s, watch, tx))
+                .spawn(move || meter(id, buffer, start, lead, stop, free, follow_up, quieter, pause_s, reader, watch, tx))
                 .ok();
         }
         // Get the brain and the speech model ready while the user speaks.
@@ -1856,7 +1899,9 @@ impl Session {
         self.recording = Some(Recording { id, kind, began, source, _meter: MeterStop(meter_stop), free });
     }
 
-    fn finish(&mut self, rec: Recording) {
+    /// Ends a recording and has it transcribed. `read`: what it said, when the pause that ended
+    /// it was long enough to find out already.
+    fn finish(&mut self, rec: Recording, read: Option<String>) {
         let kind = rec.kind;
         let Recording { source, _meter, began, .. } = rec;
         drop(_meter);
@@ -1875,16 +1920,28 @@ impl Session {
             .name("whisp-agent-hear".into())
             .spawn(move || {
                 let started = Instant::now();
-                let heard = if kind == Kind::Wake {
-                    hear_called(&cfg, &stt, &audio, kind.trust())
-                } else {
-                    hear(&cfg, &stt, &audio, kind.trust())
+                let heard = match read {
+                    Some(read) => {
+                        if let Some(file) = keep_heard(&heard_dir(), &audio, chrono::Local::now()) {
+                            log::info!("agent recording kept: {}", file.display());
+                        }
+                        log::info!("agent heard (read during the pause): {read}");
+                        read
+                    }
+                    None => {
+                        let heard = if kind == Kind::Wake {
+                            hear_called(&cfg, &stt, &audio, kind.trust())
+                        } else {
+                            hear(&cfg, &stt, &audio, kind.trust())
+                        };
+                        let heard = heard.unwrap_or_else(|e| {
+                            log::error!("agent: could not transcribe: {e:#}");
+                            String::new()
+                        });
+                        log::info!("agent heard ({} ms): {heard}", started.elapsed().as_millis());
+                        heard
+                    }
                 };
-                let heard = heard.unwrap_or_else(|e| {
-                    log::error!("agent: could not transcribe: {e:#}");
-                    String::new()
-                });
-                log::info!("agent heard ({} ms): {heard}", started.elapsed().as_millis());
                 let text = if kind == Kind::Wake { wake_request(&cfg, &stt, &audio, &heard) } else { Some(heard) };
                 let _ = tx.send(Event::Heard(kind, text, stops));
             });
@@ -2033,6 +2090,21 @@ impl Watch {
     }
 }
 
+/// A hands-free recording is read once it has been quiet this long.
+const READ_AFTER_S: f32 = 0.3;
+/// How long the end of a recording waits for a reading under way.
+const READ_WAIT: Duration = Duration::from_secs(5);
+
+/// Reads a recording while it is still open, at each pause.
+struct Reader {
+    /// What the recording says so far, in the user's voice.
+    hear: Box<dyn Fn(&[f32]) -> String + Send + Sync>,
+    /// The request in that, without the wake word.
+    request: Box<dyn Fn(&str) -> String + Send + Sync>,
+    /// Opens the app the request starts with, when more follows.
+    open_first: Box<dyn Fn(&str) + Send + Sync>,
+}
+
 /// Watches a recording's level: shows it, and says when a hands-free one has ended.
 #[allow(clippy::too_many_arguments)]
 fn meter(
@@ -2046,6 +2118,7 @@ fn meter(
     quieter: Option<f32>,
     // A silence this long ends what they are saying, hands-free.
     pause_s: f32,
+    reader: Option<Arc<Reader>>,
     mut watch: Option<Watch>,
     tx: Sender<Event>,
 ) {
@@ -2065,7 +2138,14 @@ fn meter(
         pause.frame(rms, piece.len() as f32 / audio::WHISPER_RATE as f32, None);
     }
     let started = Instant::now();
-    let show = overlay_on();
+    // A test's meter must not draw over the overlay other tests are checking.
+    let show = overlay_on() && !cfg!(test);
+    // Reading at a pause: the reading under way (and how much speech it covers), what the last
+    // one said, and the wait that follows from it.
+    let (read_tx, read_rx) = mpsc::channel::<(f32, String)>();
+    let mut reading: Option<(f32, Instant)> = None;
+    let mut said: Option<(f32, String)> = None;
+    let mut wait = pause_s;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         let fresh = buffer.copy_from(read);
@@ -2084,7 +2164,37 @@ fn meter(
         pause.someone_else(other);
         // Other people's talk shows as a flat line: whisp is not taking it in.
         push_level(&mut levels, if other { 0.0 } else { display_level(rms) });
-        let heard = pause.frame(rms, secs, hands_free.then_some(pause_s));
+        if let Some(reader) = reader.as_ref().filter(|_| hands_free) {
+            let spoken = pause.speech_seconds();
+            if let Ok((covers, text)) = read_rx.try_recv() {
+                reading = None;
+                let request = (reader.request)(&text);
+                (reader.open_first)(&request);
+                // Only when nothing was said since does it cover the whole recording.
+                if covers == spoken {
+                    wait = turn::wait_after(&request, pause_s);
+                    log::info!("agent: read at the pause: \"{text}\", so waiting {wait:.1} s for more");
+                    said = Some((covers, text));
+                }
+            }
+            if said.as_ref().is_some_and(|(covers, _)| *covers != spoken) {
+                said = None;
+                wait = pause_s;
+            }
+            let unread = said.is_none() && reading.is_none();
+            if unread && pause.heard_speech() && pause.silence_seconds() >= READ_AFTER_S {
+                let mut audio = lead.clone();
+                audio.extend(audio::resample(&buffer.copy_from(start), buffer.rate, audio::WHISPER_RATE));
+                let (reader, read_tx) = (reader.clone(), read_tx.clone());
+                let spawned = std::thread::Builder::new().name("whisp-agent-read".into()).spawn(move || {
+                    let _ = read_tx.send((spoken, (reader.hear)(&audio)));
+                });
+                if spawned.is_ok() {
+                    reading = Some((spoken, Instant::now()));
+                }
+            }
+        }
+        let heard = pause.frame(rms, secs, hands_free.then_some(wait));
         if show {
             overlay::show(&overlay::State {
                 phase: overlay::Phase::Listening,
@@ -2102,7 +2212,13 @@ fn meter(
             }
         }
         if hands_free && heard == Heard::Done {
-            let _ = tx.send(if pause.heard_speech() { Event::Paused(id) } else { Event::Silent(id) });
+            // A reading under way is about to say what the recording holds: starting over
+            // once the recording ends would only take longer.
+            if reading.is_some_and(|(_, since)| since.elapsed() < READ_WAIT) {
+                continue;
+            }
+            let said = said.take().map(|(_, text)| text);
+            let _ = tx.send(if pause.heard_speech() { Event::Paused(id, said) } else { Event::Silent(id) });
             return;
         }
     }
@@ -2752,4 +2868,58 @@ mod tests {
         assert_eq!(known_people(&profiles, &voices, 10), ["Asha Verma", "Rohan Das", "Meera Iyer"]);
         assert_eq!(known_people(&profiles, &voices, 1), ["Asha Verma"]);
     }
+    /// Speech for `talk_s`, then quiet, fed to a meter in real time. Returns what the meter
+    /// reported and how long after the speech ended.
+    fn metered(talk_s: f32, pause_s: f32, hears: &'static str) -> (Option<String>, f32) {
+        let buffer = SharedBuffer::new(audio::WHISPER_RATE);
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reader = Arc::new(Reader { hear: Box::new(move |_| hears.to_owned()), request: Box::new(|t| t.to_owned()), open_first: Box::new(|_| {}) });
+        {
+            let (buffer, stop) = (buffer.clone(), stop.clone());
+            std::thread::spawn(move || meter(7, buffer, 0, Vec::new(), stop, Arc::new(AtomicBool::new(true)), None, None, pause_s, Some(reader), None, tx));
+        }
+        let frame = |loud: bool| -> Vec<f32> { (0..800).map(|i| if loud { if i % 2 == 0 { 0.2 } else { -0.2 } } else { 0.0 }).collect() };
+        let began = Instant::now();
+        let mut ended = None;
+        loop {
+            // A quiet moment first, so the meter knows the room.
+            let at = began.elapsed().as_secs_f32();
+            let talking = (0.4..0.4 + talk_s).contains(&at);
+            if at < 0.4 {
+                buffer.push(&frame(false));
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if !talking && ended.is_none() {
+                ended = Some(Instant::now());
+            }
+            buffer.push(&frame(talking));
+            if let Ok(event) = rx.try_recv() {
+                stop.store(true, Ordering::Relaxed);
+                let after = ended.map_or(0.0, |e| e.elapsed().as_secs_f32());
+                return match event {
+                    Event::Paused(7, said) => (said, after),
+                    _ => panic!("the meter should report a pause"),
+                };
+            }
+            assert!(began.elapsed() < Duration::from_secs(8), "the meter never ended the recording");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn a_whole_command_ends_the_recording_sooner_and_is_not_transcribed_twice() {
+        let (said, after) = metered(0.8, 3.0, "Open Chrome.");
+        assert_eq!(said.as_deref(), Some("Open Chrome."));
+        assert!(after < 1.5, "ended {after:.1} s after the last word, with a 3 s pause set");
+    }
+
+    #[test]
+    fn a_request_that_stops_on_and_is_waited_for() {
+        let (said, after) = metered(0.8, 0.6, "Open Chrome and");
+        assert_eq!(said.as_deref(), Some("Open Chrome and"));
+        assert!(after > 1.8, "ended {after:.1} s after \"and\"");
+    }
+
 }

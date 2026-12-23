@@ -178,6 +178,32 @@ pub fn menu_command<'a>(nodes: &'a [Node], words: &[String]) -> Option<&'a Node>
     (hits.len() == 1).then(|| hits[0])
 }
 
+/// The app a request starts by opening, when more follows: "open Chrome and search for…".
+/// `None` when it does not start that way.
+pub fn opens_first(text: &str) -> Option<String> {
+    let said = plain(text);
+    let rest = OPEN_VERBS.iter().find_map(|verb| said.strip_prefix(verb))?;
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let end = words.iter().position(|w| ["and", "then", "aur", "phir"].contains(w))?;
+    app_words(&words[..end].join(" "))
+}
+
+/// Opens the app these spoken words name, when it is certain which one that is.
+pub fn open_app(spoken: &str, tools: &Toolbox) -> Option<Done> {
+    let target = if tools.names_job(spoken) {
+        spoken.to_owned()
+    } else {
+        let names: Vec<String> = tools.apps.read().map(|a| a.apps.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
+        app_named(&names, spoken)?
+    };
+    let out = tools.call("open", &json!({ "target": target }));
+    if out.error {
+        log::info!("agent: could not open {target} by rule ({}), so the model decides", out.text.lines().next().unwrap_or(""));
+        return None;
+    }
+    Some(Done { what: out.text.lines().next().unwrap_or("").to_owned() })
+}
+
 fn is_browser(app: &str) -> bool {
     let app = app.to_lowercase();
     BROWSERS.iter().any(|b| app.contains(b))
@@ -189,20 +215,7 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Done> {
     let started = Instant::now();
     let quick = parse(text)?;
     let done = match &quick {
-        Quick::Open(spoken) => {
-            let target = if tools.names_job(spoken) {
-                spoken.clone()
-            } else {
-                let names: Vec<String> = tools.apps.read().map(|a| a.apps.iter().map(|x| x.name.clone()).collect()).unwrap_or_default();
-                app_named(&names, spoken)?
-            };
-            let out = tools.call("open", &json!({ "target": target }));
-            if out.error {
-                log::info!("agent: could not open {target} by rule ({}), so the model decides", out.text.lines().next().unwrap_or(""));
-                return None;
-            }
-            Done { what: out.text.lines().next().unwrap_or("").to_owned() }
-        }
+        Quick::Open(spoken) => open_app(spoken, tools)?,
         Quick::Keys { combo, browser } => {
             let front = front_app(tools)?;
             if *browser && !is_browser(&front) {
@@ -270,6 +283,16 @@ mod tests {
         assert_eq!(parse("is Chrome open?"), None);
         assert_eq!(parse("draft an email to Priya about the release on Friday please"), None);
         assert_eq!(parse(""), None);
+    }
+
+    #[test]
+    fn an_app_named_first_can_be_opened_before_the_rest_is_said() {
+        assert_eq!(opens_first("Open Chrome and search for flights to Pune").as_deref(), Some("chrome"));
+        assert_eq!(opens_first("open up the Outlook app and").as_deref(), Some("outlook"));
+        // The whole request, a file, or nothing to open.
+        assert_eq!(opens_first("open Chrome"), None);
+        assert_eq!(opens_first("open the email from Asha and reply"), None);
+        assert_eq!(opens_first("search for flights and open Chrome"), None);
     }
 
     #[test]
