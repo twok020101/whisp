@@ -1,6 +1,6 @@
 [package]
 name = "whisp"
-version = "2.5.1"
+version = "2.6.0"
 edition = "2021"
 description = "Local dictation and meeting notes for macOS. Speech stays on the Mac; only text goes to your organization's model (Bedrock)."
 license = "MIT"
