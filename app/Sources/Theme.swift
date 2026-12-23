@@ -183,6 +183,41 @@ struct NameChip: View {
     }
 }
 
+/// Lays its views out left to right, in as many rows as the width needs. Never wider than offered.
+struct Flow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (view, frame) in zip(subviews, arrange(subviews, width: bounds.width).frames) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY), proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func arrange(_ views: Subviews, width: CGFloat) -> (frames: [CGRect], size: CGSize) {
+        var frames: [CGRect] = []
+        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
+        for view in views {
+            var size = view.sizeThatFits(.unspecified)
+            size.width = min(size.width, width)
+            // Half a point of slack: the width offered back can be rounded.
+            if x > 0, x + size.width > width + 0.5 {
+                x = 0
+                y += row + spacing
+                row = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            x += size.width + spacing
+            widest = max(widest, x - spacing)
+            row = max(row, size.height)
+        }
+        return (frames, CGSize(width: widest, height: y + row))
+    }
+}
+
 /// Segmented control in the Night style.
 struct Seg<T: Hashable>: View {
     var options: [(T, String)]

@@ -24,6 +24,8 @@ use crate::transcript;
 
 /// Width of the sidebar.
 const SIDEBAR: u16 = 22;
+/// Rows of speaker names above a note.
+const SPEAKER_ROWS: usize = 3;
 
 impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
@@ -917,13 +919,26 @@ impl App {
             Span::styled(if live { "   ● recording" } else { "" }, fg(BAD)),
         ])];
         if !speakers.is_empty() {
-            let mut chips = Vec::new();
-            for s in &speakers {
-                chips.push(Span::styled("● ", Style::new().fg(theme::speaker(s, &me))));
-                chips.push(Span::styled(s.clone(), if s.starts_with("Speaker ") { fg(MUTED) } else { fg(FG) }));
-                chips.push(Span::raw("   "));
+            let mut chips: Vec<Line> = vec![Line::default()];
+            let mut used = 0;
+            for (i, s) in speakers.iter().enumerate() {
+                let w = s.chars().count() + 5;
+                if used > 0 && used + w > inner.width as usize {
+                    // A big call's speakers take a few rows, not the whole page.
+                    if chips.len() == SPEAKER_ROWS {
+                        chips.push(Line::from(label(&format!("and {} more", speakers.len() - i))));
+                        break;
+                    }
+                    chips.push(Line::default());
+                    used = 0;
+                }
+                let row = chips.last_mut().expect("starts with a row");
+                row.push_span(Span::styled("● ", Style::new().fg(theme::speaker(s, &me))));
+                row.push_span(Span::styled(s.clone(), if s.starts_with("Speaker ") { fg(MUTED) } else { fg(FG) }));
+                row.push_span(Span::raw("   "));
+                used += w;
             }
-            head.push(Line::from(chips));
+            head.extend(chips);
         }
         if self.regenerating.as_deref() == Some(path.as_path()) {
             head.push(Line::from(vec![
@@ -1410,7 +1425,17 @@ impl App {
             inner.width,
         );
         y += 2;
-        for (i, s) in speakers.iter().enumerate() {
+        // A big call has more voices than rows: the list scrolls with the chosen one, and never
+        // covers the name being typed or the keys.
+        let below = if typing { 4 } else { 2 };
+        let rows = (inner.bottom().saturating_sub(y + below) as usize).max(1);
+        let first = (sel + 1).saturating_sub(rows);
+        if speakers.len() > rows && inner.height > 1 {
+            let count = format!("{} of {}", sel + 1, speakers.len());
+            let w = count.len() as u16;
+            f.buffer_mut().set_string(inner.right().saturating_sub(w), inner.y + 1, &count, fg(DIM));
+        }
+        for (i, s) in speakers.iter().enumerate().skip(first).take(rows) {
             if y >= inner.bottom() {
                 break;
             }

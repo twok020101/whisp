@@ -20,6 +20,9 @@ struct MeetingsView: View {
     @State private var problem: String?
     @State private var tab = 0
     @State private var hits: [String]? = nil
+    @State private var allSpeakers = false
+    /// Speakers shown before "more": a big call's would push the notes off the page.
+    private let someSpeakers = 12
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -112,14 +115,19 @@ struct MeetingsView: View {
                     }.buttonStyle(GhostButton())
                 }
                 if !c.meeting.speakers.isEmpty {
-                    HStack(spacing: 6) {
-                        ForEach(c.meeting.speakers, id: \.self) { s in
+                    // In rows: one line of them would make a big call's page wider than the window.
+                    Flow(spacing: 6) {
+                        ForEach(allSpeakers ? c.meeting.speakers : Array(c.meeting.speakers.prefix(someSpeakers)), id: \.self) { s in
                             HStack(spacing: 6) {
                                 NameChip(name: s).scaleEffect(0.8).frame(width: 20, height: 20)
-                                Text(s).font(Night.font(11)).foregroundStyle(Night.innerTitle)
+                                Text(s).font(Night.font(11)).foregroundStyle(Night.innerTitle).lineLimit(1)
                             }
                             .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
                             .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                        }
+                        if c.meeting.speakers.count > someSpeakers {
+                            Button(allSpeakers ? "Show fewer" : "\(c.meeting.speakers.count - someSpeakers) more") { allSpeakers.toggle() }
+                                .buttonStyle(GhostButton())
                         }
                     }
                 }
@@ -145,6 +153,7 @@ struct MeetingsView: View {
     }
 
     private func open(_ id: String) {
+        if contents?.meeting.id != id { allSpeakers = false }
         m.selectedMeeting = id
         m.engine.call("meeting_read", ["meeting": id], as: MeetingContents.self) { r in
             guard m.selectedMeeting == id else { return } // another was picked meanwhile
