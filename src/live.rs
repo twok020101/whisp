@@ -2,8 +2,9 @@
 //! pause that ends hands-free dictation by itself.
 //!
 //! Two threads per recording. The *meter* runs every 100 ms: it measures the level, tells speech
-//! from silence and counts down the pause. The *preview* re-transcribes the recent audio about
-//! once a second so the words appear while you speak. Both stop when the recording does.
+//! from silence and counts down the pause. The *preview* re-transcribes the recent audio every few
+//! seconds so the words appear while you speak. Both stop when the recording does, the preview in
+//! the middle of a pass: the final text needs the GPU then.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -19,6 +20,19 @@ use crate::{dictionary, overlay, status};
 const TICK: Duration = Duration::from_millis(100);
 /// The preview transcribes at most this much of the most recent audio, so it stays quick.
 const PREVIEW_WINDOW_S: usize = 25;
+/// A pass costs about the same however short the audio is (Whisper always listens to 30 s), and
+/// one still running when you stop holds up the final text. So passes start at least this far
+/// apart, and further on a slow Mac: at least `PREVIEW_REST` times as long as the last one took.
+const PREVIEW_EVERY_S: f32 = 3.0;
+const PREVIEW_REST: f32 = 2.5;
+/// Speech the first pass waits for: less is a word or a piece of one.
+const PREVIEW_FIRST_S: f32 = 1.0;
+/// Speech there must be, since the last pass, for another to be worth it.
+const PREVIEW_NEW_S: f32 = 0.3;
+/// Quiet for longer than this, you may be about to stop: no pass starts then...
+const PREVIEW_TALKING_S: f32 = 0.3;
+/// ...until you have been quiet this long, and are thinking rather than stopping.
+const PREVIEW_THINKING_S: f32 = 1.0;
 /// The countdown appears once the pause is this long, so ordinary gaps between words don't flash it.
 const SHOW_COUNTDOWN_AFTER: f32 = 0.6;
 /// Hands-free dictation with no speech at all ends after this long.
@@ -190,13 +204,13 @@ impl Session {
                 .ok();
         }
         if cfg.dictation.live_preview {
-            let (stop, partial) = (stop.clone(), partial.clone());
+            let (stop, partial, hands_free) = (stop.clone(), partial.clone(), hands_free.clone());
             let dict = dictionary::dictation_replacements(cfg);
             let words = dictionary::spoken_vocabulary(cfg);
             let language = cfg.dictation.language.clone();
             std::thread::Builder::new()
                 .name("whisp-preview".into())
-                .spawn(move || preview(buffer, stt, stop, partial, &words, &dict, &language, quieter_db))
+                .spawn(move || preview(buffer, stt, stop, hands_free, partial, &words, &dict, &language, stop_after, quieter_db))
                 .ok();
         }
         Self { stop, hands_free, partial }
@@ -269,34 +283,64 @@ fn meter(
     }
 }
 
+/// What decides whether the preview reads the audio again now.
+#[derive(Debug, Clone, Copy)]
+struct Pace {
+    /// Seconds since the last pass started, and how long it took. None: there was none yet.
+    last: Option<(f32, f32)>,
+    /// Speech the last pass has not seen, in seconds.
+    new_speech_s: f32,
+    /// How long it has been quiet, in seconds.
+    quiet_s: f32,
+    /// A pause ends this dictation by itself, so quiet means it is about to end.
+    ends_itself: bool,
+}
+
+impl Pace {
+    fn due(self) -> bool {
+        let Some((since, took)) = self.last else { return self.new_speech_s >= PREVIEW_FIRST_S };
+        self.new_speech_s >= PREVIEW_NEW_S
+            && since >= PREVIEW_EVERY_S.max(took * PREVIEW_REST)
+            && (self.quiet_s < PREVIEW_TALKING_S || (self.quiet_s >= PREVIEW_THINKING_S && !self.ends_itself))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview(
     buffer: SharedBuffer,
     stt: Arc<Transcriber>,
     stop: Arc<AtomicBool>,
+    hands_free: Arc<AtomicBool>,
     partial: Arc<Mutex<String>>,
     words: &[String],
     dict: &std::collections::BTreeMap<String, String>,
     language: &str,
+    stop_after: f32,
     quieter_db: Option<f32>,
 ) {
-    let opts = Options { language, words, i_use: true, vad: false };
-    let mut last_len = 0usize;
+    let began = Instant::now();
+    // When the last pass started and how long it took, and the speech heard up to then.
+    let mut last: Option<(Instant, Duration)> = None;
+    let mut seen_s = 0.0;
     let mut speech = Pause::new(quieter_db);
     let mut read = 0usize;
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(250));
-        // Wait for speech, and for at least half a second more of it since the last pass.
         let fresh = buffer.copy_from(read);
         read += fresh.len();
         for frame in fresh.chunks((buffer.rate as usize / 10).max(1)) {
             speech.frame(audio::rms(frame), frame.len() as f32 / buffer.rate.max(1) as f32, None);
         }
-        let len = buffer.len();
-        if !speech.heard_speech() || len < last_len + buffer.rate as usize / 2 {
+        let pace = Pace {
+            last: last.map(|(at, took)| (at.elapsed().as_secs_f32(), took.as_secs_f32())),
+            new_speech_s: speech.speech_seconds() - seen_s,
+            quiet_s: speech.silence_seconds(),
+            ends_itself: stop_after > 0.0 && hands_free.load(Ordering::Relaxed),
+        };
+        if !pace.due() {
             continue;
         }
-        last_len = len;
+        let len = buffer.len();
         let window = PREVIEW_WINDOW_S * buffer.rate as usize;
         let start = len.saturating_sub(window);
         let mut clip = audio::resample(&buffer.copy_from(start), buffer.rate, WHISPER_RATE);
@@ -308,11 +352,18 @@ fn preview(
             }
             clip = focus::join(&clip, &keep);
         }
-        if stop.load(Ordering::Relaxed) {
-            break;
+        if clip.len() < WHISPER_RATE as usize / 2 {
+            continue; // too short for Whisper
         }
-        match stt.transcribe(&clip, &opts) {
-            Ok(pieces) => {
+        seen_s = speech.speech_seconds();
+        let started = Instant::now();
+        // Finding the language doubles the work: once "auto" is sure in this dictation, keep it.
+        let language = if language == "auto" { stt.sure_language(began).unwrap_or(language) } else { language };
+        let opts = Options { language, words, i_use: true, vad: false };
+        match stt.transcribe_unless(&clip, &opts, &stop) {
+            Ok(None) => break,
+            Ok(Some(pieces)) => {
+                last = Some((started, started.elapsed()));
                 let mut text = dictionary::apply(stt::join_text(&pieces).trim(), dict);
                 if start > 0 && !text.is_empty() {
                     text = format!("… {text}");
@@ -489,6 +540,24 @@ mod tests {
         feed(&mut p, 0.003, 0.5, 2.0);
         feed(&mut p, 0.2, 2.0, 2.0);
         assert_eq!(chatter(&mut p, 3.0), Heard::Talking);
+    }
+
+    #[test]
+    fn the_live_words_leave_the_gpu_free_when_you_stop() {
+        let talking = Pace { last: None, new_speech_s: 1.1, quiet_s: 0.0, ends_itself: false };
+        assert!(talking.due(), "the first few words show soon");
+        assert!(!Pace { new_speech_s: 0.3, ..talking }.due(), "one word is not worth a pass");
+
+        let later = Pace { last: Some((3.1, 1.2)), new_speech_s: 2.5, ..talking };
+        assert!(later.due());
+        assert!(!Pace { last: Some((2.0, 1.2)), ..later }.due(), "not more often than every 3 s");
+        assert!(!Pace { last: Some((5.0, 2.5)), ..later }.due(), "a slow pass is followed by a longer rest");
+        assert!(Pace { last: Some((6.3, 2.5)), ..later }.due());
+        assert!(!Pace { new_speech_s: 0.0, quiet_s: 9.0, ..later }.due(), "nothing new was said");
+
+        assert!(!Pace { quiet_s: 0.5, ..later }.due(), "you may be about to let go of the key");
+        assert!(Pace { quiet_s: 1.2, ..later }.due(), "you are thinking: show the rest");
+        assert!(!Pace { quiet_s: 1.2, ends_itself: true, ..later }.due(), "the pause is about to end it");
     }
 
     #[test]

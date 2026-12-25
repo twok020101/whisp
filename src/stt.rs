@@ -3,7 +3,9 @@
 //! The model loads on first use and is freed after the configured idle time, so the tool holds
 //! about 30 MB between uses instead of about 1 GB.
 
+use std::ffi::c_void;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -62,7 +64,7 @@ pub struct Transcriber {
     idle_unload: Option<Duration>,
     state: Mutex<Option<Loaded>>,
     /// Set by `unload` on the way out: the model is not loaded again after that.
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
     /// The last language "auto" was sure of, for clips too short to tell.
     recent: Mutex<Option<(&'static str, Instant)>>,
 }
@@ -101,14 +103,14 @@ impl Transcriber {
     /// model is still loaded, which turned every quit into "Abort trap: 6". Waits for a
     /// transcription in progress to finish.
     pub fn unload(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.closed.store(true, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
     }
 
     fn ensure_loaded<'g>(&self, guard: &'g mut Option<Loaded>) -> Result<&'g mut Loaded> {
         if guard.is_none() {
-            if self.closed.load(std::sync::atomic::Ordering::Relaxed) {
+            if self.closed.load(Ordering::Relaxed) {
                 bail!("whisp is quitting");
             }
             if !self.model.exists() {
@@ -131,11 +133,22 @@ impl Transcriber {
 
     /// Transcribes 16 kHz mono audio. Calls are serialised: the GPU runs one at a time.
     pub fn transcribe(&self, samples: &[f32], opts: &Options) -> Result<Vec<Piece>> {
+        let never = AtomicBool::new(false);
+        Ok(self.transcribe_unless(samples, opts, &never)?.unwrap_or_default())
+    }
+
+    /// The same, but given up as soon as `stop` is set, so the GPU is free for something more
+    /// urgent: None then. Whisper looks at `stop` after listening to the audio (about a second,
+    /// which can't be cut short) and after every word it writes.
+    pub fn transcribe_unless(&self, samples: &[f32], opts: &Options, stop: &AtomicBool) -> Result<Option<Vec<Piece>>> {
         // Whisper pads anything under a second; very short clips are usually key clicks.
         if samples.len() < (WHISPER_RATE as usize) / 2 {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None); // while waiting for its turn
+        }
         let loaded = self.ensure_loaded(&mut guard)?;
         loaded.last_used = Instant::now();
 
@@ -147,6 +160,9 @@ impl Transcriber {
         } else {
             opts.language.to_owned()
         };
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None); // finding the language takes as long as listening does
+        }
         params.set_language(Some(&lang));
         params.set_detect_language(false);
         params.set_translate(false);
@@ -178,7 +194,20 @@ impl Transcriber {
             }
         }
 
-        state.full(params, samples).map_err(|e| anyhow!("transcribing: {e}"))?;
+        // SAFETY: Whisper calls `is_set` with this pointer only while `full` runs, and `stop` is
+        // borrowed for longer than that. (whisper-rs's own `set_abort_callback_safe` hands the
+        // closure over as the wrong type, so it is not used.)
+        unsafe {
+            params.set_abort_callback(Some(is_set));
+            params.set_abort_callback_user_data(std::ptr::from_ref(stop).cast_mut().cast());
+        }
+        if let Err(e) = state.full(params, samples) {
+            if stop.load(Ordering::Relaxed) {
+                loaded.last_used = Instant::now();
+                return Ok(None);
+            }
+            bail!("transcribing: {e}");
+        }
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
@@ -200,8 +229,20 @@ impl Transcriber {
             });
         }
         loaded.last_used = Instant::now();
-        Ok(pieces)
+        Ok(Some(pieces))
     }
+
+    /// The language "auto" was last sure of, if that was after `since`.
+    pub fn sure_language(&self, since: Instant) -> Option<&'static str> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent.filter(|(_, at)| *at >= since).map(|(lang, _)| lang)
+    }
+}
+
+/// Whisper's question "should I give up?", answered from the `AtomicBool` it was given.
+unsafe extern "C" fn is_set(stop: *mut c_void) -> bool {
+    // SAFETY: `transcribe_unless` passes a live `AtomicBool`.
+    unsafe { &*stop.cast::<AtomicBool>() }.load(Ordering::Relaxed)
 }
 
 fn threads() -> i32 {

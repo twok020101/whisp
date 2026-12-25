@@ -152,7 +152,8 @@ you press the key again. Using the key with another key (Option+e) cancels the r
 typing into (it never takes focus or clicks): a level meter, the words as you speak them, the
 countdown once you pause, then what was pasted. The same live view is in the terminal UI.
 `overlay = false` turns the panel off; `live_preview = false` keeps the meter but stops the
-running transcription (it re-reads the last 25 seconds about once a second on the GPU).
+running transcription (it re-reads the last 25 seconds on the GPU every 3 seconds or so while you
+speak, and stops when you do).
 
 **Only your voice.** In an office, people talk behind you. You sit close to the microphone, so your
 voice arrives much louder than theirs (a colleague two metres away is about 12 dB quieter). whisp

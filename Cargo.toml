@@ -59,6 +59,11 @@ core-foundation = "0.10"
 accessibility-sys = "0.2"
 arboard = "3"
 
+# The natural voice's GPU library, only to limit the memory it keeps (src/voice). The same version
+# as chatterbox-turbo-mlx pins: two would be two libraries with separate memory.
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+mlx-rs = "=0.34.0"
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

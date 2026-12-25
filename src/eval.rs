@@ -336,3 +336,64 @@ fn names_on_this_mac() {
     }
     stt.unload();
 }
+
+/// How long the final text takes once you stop, with the live words on and off: every WAV in
+/// `WHISP_EVAL_DIR/dictations` is played into a fake microphone at its real speed, and the key
+/// let go 0.3 s after its end. `WHISP_EVAL_LANGUAGE` is the dictation language ("en").
+///
+/// ```sh
+/// WHISP_EVAL_DIR=/path cargo test --release the_wait_after_you_stop -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn the_wait_after_you_stop() {
+    use crate::audio::SharedBuffer;
+    use std::time::{Duration, Instant};
+
+    let mut cfg = Config::load(None).unwrap_or_default();
+    cfg.dictation.overlay = false;
+    cfg.dictation.language = std::env::var("WHISP_EVAL_LANGUAGE").unwrap_or_else(|_| "en".into());
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("WHISP_EVAL_DIR")).join("dictations");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    clips.sort();
+    let stt = std::sync::Arc::new(engine());
+    stt.warm().expect("the Whisper model");
+    let words = crate::dictionary::spoken_vocabulary(&cfg);
+    let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
+    // The first pass compiles the GPU code.
+    let _ = stt.transcribe(&vec![0.01; RATE], &opts);
+    println!("clip\tseconds\twait_live\twait_alone\tlive_words");
+    let mut waits: [Vec<f32>; 2] = Default::default();
+    for clip in clips {
+        let mut audio = decode_file(&clip).unwrap();
+        audio.resize(audio.len() + RATE * 3 / 10, 0.0);
+        let mut row = [0.0; 2];
+        let mut live_words = String::new();
+        for (i, live) in [true, false].into_iter().enumerate() {
+            cfg.dictation.live_preview = live;
+            let buffer = SharedBuffer::new(WHISPER_RATE);
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let session = crate::live::Session::start(&cfg, buffer.clone(), stt.clone(), 1, tx);
+            let started = Instant::now();
+            for (n, chunk) in audio.chunks(RATE / 50).enumerate() {
+                buffer.push(chunk);
+                let due = Duration::from_millis(20 * (n as u64 + 1));
+                std::thread::sleep(due.saturating_sub(started.elapsed()));
+            }
+            if live {
+                live_words = session.partial();
+            }
+            drop(session);
+            let stopped = Instant::now();
+            stt.transcribe(&audio, &opts).unwrap();
+            row[i] = stopped.elapsed().as_secs_f32();
+            waits[i].push(row[i]);
+        }
+        println!("{}\t{:.1}\t{:.2}\t{:.2}\t{live_words}", clip.file_stem().unwrap().to_string_lossy(), audio.len() as f32 / RATE as f32, row[0], row[1]);
+    }
+    for (what, w) in ["with the live words", "without them"].iter().zip(&mut waits) {
+        w.sort_by(f32::total_cmp);
+        println!("{what}: median {:.2} s, longest {:.2} s", w[w.len() / 2], w[w.len() - 1]);
+    }
+    stt.unload();
+}
