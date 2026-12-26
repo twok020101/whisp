@@ -96,7 +96,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # whisper.cpp is built for the processor it is built on, and the runners are not all the
+      # same: a build kept from one stopped the tests on another with "illegal instruction".
+      - id: cpu
+        run: echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ steps.cpu.outputs.flags }}
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked
 

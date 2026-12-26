@@ -622,7 +622,7 @@ mod tests {
         let kept = [
             "dictation.words", "dictation.replacements", // carried one entry at a time
             "dictation.team_file", "meeting.notes_dir", "agent.project_roots", "agent.write_roots", // folders
-            "models.dir", "models.whisper", "models.vad", "models.segmentation", "models.speaker_embedding", "models.unload_after_minutes", // sized for the Mac
+            "models.dir", "models.whisper", "models.hindi", "models.vad", "models.segmentation", "models.speaker_embedding", "models.unload_after_minutes", // sized for the Mac
             "llm.provider", "llm.base_url", "llm.api_key_env", "llm.api_key_command", "llm.aws_profile", "llm.aws_region", "llm.cleanup_model", "llm.notes_model", // where text goes
             "agent.enabled", "agent.brain", "agent.model", "agent.claude_code_model", "agent.claude_code_user_settings", "agent.confirm", "agent.screenshots", // what the agent may do
             "agent.wake_mic", "update.auto", "update.check_hours", "sync.folder", "sync.people",
