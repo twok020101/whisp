@@ -126,7 +126,7 @@ is missing.
 | `whisp transcribe file.m4a [--notes]` | Transcribe a recording (WAV, MP3, M4A, FLAC) |
 | `whisp calls` | Which app is in a call right now, and which processes |
 | `whisp probe-teams [--seconds 120]` | Dump what the Teams window exposes (see below) |
-| `whisp models pull` / `list` | Download or list the speech models |
+| `whisp models pull` / `list` | Download or list the speech models (`pull --hindi`: also the one for Hindi in meetings) |
 | `whisp models text [filter]` | Text models your provider offers |
 | `whisp stats [--days 30]` | Usage, accuracy proxies and model cost |
 | `whisp test-llm` | One short request to each configured model |
@@ -190,8 +190,12 @@ be to count as background. `only_my_voice = false` turns it all off.
   next. Every phrase (2 to 5 seconds) is checked for English or Hindi, and each stretch in one
   language is transcribed by itself: English in English letters, Hindi in Devanagari (Whisper's
   Urdu counts as Hindi). English words inside a Hindi sentence come out in either. A phrase too
-  short to tell follows the last language whisp was sure of. This needs whisp's own speech model;
-  another one is asked once per chunk. Notes are written in English.
+  short to tell follows the last language whisp was sure of. The Hindi is read by a second model
+  that gets more of it right ([measured](docs/speech-model.md#meetings-in-two-languages)): about
+  570 MB, downloaded by itself once your meetings had half a minute of Hindi in them, and in
+  memory only while a meeting has Hindi in it. `[models] hindi = ""` keeps to one model. All this
+  needs whisp's own speech model; another one is asked once per chunk. Notes are written in
+  English.
 - **Live captions:** while a call is recorded, a small floating panel shows the last line said and
   the words being said now, with who said them (about every 1.5 s; the careful pass follows every
   15 s). The Now screen shows the same. Drag the panel anywhere (it stays there
@@ -443,6 +447,8 @@ captions = true              # live captions in a floating panel during calls
 
 [models]
 whisper = "ggml-large-v3-turbo-whisp-q5_0.bin"   # whisp's own: docs/speech-model.md
+hindi = "ggml-large-v3-turbo-thewhisper-q5_0.bin"   # for the Hindi in meetings, downloaded when
+                             # first needed (whisp models pull --hindi: now); "" = one model
 unload_after_minutes = 10    # frees ~1 GB when idle
 
 [llm]

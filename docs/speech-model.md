@@ -60,18 +60,31 @@ for its language (the short windows above make that cheap), and each stretch in 
 read by itself, with the full 30 seconds and time marks. A chunk now ends in a pause, so no word
 is cut in two. English comes out in English letters and Hindi in Devanagari.
 
+The Hindi stretches are read by a second model, `ggml-large-v3-turbo-thewhisper-q5_0.bin`:
+TheWhisper as it is, only made smaller. The average above is there for the sake of English names,
+and it costs Hindi. The English stretches, and everything outside meetings, stay with whisp's own
+model. The second model is about 570 MB. whisp downloads it by itself once your meetings had half
+a minute of Hindi in them, so a Mac that never hears Hindi never gets it; it is loaded only while
+a meeting has Hindi in it and takes about as much memory as the first for that time; and it is
+used beside whisp's own model only. `[models] hindi = ""` or Settings → Models → Hindi in meetings
+keeps to one model, and `whisp models pull --hindi` downloads it at once.
+
 Words written wrong, counting a word as right in either script when it sounds the same:
 
-| | Whisper large-v3-turbo (2.6) | 2.7.0 | now |
-|---|---|---|---|
-| Six real conversations in Hindi and Hinglish, 15 minutes | 54.9% | 18.7% | 16.3% |
-| of those, the two far from the microphone | 68.1% | 18.0% | 11.9% |
-| A made-up meeting that mixes all three: 6 computer voices, with and without office talk | 39.8% | 5.8% | 3.3% |
-| the same, when English in Hindi letters counts as wrong | 41.4% | 28.2% | 7.5% |
+| | Whisper large-v3-turbo (2.6) | 2.7.0 | phrase by phrase | and Hindi by the second model |
+|---|---|---|---|---|
+| Six real conversations in Hindi and Hinglish, 15 minutes | 54.9% | 18.7% | 16.3% | 11.5% |
+| of those, the two far from the microphone | 68.1% | 18.0% | 11.9% | 8.1% |
+| A made-up meeting that mixes all three: 6 computer voices, with and without office talk | 39.8% | 5.8% | 2.1% | 3.0% |
+| the same, when English in Hindi letters counts as wrong | 41.4% | 28.2% | 5.5% | 6.3% |
 
 Most of the first step is Hindi that was taken for English and translated. Far from the microphone
 whisp also left out soft words when someone talked without a pause, because it took the softest
-talk for the sound of the room.
+talk for the sound of the room. The made-up meeting is 756 words, so the last two columns differ
+there by 7 words: a number written as a digit, a word split in two, and two short English
+sentences over office talk that were taken for Hindi, which the second model writes in Hindi
+letters. TheWhisper alone, told that everything is Hindi, gets 12.4% of the real conversations
+wrong, but writes every English sentence of the made-up meeting in Hindi letters.
 
 The recordings are from [indic-diarbench](https://huggingface.co/datasets/sarvamai/indic-diarbench)
 (CC BY 4.0). All of it was measured on a Linux computer with whisp's own code, except the 2.6
@@ -95,4 +108,5 @@ changes until you pick it in Settings.
 [`models/average.py`](../models/average.py) makes the file from the two originals and needs only
 numpy. The [Speech model workflow](../.github/workflows/speech-model.yml) names the exact files,
 checks them and the result, and publishes it, so you can see that the download is what this page
-says. The file is shared under CC BY 4.0, like TheWhisper.
+says. The same script and workflow make the model for Hindi (`average.py STOCK TUNED 1 OUT`: all
+of TheWhisper, stored as q5_0). Both files are shared under CC BY 4.0, like TheWhisper.
