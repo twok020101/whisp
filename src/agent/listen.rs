@@ -380,7 +380,8 @@ pub(super) mod tests {
         assert!(heard_s < 5.0, "acted on {:.1} s after the last word", heard_s - 2.5);
         let (words, _) = listen.end(&sound, Ended::Itself);
         let words_s = words.len() as f32 / RATE as f32;
-        assert!((1.8..3.0).contains(&words_s), "hardly more than the request is read: {words_s:.2} s");
+        // A voice the room had not heard before, as loud as it takes to be the asker's: a second of it gets in.
+        assert!((1.8..3.5).contains(&words_s), "little more than the request is read: {words_s:.2} s");
     }
 
     #[test]

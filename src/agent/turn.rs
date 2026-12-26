@@ -19,8 +19,14 @@ const MID_THOUGHT_S: f32 = 2.2;
 /// Words a finished request does not end on.
 const HANGING: &[&str] = &[
     "and", "then", "to", "the", "a", "an", "of", "for", "with", "in", "on", "at", "from", "about", "but", "or", "so", "that", "is", "my",
-    "um", "uh", "uhm", "hmm", "like", "also", "because", "if", "aur", "phir", "ki", "ko", "ka", "ke", "toh", "matlab", "और", "फिर",
+    "um", "uh", "uhm", "hmm", "like", "also", "because", "if", "say", "saying", "says", "called", "named", "titled", "can", "could",
+    "would", "will", "should", "you", "i", "we", "they", "he", "she", "are", "was", "were", "be", "by", "into", "as", "when", "where",
+    "what", "which", "who", "how", "than", "not", "just", "your", "his", "their", "our", "its", "every", "until", "before", "after",
+    "while", "aur", "phir", "ki", "ko", "ka", "ke", "mein", "se", "toh", "matlab", "और", "फिर", "कि", "को", "का", "के", "की", "में",
+    "से", "तो",
 ];
+/// "Turn it on", "let me in": after one of these, "on" and "in" end the thought.
+const BEFORE_THE_LAST: &[&str] = &["it", "them", "this", "that", "these", "those", "me", "us"];
 
 /// How long a silence ends the request, given what was heard up to the pause. `usual` is the
 /// user's own setting, used when the words say nothing either way and never exceeded for a
@@ -30,7 +36,8 @@ pub fn wait_after(heard: &str, usual: f32) -> f32 {
     let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
     let Some(last) = words.last() else { return usual };
     let trails_off = lower.ends_with("...") || lower.ends_with('…') || lower.ends_with(',') || lower.ends_with('-');
-    if trails_off || HANGING.contains(last) {
+    let whole = matches!(*last, "on" | "in") && words.len() >= 2 && BEFORE_THE_LAST.contains(&words[words.len() - 2]);
+    if trails_off || (HANGING.contains(last) && !whole) {
         return usual.max(MID_THOUGHT_S);
     }
     let finished = match instant::parse(heard) {
@@ -58,6 +65,17 @@ mod tests {
         assert_eq!(wait_after("Send a message to Asha saying that...", usual), MID_THOUGHT_S);
         assert_eq!(wait_after("Tell the team, um.", usual), MID_THOUGHT_S);
         assert_eq!(wait_after("Asha ko message karo aur", usual), MID_THOUGHT_S);
+        assert_eq!(wait_after("send Anita a message saying", usual), MID_THOUGHT_S);
+        assert_eq!(wait_after("Open the file called", usual), MID_THOUGHT_S);
+        assert_eq!(wait_after("Um, can you", usual), MID_THOUGHT_S);
+        for hindi in ["Client को mail लिखो कि", "Anita को", "कल की", "Slack में", "Anita से", "अगर ऐसा है तो"] {
+            assert_eq!(wait_after(hindi, usual), MID_THOUGHT_S, "{hindi}");
+        }
+        // "on" and "in" end a thought after "it" and the like.
+        assert_eq!(wait_after("Turn it on.", usual), AFTER_A_FEW_WORDS_S);
+        assert_eq!(wait_after("Okay, let me in", usual), AFTER_SENTENCE_S);
+        assert_eq!(wait_after("Turn on", usual), MID_THOUGHT_S);
+        assert_eq!(wait_after("Volume थोड़ा कम करो।", usual), AFTER_SENTENCE_S);
         // Nothing to go on.
         assert_eq!(wait_after("", usual), usual);
         assert_eq!(wait_after("Okay.", usual), usual);
