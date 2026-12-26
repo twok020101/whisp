@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
+use super::overhear::{Around, Overhear, Said};
 use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::models::ModelFile;
 use crate::stt::{self, Options, Transcriber};
@@ -132,6 +133,8 @@ impl Heads {
 pub struct Capture {
     buffer: SharedBuffer,
     on: Arc<AtomicBool>,
+    /// The start of the sentence with the name in it (16 kHz): a sample of the caller's voice.
+    pub name: Vec<f32>,
 }
 
 impl Capture {
@@ -248,9 +251,16 @@ fn someone_else(head: &[f32]) -> Option<f32> {
     }
 }
 
+/// Listens on the same microphone for a word to whisp without its name, while `on` (`overhear.rs`).
+pub struct Aside {
+    pub on: Box<dyn Fn() -> bool + Send>,
+    pub around: Arc<Around>,
+    pub said: Sender<Said>,
+}
+
 /// Starts listening for the wake word. While `busy` is set (whisp is already listening) nothing
 /// is checked. Each time the name is heard, a capture goes to `heard`.
-pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, heard: Sender<Capture>) -> Result<Listener> {
+pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, aside: Option<Aside>, heard: Sender<Capture>) -> Result<Listener> {
     let phrases = phrases.to_vec();
     let stop = Arc::new(AtomicBool::new(false));
     let mic = mic.to_owned();
@@ -277,6 +287,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
             let mut capture: Option<SharedBuffer> = None;
             let frame = (rate / 10) as usize;
             let mut pending: Vec<f32> = Vec::new();
+            let mut overhear = Overhear::new(rate);
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 let fresh = raw.drain();
@@ -302,17 +313,29 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     pending.extend_from_slice(&fresh);
                 }
                 let mut ready = Vec::new();
+                let aside = aside.as_ref().filter(|a| !busy.load(Ordering::Relaxed) && (a.on)());
+                if aside.is_none() {
+                    overhear.reset();
+                }
+                let mut said = None;
                 while pending.len() >= frame {
                     let f: Vec<f32> = pending.drain(..frame).collect();
                     ready.extend(heads.push(&f));
+                    if let Some(a) = aside {
+                        said = overhear.push(&f, &mut |sound| a.around.look(sound)).or(said);
+                    }
                 }
                 let mut called = None;
                 for h in ready {
                     if called.is_none() {
-                        called = check(&stt, &phrases, &h, rate);
+                        called = check(&stt, &phrases, &h, rate).map(|text| (text, h));
                     }
                 }
-                if let Some(text) = called {
+                // With the name in it, it goes the usual way.
+                if let (Some(a), Some(said), None) = (aside, said, &called) {
+                    let _ = a.said.send(said);
+                }
+                if let Some((text, name)) = called {
                     log::info!("wake word heard ({})", text.trim());
                     let buffer = SharedBuffer::new(rate);
                     // Whatever was said while the check ran is in `raw` still.
@@ -322,7 +345,8 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     capture = Some(buffer.clone());
                     heads.reset();
                     pending.clear();
-                    if heard.send(Capture { buffer, on: capturing.clone() }).is_err() {
+                    let name = audio::resample(&name, rate, WHISPER_RATE);
+                    if heard.send(Capture { buffer, on: capturing.clone(), name }).is_err() {
                         break;
                     }
                 }

@@ -11,8 +11,10 @@ use std::collections::VecDeque;
 use sonora::config::{EchoCanceller, EchoCanceller3Config, HighPassFilter};
 use sonora::{AudioProcessing, StreamConfig};
 
+use super::overhear::{Look, Said};
+use super::owner::Is;
 use crate::audio::{self, WHISPER_RATE};
-use crate::whose::{self, Who};
+use crate::whose;
 
 /// Frames a second: everything here goes in steps of 10 ms.
 const FPS: usize = 100;
@@ -25,6 +27,9 @@ const ABOVE_ROOM: f32 = 2.5;
 /// This many of the last `WINDOW` frames with sound is someone talking (about a sixth of a second).
 const TALKING: usize = 14;
 const WINDOW: usize = 30;
+/// Fewer will do when there is a voice to compare it with: the canceller takes some of a short
+/// word away with the echo.
+const MAYBE_TALKING: usize = 10;
 /// Until the canceller has heard whisp for this long it still lets some of it through, so only
 /// a voice known to be the user's counts.
 const LEARNING: usize = 5 * FPS;
@@ -35,6 +40,8 @@ const VOICED: f32 = 0.3;
 const VOICED_PEAK: f32 = 0.6;
 /// Kept from before the talking was noticed, so its first sound is not lost.
 const BEFORE: usize = 50;
+/// Quiet for longer than this (frames) parts one voice's words from what came before them.
+const GAP: usize = 15;
 /// Cleaned sound kept, in frames.
 const KEEP: usize = 8 * FPS;
 
@@ -51,18 +58,36 @@ const ALIKE: f32 = 0.15;
 /// The likeliest distances compared closely.
 const PLACES: usize = 12;
 
-/// Once silent, this much speech is enough to tell whose it is.
-const ENOUGH_S: f32 = 0.6;
-/// A word like "stop" or "wait" is shorter; it counts once it is over.
-const A_WORD_S: f32 = 0.2;
-const OVER_S: f32 = 0.45;
-/// Someone else, as far as can be told: after this long it is settled.
+/// How much of a voice is heard before each look at whose it is (seconds), and how much like the
+/// owner's it must be then for whisp to fall silent, when it isn't as loud as theirs was. A voice
+/// that is hushes it at the first look: half a second of a real voice often isn't much like
+/// itself yet, so from `SURE_S` on a look counts. Never more than four looks a second.
+const LOOKS: [(f32, f32); 6] = [(0.3, 0.45), (0.5, 0.3), (0.75, 0.35), (1.0, 0.4), (1.5, 0.4), (2.0, 0.4)];
 const SURE_S: f32 = 1.0;
+/// This much like the owner's, one look is enough to listen to it. Otherwise two must agree, or
+/// all of it was heard: whisp is silent by then, so nothing they say is lost.
+const PLAIN: f32 = 0.8;
+/// A voice that goes on longer is looked at this often, by its last moments: the owner may start
+/// talking while somebody else still does.
+const AGAIN_S: f32 = 1.0;
+const LAST_S: f32 = 1.5;
+/// Somebody nearer starts over somebody else: this much louder for `JUST` frames than the second
+/// before.
+const RISE: f32 = 2.0;
+const JUST: usize = 15;
+/// A word like "stop" or "wait" counts once it is over.
+const A_WORD_S: f32 = 0.2;
+/// On speakers the canceller takes most of it away with the echo. So little counts only when it
+/// is as loud as the owner was.
+const A_SCRAP_S: f32 = 0.1;
+const OVER_S: f32 = 0.45;
 /// The longest whisp stays silent to find out.
 const LONGEST_S: f32 = 2.0;
-/// After stopping for nothing, it must be the user's voice for this many frames before it stops
-/// again.
+/// After stopping for nothing, it talks on over the next voices for this many frames: only the
+/// owner's voice, or words meant for it, stop it again.
 const WARY: usize = 8 * FPS;
+/// Then, words are read at most this often (frames): each time costs the big model a pass.
+const REST: usize = 3 * FPS;
 
 /// What the microphone hears besides whisp.
 pub struct Ears {
@@ -228,11 +253,12 @@ impl Ears {
         (l[l.len() / 10] * ABOVE_ROOM).clamp(LEAST, 0.03)
     }
 
-    /// Whether someone is talking now, over whisp: how many frames ago they started.
-    pub fn talking(&self) -> Option<usize> {
+    /// Whether someone is talking now, over whisp, by `enough` frames of it: how many frames ago
+    /// they started.
+    fn talking(&self, enough: usize) -> Option<usize> {
         let bar = self.bar();
         let recent: Vec<bool> = self.levels.iter().rev().take(WINDOW).map(|l| *l > bar).collect();
-        if recent.iter().filter(|s| **s).count() < TALKING {
+        if recent.iter().filter(|s| **s).count() < enough {
             return None;
         }
         let voicing = whose::voicing(&crate::focus::high_passed(&self.last(WINDOW)));
@@ -240,8 +266,25 @@ impl Ears {
         if (voiced as f32) < VOICED * voicing.len() as f32 {
             return None;
         }
-        let began = recent.iter().rposition(|s| *s).map_or(WINDOW, |i| i + 1);
-        Some((began + BEFORE).min(self.levels.len()))
+        // Back to where it started: the last real gap before now.
+        let (mut began, mut gap) = (1, 0);
+        for (i, l) in self.levels.iter().rev().take(WINDOW + BEFORE).enumerate() {
+            if *l > bar {
+                (began, gap) = (i + 1, 0);
+            } else {
+                gap += 1;
+                if gap > GAP {
+                    break;
+                }
+            }
+        }
+        Some(began)
+    }
+
+    /// Whether it just got a good deal louder than it was over the last second.
+    fn rises(&self) -> bool {
+        let loud = |from: usize, n: usize| (self.levels.iter().rev().skip(from).take(n).map(|l| l * l).sum::<f32>() / n as f32).sqrt();
+        self.levels.len() >= FPS + JUST && loud(0, JUST) > RISE * loud(JUST, FPS)
     }
 
     /// Seconds of speech in the last `frames`, and seconds of quiet at their end.
@@ -250,6 +293,24 @@ impl Ears {
         let recent = self.levels.iter().rev().take(frames);
         let quiet = recent.clone().take_while(|l| **l <= bar).count();
         (recent.filter(|l| **l > bar).count() as f32 / FPS as f32, quiet as f32 / FPS as f32)
+    }
+}
+
+impl Ears {
+    /// What was said since `began` frames ago, with the moment before it so its first sound is
+    /// whole.
+    fn said(&self, began: usize, voice: Is) -> Said {
+        Said { sound: self.last(began + BEFORE), voice, over: self.speech(began).1 >= OVER_S }
+    }
+
+    /// The voice that began that long ago, by itself: its first two seconds, or its last moments
+    /// when it goes on for longer, without the quiet after it (which says nothing about whose it
+    /// is).
+    fn voice(&self, began: usize, quiet_s: f32) -> Vec<f32> {
+        let sound = self.last(began);
+        let sound = &sound[..sound.len().saturating_sub((quiet_s * WHISPER_RATE as f32) as usize)];
+        let whole = (LOOKS[LOOKS.len() - 1].0 + 0.25) * WHISPER_RATE as f32;
+        if sound.len() as f32 <= whole { sound.to_vec() } else { sound[sound.len() - (LAST_S * WHISPER_RATE as f32) as usize..].to_vec() }
     }
 }
 
@@ -301,75 +362,166 @@ fn surprises(mic: &[f32], played: &[f32]) -> (Vec<f32>, Vec<f32>) {
 pub enum Act {
     /// Carry on as before.
     Nothing,
-    /// Someone started talking: fall silent while finding out who.
+    /// Someone started talking, and it may be the owner: fall silent while finding out.
     Hold,
-    /// It is the user: keep quiet and listen. Holds what they have said so far (16 kHz).
-    Listen(Vec<f32>),
+    /// It is the owner, or the words are for whisp: keep quiet and listen.
+    Listen(Said),
+    /// The voice doesn't tell whose it is, so the words must. `Guard::answer` takes what came of
+    /// it; until then things go on as they are.
+    Read(Said),
     /// It was nothing, or someone else: go on talking.
     GoOn,
 }
 
+/// Compares some sound (16 kHz) with the owner's voice. None when it can't.
+pub type Whose<'a> = &'a mut dyn FnMut(&[f32]) -> Option<Look>;
+
 /// Decides, as sound comes in, when whisp falls silent and when it goes on.
+///
+/// Sound alone may hush it for `LONGEST_S` at most. Only the owner's voice, or words meant for
+/// whisp, get more than that.
 #[derive(Default)]
 pub struct Guard {
-    /// While silent: frames since then, and frames since the talking began.
-    held: Option<(usize, usize)>,
-    /// Frames for which only the user's own voice makes it stop.
+    voice: Option<Voice>,
+    /// Frames for which an unknown voice no longer hushes it.
     wary: usize,
+    /// Frames since words were last read.
+    rested: usize,
+    /// What came of reading them.
+    answer: Option<bool>,
+}
+
+/// A voice heard over whisp's.
+struct Voice {
+    /// Frames since it began.
+    began: usize,
+    /// Frames whisp has been silent for it.
+    held: Option<usize>,
+    looks: usize,
+    is: Is,
+    /// How many looks said it is the owner, once enough was heard to say.
+    agreed: usize,
+    /// All of it was looked at, now that it is over.
+    whole: bool,
+    /// Somebody else's: left alone until it ends.
+    left: bool,
+    /// It began while whisp's own voice still came through, so it may be that.
+    own: bool,
+    read: bool,
 }
 
 impl Guard {
-    /// After `ears` took in `frames` more frames. `who` says whose voice some sound is; None
-    /// when it can't tell (no voiceprint yet), which counts as the user.
-    pub fn step(&mut self, ears: &Ears, frames: usize, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Act {
+    /// The words given out with `Act::Read` are for whisp, or not.
+    pub fn answer(&mut self, for_whisp: bool) {
+        self.answer = Some(for_whisp);
+    }
+
+    /// The next answer: nobody is being listened to, but what made it wary still counts.
+    pub fn fresh(&mut self) {
+        (self.voice, self.answer) = (None, None);
+    }
+
+    /// After `ears` took in `frames` more frames. `who` is None when nobody knows the owner's
+    /// voice (or the voice model is missing).
+    pub fn step(&mut self, ears: &Ears, frames: usize, who: Option<Whose>) -> Act {
         self.wary = self.wary.saturating_sub(frames);
-        let Some((held, since)) = &mut self.held else {
-            let Some(since) = ears.talking() else { return Act::Nothing };
-            let sound = ears.last(since.max(FPS));
-            let unsure = if ears.learning() && !ears.alone() { who(&sound) != Some(Who::You) } else { self.wary > 0 && !matches!(who(&sound), None | Some(Who::You)) };
-            if unsure {
-                return Act::Nothing;
-            }
-            self.held = Some((0, since));
-            return Act::Hold;
-        };
-        *held += frames;
-        *since += frames;
-        let (held_s, since) = (*held as f32 / FPS as f32, *since);
-        match verdict(ears, since, held_s, who) {
-            None => Act::Nothing,
-            Some(true) => {
-                self.held = None;
-                Act::Listen(ears.last(since))
-            }
-            Some(false) => {
-                self.held = None;
-                self.wary = WARY;
-                Act::GoOn
-            }
+        self.rested = self.rested.saturating_add(frames);
+        let answer = self.answer.take();
+        if answer == Some(true) {
+            let (began, is) = self.voice.take().map_or((KEEP, Is::Unsure), |v| (v.began + frames, v.is));
+            return Act::Listen(ears.said(began, is));
         }
+        // whisp's own voice still comes through a little: that is no reason to stop.
+        let own = ears.learning() && !ears.alone();
+        // Somebody nearer starts talking over the one who is not the owner, or it was whisp
+        // itself so far: that is a new voice.
+        if self.voice.as_ref().is_some_and(|v| (v.own && !own) || (v.left && ears.rises())) {
+            self.voice = None;
+        }
+        let Some(v) = &mut self.voice else {
+            let Some(began) = ears.talking(if who.is_some() { MAYBE_TALKING } else { TALKING }) else { return Act::Nothing };
+            // With a voice to compare with, the first look comes in a moment and says more.
+            let hush = who.is_none() && !own && self.wary == 0;
+            self.voice = Some(Voice { began, held: hush.then_some(0), looks: 0, is: Is::Unsure, agreed: 0, whole: false, left: false, own, read: false });
+            return if hush { Act::Hold } else { Act::Nothing };
+        };
+        v.began += frames;
+        if let Some(held) = &mut v.held {
+            *held += frames;
+        }
+        let act = v.step(ears, who, answer, self.wary > 0, self.rested >= REST);
+        match act {
+            Act::Read(_) => self.rested = 0,
+            Act::GoOn => self.wary = WARY,
+            _ => {}
+        }
+        if matches!(act, Act::Listen(_)) || self.voice.as_ref().is_some_and(|v| v.over(ears) && v.held.is_none()) {
+            self.voice = None;
+        }
+        act
     }
 }
 
-/// Whether the talking that began `since` frames ago is the user's, `held_s` seconds after whisp
-/// fell silent. None: not enough heard yet.
-fn verdict(ears: &Ears, since: usize, held_s: f32, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Option<bool> {
-    let (speech_s, quiet_s) = ears.speech(since);
-    let over = quiet_s >= OVER_S;
-    if over && speech_s < A_WORD_S {
-        return Some(false);
+impl Voice {
+    fn over(&self, ears: &Ears) -> bool {
+        ears.speech(self.began).1 >= OVER_S
     }
-    if over || (speech_s >= ENOUGH_S && held_s >= 0.3) {
-        // Without the quiet after a lone word, which says nothing about the voice.
-        let sound = ears.last(since);
-        let sound = &sound[..sound.len().saturating_sub((quiet_s * WHISPER_RATE as f32) as usize)];
-        match who(sound) {
-            None | Some(Who::You) => return Some(true),
-            Some(_) if over || held_s >= SURE_S => return Some(false),
-            Some(_) => {}
+
+    fn step(&mut self, ears: &Ears, who: Option<Whose>, answer: Option<bool>, wary: bool, rested: bool) -> Act {
+        let (speech_s, quiet_s) = ears.speech(self.began);
+        let over = quiet_s >= OVER_S;
+        let heard_s = self.began as f32 / FPS as f32 - quiet_s;
+        let own = self.own;
+        if over && speech_s < if who.is_some() { A_SCRAP_S } else { A_WORD_S } {
+            return self.leave();
         }
+        // Whose is it?
+        let (due, enough) = LOOKS.get(self.looks).copied().unwrap_or_else(|| (LOOKS[LOOKS.len() - 1].0 + AGAIN_S * (self.looks + 1 - LOOKS.len()) as f32, 1.0));
+        if (heard_s >= due && !over) || (over && !self.whole) {
+            self.looks += 1;
+            self.whole = over;
+            let sound = ears.voice(self.began, quiet_s);
+            if let Some(look) = who.and_then(|who| who(&sound)) {
+                // A short word from close by may be the owner's all the same: the words will say.
+                self.is = if look.is == Is::Another && look.near && heard_s < SURE_S { Is::Unsure } else { look.is };
+                let settled = heard_s >= SURE_S || over;
+                if settled && look.is == Is::Them {
+                    self.agreed += 1;
+                    if over || look.like >= PLAIN || self.agreed > 1 {
+                        return Act::Listen(ears.said(self.began, look.is));
+                    }
+                }
+                self.left = settled && (self.is == Is::Another || (over && speech_s < A_WORD_S && !look.near));
+                if self.left {
+                    return self.leave();
+                }
+                // It may be the owner. While finding out nobody needs to talk over it.
+                let may_be = look.is == Is::Them || ((look.near || look.like >= enough) && !own);
+                if may_be && !wary && !over && self.held.is_none() {
+                    self.held = Some(0);
+                    return Act::Hold;
+                }
+            }
+        }
+        if answer == Some(false) {
+            return self.leave();
+        }
+        // The voice doesn't say, so the words must.
+        let may_read = !self.read && !self.left && !own && (self.held.is_some() || rested);
+        if may_read && (over || heard_s >= SURE_S) {
+            self.read = true;
+            return Act::Read(ears.said(self.began, self.is));
+        }
+        if self.held.is_some_and(|held| held as f32 >= LONGEST_S * FPS as f32) {
+            return self.leave();
+        }
+        Act::Nothing
     }
-    (held_s >= LONGEST_S).then_some(false)
+
+    /// whisp goes on talking, if it was silent for this voice.
+    fn leave(&mut self) -> Act {
+        if self.held.take().is_some() { Act::GoOn } else { Act::Nothing }
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +529,8 @@ pub(crate) mod tests {
     use super::*;
 
     const RATE: usize = WHISPER_RATE as usize;
+    /// Whisper takes this long to read a few words on a small Mac.
+    const READING_S: f32 = 0.6;
 
     /// Something like speech: syllables of a buzz whose pitch and colour change from one to the
     /// next, so that two voices don't look like echoes of each other.
@@ -417,18 +571,51 @@ pub(crate) mod tests {
         /// When whisp fell silent, and how long for when it went on.
         pub pauses: Vec<(f32, Option<f32>)>,
         /// When it was settled that the user is talking, and what they had said.
-        pub listened: Option<(f32, Vec<f32>)>,
+        pub listened: Option<(f32, Said)>,
+        /// How often the voice model was asked, and the words were read.
+        pub looks: usize,
+        pub read: usize,
     }
 
     /// whisp says `far` on a laptop's speakers (`echo` times as loud in the microphone, through
     /// a room that rings and a small speaker that distorts) while `near` is heard from `at`
     /// seconds on. It stops and goes on as it really would.
-    pub(crate) fn converse(far: &[f32], echo: f32, near: &[f32], at: f32, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Outcome {
-        answer(&mut Ears::new(RATE as u32, RATE as u32), 60, far, echo, near, at, who)
+    fn converse(far: &[f32], echo: f32, near: &[f32], at: f32, tell: Tell) -> Outcome {
+        answer(&mut Ears::new(RATE as u32, RATE as u32), &mut Guard::default(), 60, far, echo, near, at, tell)
     }
 
-    /// `converse` with ears that may have heard an answer before, and the echo `delay` ms behind.
-    pub(crate) fn answer(ears: &mut Ears, delay: usize, far: &[f32], echo: f32, near: &[f32], at: f32, who: &mut dyn FnMut(&[f32]) -> Option<Who>) -> Outcome {
+    fn answer(ears: &mut Ears, guard: &mut Guard, delay: usize, far: &[f32], echo: f32, near: &[f32], at: f32, tell: Tell) -> Outcome {
+        let mut look = |_: &[f32]| tell.look();
+        let who: Option<Whose> = if matches!(tell, Tell::Voice(..)) { Some(&mut look) } else { None };
+        in_a_room(ears, guard, delay, far, echo, near, at, who, &mut |_| tell.for_whisp())
+    }
+
+    /// What there is to tell people apart by: the owner's voice, if it is known, and the words.
+    #[derive(Clone, Copy)]
+    enum Tell {
+        /// Nobody's voice is known; `true`: the words are for whisp.
+        Words(bool),
+        /// Every look at the voice says this; and the words.
+        Voice(Is, bool),
+    }
+
+    impl Tell {
+        fn look(self) -> Option<Look> {
+            match self {
+                Tell::Words(_) => None,
+                Tell::Voice(Is::Them, _) => Some(Look { is: Is::Them, like: 0.9, near: false }),
+                Tell::Voice(Is::Unsure, _) => Some(Look { is: Is::Unsure, like: 0.5, near: false }),
+                Tell::Voice(Is::Another, _) => Some(Look { is: Is::Another, like: 0.1, near: false }),
+            }
+        }
+        fn for_whisp(self) -> bool {
+            matches!(self, Tell::Words(true) | Tell::Voice(_, true))
+        }
+    }
+
+    /// The same with ears that may have heard an answer before, and the echo `delay` ms behind.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn in_a_room(ears: &mut Ears, guard: &mut Guard, delay: usize, far: &[f32], echo: f32, near: &[f32], at: f32, mut who: Option<Whose>, for_whisp: &mut dyn FnMut(&Said) -> bool) -> Outcome {
         let delay = RATE * delay / 1_000;
         const RING: usize = 3_200;
         let mut seed = 7u32;
@@ -441,7 +628,8 @@ pub(crate) mod tests {
             let j = 80 + i * (RING - 80) / 150;
             (j, noise() * (-(j as f32) / 640.0).exp())
         }));
-        let mut guard = Guard::default();
+        guard.fresh();
+        let mut read_by: Option<(f32, bool)> = None;
         let mut out = Outcome::default();
         let mut sent: Vec<f32> = Vec::new();
         let (mut far, mut silent) = (far.iter().copied(), false);
@@ -467,8 +655,22 @@ pub(crate) mod tests {
                 continue;
             }
             let now = frame as f32 / FPS as f32;
-            match guard.step(ears, 3, who) {
+            if let Some((_, yes)) = read_by.take_if(|(by, _)| now >= *by) {
+                guard.answer(yes);
+            }
+            let looks = &mut out.looks;
+            let mut look = who.as_mut().map(|who| {
+                move |sound: &[f32]| {
+                    *looks += 1;
+                    who(sound)
+                }
+            });
+            match guard.step(ears, 3, look.as_mut().map(|l| l as Whose)) {
                 Act::Nothing => {}
+                Act::Read(said) => {
+                    out.read += 1;
+                    read_by = Some((now + READING_S, for_whisp(&said)));
+                }
                 Act::Hold => {
                     silent = true;
                     out.pauses.push((now, None));
@@ -488,29 +690,42 @@ pub(crate) mod tests {
         out
     }
 
+    /// Someone talks over it, as loud from the speakers as the user is.
+    fn talked_over(secs: f32, tell: Tell) -> Outcome {
+        converse(&whisp(), 0.2, &speech(secs, 0.05, 120.0, 5), 6.0, tell)
+    }
+
     #[test]
-    fn talking_over_it_stops_it_at_once() {
-        // As loud from the speakers as the user is.
-        let heard = converse(&whisp(), 0.2, &speech(4.0, 0.05, 120.0, 5), 6.0, &mut |_| None);
-        let (held, _) = heard.pauses.last().copied().expect("it stopped");
-        assert!((6.0..6.6).contains(&held), "stopped at {held}");
-        let (at, said) = heard.listened.expect("it listens");
-        assert!(at < 7.5, "settled at {at}");
-        assert!(said.len() as f32 / RATE as f32 >= at - 6.0, "their first word is kept");
+    fn the_owner_stops_it_at_once() {
+        for tell in [Tell::Voice(Is::Them, true), Tell::Words(true)] {
+            let heard = talked_over(4.0, tell);
+            let (at, said) = heard.listened.expect("it listens");
+            let silent = heard.pauses.last().map_or(at, |p| p.0);
+            assert!((6.0..6.7).contains(&silent), "stopped at {silent}");
+            assert!(at < 8.1, "settled at {at}");
+            assert!(said.sound.len() as f32 / RATE as f32 >= at - 6.0, "their first word is kept");
+        }
+    }
+
+    #[test]
+    fn a_known_voice_needs_no_reading() {
+        let heard = talked_over(4.0, Tell::Voice(Is::Them, true));
+        assert!(heard.listened.as_ref().is_some_and(|(at, said)| *at < 7.5 && said.voice == Is::Them), "{:?} {:?}", heard.pauses, heard.listened.map(|l| l.0));
+        assert_eq!(heard.read, 0);
     }
 
     #[test]
     fn its_own_voice_does_not_stop_it() {
-        let heard = converse(&whisp(), 0.2, &[], 0.0, &mut |_| None);
-        assert!(heard.pauses.is_empty(), "{:?}", heard.pauses);
+        let heard = converse(&whisp(), 0.2, &[], 0.0, Tell::Words(true));
+        assert!(heard.pauses.is_empty() && heard.listened.is_none(), "{:?}", heard.pauses);
     }
 
     #[test]
     fn the_next_answer_does_not_stop_it_either() {
         // The devices open afresh for each answer, a different distance apart.
-        let mut ears = Ears::new(RATE as u32, RATE as u32);
+        let (mut ears, mut guard) = (Ears::new(RATE as u32, RATE as u32), Guard::default());
         for (delay, pitch, seed) in [(60, 210.0, 3), (150, 190.0, 11), (40, 220.0, 17), (230, 200.0, 23)] {
-            let heard = answer(&mut ears, delay, &speech(8.0, 0.1, pitch, seed), 0.2, &[], 0.0, &mut |_| None);
+            let heard = answer(&mut ears, &mut guard, delay, &speech(8.0, 0.1, pitch, seed), 0.2, &[], 0.0, Tell::Words(true));
             assert!(heard.pauses.is_empty(), "{delay} ms: {:?}", heard.pauses);
             ears.fresh();
         }
@@ -530,20 +745,70 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn it_goes_on_after_a_colleague_or_a_knock() {
-        let far = whisp();
-        let heard = converse(&far, 0.2, &speech(4.0, 0.05, 120.0, 5), 6.0, &mut |_| Some(Who::Other));
-        assert!(heard.listened.is_none());
-        assert_eq!(heard.pauses.len(), 1, "stops once, not again and again: {:?}", heard.pauses);
-        assert!(heard.pauses[0].1.is_some_and(|s| s < 2.1), "goes on: {:?}", heard.pauses);
+    fn a_colleague_never_gets_in() {
+        // Another voice for sure: it doesn't even fall silent, however long they talk.
+        let heard = talked_over(4.0, Tell::Voice(Is::Another, true));
+        assert!(heard.listened.is_none() && heard.pauses.is_empty(), "{:?}", heard.pauses);
+        assert_eq!(heard.read, 0, "and their words are never read");
+    }
+
+    #[test]
+    fn a_first_likeness_only_hushes_it() {
+        // Half a second of a colleague can sound like the owner. A second of them doesn't.
+        let mut who = |sound: &[f32]| Some(if sound.len() < RATE { Look { is: Is::Them, like: 0.7, near: true } } else { Look { is: Is::Another, like: 0.1, near: true } });
+        let (mut ears, mut guard) = (Ears::new(RATE as u32, RATE as u32), Guard::default());
+        let heard = in_a_room(&mut ears, &mut guard, 60, &whisp(), 0.2, &speech(4.0, 0.05, 160.0, 9), 6.0, Some(&mut who), &mut |_| true);
+        assert!(heard.listened.is_none() && heard.read == 0);
+        assert!(heard.pauses.len() == 1 && heard.pauses[0].1.is_some_and(|s| s < 1.0), "{:?}", heard.pauses);
+    }
+
+    #[test]
+    fn when_nobody_can_tell_the_words_decide() {
+        for tell in [Tell::Words(false), Tell::Voice(Is::Unsure, false)] {
+            let heard = talked_over(4.0, tell);
+            assert!(heard.listened.is_none());
+            assert_eq!(heard.pauses.len(), 1, "stops once, not again and again: {:?}", heard.pauses);
+            assert!(heard.pauses[0].1.is_some_and(|s| s < 2.1), "goes on: {:?}", heard.pauses);
+        }
+    }
+
+    #[test]
+    fn it_goes_on_after_a_knock() {
         let knock: Vec<f32> = (0..800).map(|i| if i % 7 < 3 { 0.3 } else { -0.3 }).collect();
-        assert!(converse(&far, 0.2, &knock, 6.0, &mut |_| None).listened.is_none());
+        let heard = converse(&whisp(), 0.2, &knock, 6.0, Tell::Words(true));
+        assert!(heard.listened.is_none() && heard.read == 0);
     }
 
     #[test]
     fn one_word_is_enough() {
         // Headphones: none of whisp's voice in the microphone. "Stop."
-        let heard = converse(&whisp(), 0.0, &speech(0.45, 0.05, 120.0, 5), 4.0, &mut |_| None);
-        assert!(heard.listened.as_ref().is_some_and(|(at, _)| *at < 5.2), "{:?}", heard.pauses);
+        for (tell, by) in [(Tell::Voice(Is::Them, true), 5.1), (Tell::Voice(Is::Unsure, true), 5.8), (Tell::Words(true), 5.8)] {
+            let heard = converse(&whisp(), 0.0, &speech(0.45, 0.05, 120.0, 5), 4.0, tell);
+            assert!(heard.listened.as_ref().is_some_and(|(at, _)| *at < by), "{:?} {:?}", heard.pauses, heard.listened.map(|l| l.0));
+        }
+    }
+
+    #[test]
+    fn after_a_false_alarm_words_still_get_in() {
+        // Someone's talk hushes it for nothing; a moment later the user, whom nobody can tell
+        // from the voice, says "stop".
+        let mut near = speech(1.2, 0.05, 160.0, 9);
+        near.extend(vec![0.0; 3 * RATE]);
+        let (mut ears, mut guard) = (Ears::new(RATE as u32, RATE as u32), Guard::default());
+        let first = answer(&mut ears, &mut guard, 60, &whisp(), 0.0, &near, 2.0, Tell::Voice(Is::Unsure, false));
+        assert_eq!(first.pauses.len(), 1);
+        ears.fresh();
+        let mut stop = vec![0.0; RATE];
+        stop.extend(speech(0.45, 0.05, 120.0, 5));
+        guard.wary = WARY;
+        let then = answer(&mut ears, &mut guard, 60, &whisp(), 0.0, &stop, 0.0, Tell::Voice(Is::Unsure, true));
+        assert!(then.pauses.is_empty(), "talks on meanwhile: {:?}", then.pauses);
+        assert!(then.listened.is_some_and(|(at, _)| at < 2.9));
+    }
+
+    #[test]
+    fn the_voice_model_is_asked_four_times_a_second_at_most() {
+        let heard = talked_over(5.0, Tell::Voice(Is::Another, false));
+        assert!(heard.looks <= 20, "{} looks in 5 s", heard.looks);
     }
 }

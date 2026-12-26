@@ -138,6 +138,17 @@ impl MyVoice {
         self.with(|emb| crate::whose::now(samples, &mut |w| likeness_to(emb, prints, w)))
     }
 
+    /// Whether the voice model is there.
+    pub fn available(&self) -> bool {
+        Embedder::available(&self.models)
+    }
+
+    /// The voice in a stretch of sound (16 kHz), for comparing with another. None when it is
+    /// shorter than 0.3 s or the voice model is missing.
+    pub fn voice(&self, samples: &[f32]) -> Option<Vec<f32>> {
+        self.with(|emb| emb.embed(samples, 0.3)).flatten()
+    }
+
     /// Learns your voice from you reading aloud: `takes` are the same reading as each
     /// microphone heard it (16 kHz), the one you dictate with first. Replaces what was learnt
     /// from dictations, which may have picked up other people.

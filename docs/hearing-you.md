@@ -66,38 +66,69 @@ The slips are between voices that sound alike (same sex, age and language).
 ## Talking over whisp
 
 While whisp talks it listens on the Mac's own microphone, takes its own voice out of what it hears
-(WebRTC's echo canceller, `src/agent/ears.rs`), and falls silent as soon as someone talks. Then it
-finds out who: your voice, and it listens; anything else, and it goes on from where it stopped.
-Before it has learnt your voice, anyone can make it pause, except in the first five seconds on speakers and the
-first second of each later answer. What the words may do after that is a rule of its own
-(`src/agent/meant.rs`): "stop" always counts, "no, …" goes to the task as something that may not have been
-meant for it, and the rest of an office's talk changes nothing.
+(WebRTC's echo canceller, `src/agent/ears.rs`), and asks whose voice is left. It compares it with
+the voice that asked for what it is doing: the name you called it by, and the first three seconds
+of your request (`src/agent/owner.rs`). You need not teach it anything for this. A voiceprint is
+used as well when "Only my voice" is on.
 
-In the seconds after an answer the same rule holds: your voice gets in with anything, one whisp can't tell
-only with a correction ("no, I meant tomorrow") or, when whisp had asked something, a short answer. The
-model hears that it may not have been meant for it, and says nothing when it wasn't. Other talk closes
-the ear without a word.
+| The voice over whisp's | What whisp does |
+| --- | --- |
+| Yours | Falls silent, mostly within half a second, is sure after one to one and a half, and listens. |
+| Can't tell | Falls silent if the voice is as loud as you were, or somewhat like yours, for two seconds at most. Meanwhile it reads the words: "stop", a correction or its name get in. After anything else it goes on where it was. |
+| Someone else's | Talks on. If it fell silent for them at first, it goes on after a second or so. |
+| Any, when it knows nobody's (or the voice model is missing) | Falls silent, two seconds at most, and goes by the words. |
+
+After it fell silent for nothing it talks on over the next voices for eight seconds. Your own voice,
+and words meant for it, still get in.
+
+The key and the name get in at once. The rest of the answer is kept, not dropped: if nothing comes
+of it (a slipped key, a name nobody said) whisp goes on from the same place.
+
+What the words may do is a rule of its own (`src/agent/meant.rs`): "stop" always counts, "no, …" goes to
+the running task with its next step, and the rest of an office's talk changes nothing. In the seconds after
+an answer the same rule holds: your voice gets in with anything, one whisp can't tell only with a
+correction ("no, I meant tomorrow") or, when whisp had asked something, a short answer. The model hears
+that it may not have been meant for it, and says nothing when it wasn't.
 
 The speaker and the microphone open afresh for each answer, a different few hundredths of a second
-apart, so it first finds where its own voice is in the microphone. A scrap under a second that is
-hardly like your voice counts only when it says stop, wait or whisp's name.
+apart, so it first finds where its own voice is in the microphone.
 
-Measured in a simulated room (an echoing speaker that distorts a little), five public voices as
-whisp, four as you, 16 pairs. "Goes quiet" is the median time after your first sound.
+Measured in a simulated room (an echoing speaker that distorts a little) with twelve people reading
+aloud (VCTK), none of whom the limits were chosen on. One of them asks for something. Then a
+colleague talks for 8 seconds over whisp's voice, 3, 8 or 13 dB quieter, or the one who asked says a
+few words.
 
-| whisp in the microphone | Goes quiet | Sure it is you | Missed | Stopped by itself |
-| --- | --- | --- | --- | --- |
-| Not at all (headphones) | 0.13 s | 0.6 s | 0 of 16 | never |
-| About as loud as you | 0.16 s | 0.6 s | 0 of 16 | never |
-| Louder than you (about 8 dB) | 0.19 s | 0.6 s | 0 of 16 | never |
-| Far louder (about 18 dB) | 0.7 s | 0.7 s | 4 of 16 | never |
+| | On the Mac's speakers | On headphones |
+| --- | --- | --- |
+| The colleague is listened to | 0, 0, 0 of 12 | 1, 1, 0 of 12 |
+| It falls silent for them | 1.0, 0.5, 0.2 times, for about a second | 1.0, 0.8, 0.8 times, for under a second |
+| Your 1.2 s of words get in | 19 of 24 | 23 of 24 |
+| Your 0.6 s of words get in | 9 of 24 | 13 of 24 |
 
-Over three answers in a row, up to 8 dB louder than you, it never stopped by itself.
-Far louder, it did 6 times in 44 runs, and once took its own voice for yours.
+Their words were taken as ordinary talk here, and yours as "stop". Before this, without a voiceprint,
+all of these colleagues but one were listened to. A colleague close by who says "stop it" can still
+get in: with synthetic voices, a third of whose lines were like that, 8 of 56 did. Very short words of
+yours still get lost: on speakers the canceller takes them away with the echo. The key always works.
 
 The first try on a MacBook Air's own speakers and microphone: talking over it worked, but it paused
 for nothing five times in two minutes, before it looked for its own voice at each answer. Not tried
 there since.
+
+## While it works in silence
+
+While a task runs, "stop", "ruko" or "no, the other file" count without the name
+(`src/agent/overhear.rs`), on the wake word's microphone, which is open anyway. Level and pitch
+find somebody speaking near the Mac, the voice model says after 0.8 s, or at the end of a shorter
+word, whether it is the one who asked, and only then are the words read, once, half a second after
+they end. Talk of more than four seconds is a conversation, not a word to whisp. A voice it can't tell may
+stop the work, but not change it.
+
+In office noise, with the same twelve people: 35 of 36 sentences of 1.2 s from the one who asked were
+read, and 20 of 36 of 0.6 s. Colleagues who talk without a pause cost 4.0, 0.8 and 0 readings a minute
+(3, 8 and 13 dB quieter), and a look by the voice model about every second and a half.
+
+It is off while whisp talks (the ears above do it then), while it records or waits for a yes or no,
+during a call, when nobody's voice is known, and with the wake word switched off.
 
 ## Not measured yet
 

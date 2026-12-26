@@ -23,8 +23,9 @@ pub mod instant;
 pub mod mcp;
 pub mod meant;
 pub mod meanwhile;
-pub mod owner;
 pub mod memory;
+pub mod overhear;
+pub mod owner;
 pub mod policy;
 pub mod projects;
 pub mod question;
@@ -61,6 +62,7 @@ use brain::{Brain, BedrockModel, Conversation};
 use claude_code::{ClaudeCode, NotSignedIn};
 use meant::{Answer, Doing, How, Meant, Now};
 use memory::Memory;
+use overhear::{Around, Said};
 use owner::Is;
 use policy::{Mode, Policy};
 use question::{Question, Reply};
@@ -639,7 +641,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
     let busy = Arc::new(AtomicBool::new(false));
     wake::SHOW_CHECKS.store(true, Ordering::Relaxed);
     let checker = wake::checker(&cfg.models.dir, 0);
-    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
+    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, None, heard_tx)?;
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
     let end = Instant::now() + Duration::from_secs(SECS);
     let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
@@ -1167,6 +1169,8 @@ enum Event {
     Heard(Words),
     /// The user started talking while whisp spoke: what they said so far, and the microphone.
     CutIn(cutin::CutIn),
+    /// Said while whisp works in silence, without calling it, and for it by the words.
+    Overheard(String, Is),
     /// Switch the agent off.
     Stop,
     /// The wake word is ready (its model was just downloaded).
@@ -1325,6 +1329,14 @@ impl Source {
         match self {
             Source::CutIn(c) => c.from,
             _ => 0,
+        }
+    }
+
+    /// Whose voice it is, as far as that is known already.
+    fn voice(&self) -> Is {
+        match self {
+            Source::CutIn(c) => c.voice,
+            _ => Is::Unsure,
         }
     }
 
@@ -1497,8 +1509,6 @@ struct Pausing {
 
 /// "Carry on" brings back what was stopped for this long.
 const STOPPED_KEPT: Duration = Duration::from_secs(600);
-/// What may have been "stop" counts when it is said again within this.
-const AGAIN: Duration = Duration::from_secs(6);
 /// How long whisp holds still for the rest: after "wait", after a lone "no", after what may
 /// have been "stop".
 const WAIT: Duration = Duration::from_secs(10);
@@ -1578,9 +1588,14 @@ struct Session {
     asking: Arc<AtomicBool>,
     others: Arc<Others>,
     pausing: Option<Pausing>,
-    /// When something was last said that counts if it is said again.
-    doubted: Option<(Instant, String)>,
     stopped: Option<Stopped>,
+    /// Whose request it is, and whether a word may come unasked: what its listeners go by.
+    around: Arc<Around>,
+}
+
+/// The user's voice as learnt over days, when they asked whisp to go by it.
+fn prints(cfg: &Config) -> Option<Vec<Vec<f32>>> {
+    cfg.dictation.only_my_voice.then(crate::myvoice::trusted_prints).flatten()
 }
 
 /// Starts the voice agent on its own threads.
@@ -1624,11 +1639,14 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
             }
         })?;
     }
+    let around = Arc::new(Around::default());
+    let read = unasked(&cfg, &stt, &around);
+    let aside = Aside { around: around.clone(), speaker: speaker.clone(), asking: asking.clone(), read: read.clone() };
     let busy = Arc::new(AtomicBool::new(false));
     let wake = if !cfg.agent.wake_word {
         None
     } else if wake::installed(&cfg.models.dir) {
-        start_wake(&cfg, busy.clone(), tx.clone())
+        start_wake(&cfg, busy.clone(), aside, tx.clone())
     } else {
         // The first time: fetch the small model in the background, then start listening.
         let (cfg, busy, tx) = (cfg.clone(), busy.clone(), tx.clone());
@@ -1636,7 +1654,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
             log::info!("agent: downloading the wake word's model");
             match rt.block_on(crate::models::fetch_quietly(&cfg.models, &wake::model_file())) {
                 Ok(()) => {
-                    if let Some(listener) = start_wake(&cfg, busy, tx.clone()) {
+                    if let Some(listener) = start_wake(&cfg, busy, aside, tx.clone()) {
                         let _ = tx.send(Event::WakeOn(listener));
                     }
                 }
@@ -1648,8 +1666,9 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     std::thread::Builder::new().name("whisp-automation".into()).spawn(ask_automation_once)?;
     let cut_in_stop = Arc::new(AtomicBool::new(false));
     if cfg.agent.speak {
-        let (speaker, mic, only_me, asking, stop, tx) = (speaker.clone(), cfg.agent.wake_mic.clone(), cfg.dictation.only_my_voice, asking.clone(), cut_in_stop.clone(), tx.clone());
-        std::thread::Builder::new().name("whisp-agent-cut-in".into()).spawn(move || cutin::watch(&speaker, &mic, only_me, &asking, &stop, &tx))?;
+        let (speaker, mic, stop, tx) = (speaker.clone(), cfg.agent.wake_mic.clone(), cut_in_stop.clone(), tx.clone());
+        let (around, asking) = (around.clone(), asking.clone());
+        std::thread::Builder::new().name("whisp-agent-cut-in".into()).spawn(move || cutin::watch(&speaker, &mic, &around, &read, &asking, &stop, &tx))?;
     }
     // Rescan the apps in the background once a day, so new installs are known.
     {
@@ -1696,17 +1715,60 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         asking,
         others,
         pausing: None,
-        doubted: None,
         stopped: None,
+        around,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
     Ok(Handle { tx })
 }
 
-fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, tx: Sender<Event>) -> Option<wake::Listener> {
+/// Reads words nobody called whisp for, and keeps those that are for it (`meant.rs`). No names
+/// are hinted at: in half a second of office sound Whisper would hear them everywhere.
+fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> overhear::Reader {
+    let (cfg, stt, around) = (cfg.clone(), stt.clone(), around.clone());
+    Arc::new(move |said| {
+        let started = Instant::now();
+        let opts = Options { language: &cfg.dictation.language, words: &[], i_use: false, vad: false };
+        let pieces = stt.transcribe(&said.sound, &opts).map_err(|e| log::warn!("agent: could not read what was said: {e:#}")).ok()?;
+        let text = without_noise(stt::join_text(&pieces).trim());
+        let counts = around.for_whisp(&text, said.voice, &cfg.agent.wake_words);
+        log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" });
+        counts.then_some(text)
+    })
+}
+
+/// What it takes to hear the user's "stop" while whisp works in silence.
+#[derive(Clone)]
+struct Aside {
+    around: Arc<Around>,
+    speaker: Arc<Speaker>,
+    asking: Arc<AtomicBool>,
+    read: overhear::Reader,
+}
+
+impl Aside {
+    /// Listens on the wake word's microphone; words for whisp come as `Event::Overheard`.
+    fn listener(self, tx: Sender<Event>) -> wake::Aside {
+        let (said_tx, said_rx) = mpsc::channel::<Said>();
+        let read = self.read;
+        std::thread::spawn(move || {
+            for said in said_rx {
+                if let Some(text) = read(&said) {
+                    if tx.send(Event::Overheard(text, said.voice)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let (around, speaker, asking) = (self.around.clone(), self.speaker, self.asking);
+        wake::Aside { on: Box::new(move || around.at_work.load(Ordering::Relaxed) && around.knows() && !speaker.speaking() && !asking.load(Ordering::Relaxed)), around: self.around, said: said_tx }
+    }
+}
+
+fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, aside: Aside, tx: Sender<Event>) -> Option<wake::Listener> {
     let (heard_tx, heard_rx) = mpsc::channel();
     let checker = wake::checker(&cfg.models.dir, cfg.models.unload_after_minutes);
-    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx) {
+    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, Some(aside.listener(tx.clone())), heard_tx) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 for capture in heard_rx {
@@ -1731,10 +1793,13 @@ impl Session {
             match event {
                 Event::Key(k) => self.on_key(k),
                 Event::Escape => self.on_escape(),
-                Event::Wake(capture) => {
+                Event::Wake(mut capture) => {
                     // whisp saying the word itself is not the user calling it.
                     let own_voice = self.speaker.speaking() && sounds_like_wake_word(&self.speaker.saying());
                     if self.recording.is_none() && !own_voice {
+                        // Whoever says the name is the one to listen to from here on.
+                        let (around, cfg, name) = (self.around.clone(), self.cfg.clone(), std::mem::take(&mut capture.name));
+                        std::thread::spawn(move || around.asks(&name, prints(&cfg)));
                         self.take_floor();
                         self.start_recording(Kind::Wake, Some(capture));
                     }
@@ -1743,12 +1808,18 @@ impl Session {
                     if self.recording.is_none() && self.speaker.speaking() {
                         log::info!("agent: you started talking, so it stopped");
                         // Held, not stopped: words that aren't for it let it go on.
+                        self.around.unasked();
                         self.cut_off = Some(self.speaker.saying());
                         self.speaker.hold(Hold::Listening);
-                        self.start_from(Kind::CutIn, Source::CutIn(cut));
+                        match cut.words {
+                            // A lone "stop": all of it is known already.
+                            Some(words) => self.on_heard(Words { kind: Kind::CutIn, text: Some(words), whose: cut.voice, stops: self.stops }),
+                            None => self.start_from(Kind::CutIn, Source::CutIn(cut)),
+                        }
                     }
                     self.speaker.release(Hold::Checking);
                 }
+                Event::Overheard(text, voice) => self.overheard(text, voice),
                 Event::Heard(words) => {
                     self.hearing = self.hearing.saturating_sub(1);
                     // Stopped while it was being transcribed: they are done, whatever it said.
@@ -1811,7 +1882,26 @@ impl Session {
                 self.give_floor_back();
             }
             self.busy.store(busy, Ordering::Relaxed);
+            // In a call everything said is for the others there: only the name and the key count.
+            self.around.at_work.store(self.working.is_some() && self.hearing == 0 && self.call == Call::None, Ordering::Relaxed);
         }
+    }
+
+    /// Words for whisp that nobody called it for, while it works in silence.
+    fn overheard(&mut self, text: String, voice: Is) {
+        // The work may have ended while they were read, or the user pressed the key.
+        if self.working.is_none() || self.recording.is_some() || self.hearing > 0 {
+            return;
+        }
+        // A voice it can't tell may stop the work, no more: a change must be theirs.
+        let now = Now { doing: Doing::Working, how: How::Unasked(voice), again: false, more: false };
+        if voice == Is::Unsure && matches!(meant::meant(&text, now), Meant::Change { .. }) {
+            log::info!("agent: \"{text}\" may be a change, but not surely yours");
+            return;
+        }
+        log::info!("agent: \"{text}\" while it worked ({voice:?})");
+        self.around.unasked();
+        self.on_heard(Words { kind: Kind::CutIn, text: Some(text), whose: voice, stops: self.stops });
     }
 
     /// The user is about to speak (the key, the wake word): whisp falls silent in the middle of
@@ -1949,7 +2039,6 @@ impl Session {
             s.queue = queue;
         }
         self.stops += 1;
-        self.doubted = None;
         // Nobody's turn any more: a request still waiting for the brain sees it and never starts.
         self.current.store(0, Ordering::SeqCst);
         if let Some(w) = &self.working {
@@ -2084,7 +2173,7 @@ impl Session {
             return;
         }
         let doing = self.doing(kind);
-        let again = self.doubted.as_ref().is_some_and(|(at, before)| at.elapsed() < AGAIN && meant::repeats(&text, before));
+        let again = self.around.again(&text);
         let meant = meant::meant(&text, Now { doing, how, again, more: kind == Kind::More });
         log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}");
         let ends_it = matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. });
@@ -2093,14 +2182,17 @@ impl Session {
             return;
         }
         match meant {
-            Meant::Nothing => self.nothing_meant(kind),
+            Meant::Nothing => {
+                self.around.doubt(&text);
+                self.nothing_meant(kind);
+            }
             Meant::NeedsName => {
                 self.nothing_meant(kind);
                 let how = self.call_it("");
                 self.aside(&format!("For me? Then {how} first"), Duration::from_millis(2_500));
             }
             Meant::Perhaps => {
-                self.doubted = Some((Instant::now(), text.clone()));
+                self.around.doubt(&text);
                 self.pause(PERHAPS, false);
                 self.go_on();
                 self.aside(&format!("Heard \"{text}\". Say it again to stop, or press Esc"), PERHAPS);
@@ -2317,7 +2409,7 @@ impl Session {
             Kind::More => self.pausing.as_ref().map(|p| p.until.saturating_duration_since(Instant::now()).as_secs_f32()),
             _ => None,
         };
-        let whose = Arc::new(Mutex::new(Is::Unsure));
+        let whose = Arc::new(Mutex::new(source.voice()));
         {
             let (buffer, start, stop, free, tx) = (
                 source.buffer(),
@@ -2371,7 +2463,7 @@ impl Session {
         if self.working.is_none() && overlay_on() {
             overlay::show(&overlay::State { phase: overlay::Phase::Transcribing, title: "whisp".into(), ..Default::default() });
         }
-        let (cfg, stt, tx, stops) = (self.cfg.clone(), self.stt.clone(), self.tx.clone(), self.stops);
+        let (cfg, stt, tx, stops, around) = (self.cfg.clone(), self.stt.clone(), self.tx.clone(), self.stops, self.around.clone());
         let hearing = std::thread::Builder::new()
             .name("whisp-agent-hear".into())
             .spawn(move || {
@@ -2399,6 +2491,13 @@ impl Session {
                     }
                 };
                 let text = if kind == Kind::Wake { wake_request(&cfg, &stt, &audio, &heard) } else { Some(heard) };
+                // The key: the one who pressed it speaks first. The name is a sample already, and a
+                // short one: the request makes it a better one.
+                match kind {
+                    Kind::Key | Kind::App => around.asks(&audio, prints(&cfg)),
+                    Kind::Wake => around.more(&audio),
+                    _ => {}
+                }
                 let _ = tx.send(Event::Heard(Words { kind, text, whose, stops }));
             });
         if hearing.is_ok() {
@@ -2433,9 +2532,9 @@ impl Session {
             self.remember();
             self.speaker.stop();
         }
+        self.around.taken_up();
         self.last_active = Instant::now();
         self.fresh = false;
-        self.doubted = None;
         let id = self.next_id();
         // Before the old one's cancel: it must find itself replaced, not stopped.
         self.current.store(id, Ordering::SeqCst);
@@ -3203,8 +3302,8 @@ mod tests {
             asking,
             others,
             pausing: None,
-            doubted: None,
             stopped: None,
+            around: Arc::default(),
         };
         (session, rx)
     }
@@ -3352,7 +3451,7 @@ mod tests {
         for whose in [Is::Another, Is::Unsure] {
             for said in meant::testing::lines(meant::testing::OFFICE_TALK) {
                 // The same again is the one thing that would count.
-                d.s.doubted.take_if(|(_, before)| meant::repeats(said, before));
+                d.s.around.doubt("");
                 d.hears(Kind::CutIn, said, whose);
                 if d.s.pausing.is_some() {
                     d.time_passes();
@@ -3657,6 +3756,23 @@ mod tests {
     }
 
     #[test]
+    fn the_key_or_a_name_nobody_said_loses_nothing_of_the_answer() {
+        let (mut s, _rx, _asked) = silent_session("floor");
+        // Held, so that nothing is said aloud here.
+        s.speaker.hold(Hold::Checking);
+        s.speaker.say("You have two mails.");
+        s.take_floor();
+        assert!(s.speaker.held(Hold::Listening) && s.speaker.speaking(), "silent, but not done");
+        s.give_floor_back();
+        assert!(!s.speaker.held(Hold::Listening) && s.speaker.speaking(), "it goes on");
+        // New words really take its place.
+        s.take_floor();
+        s.begin(request("open Ghostty"));
+        assert!(!s.speaker.held(Hold::Listening) && !s.speaker.speaking());
+        s.on_escape();
+    }
+
+    #[test]
     fn stop_reaches_a_request_still_waiting_for_the_brain() {
         let (mut s, rx, asked) = silent_session("stop-waiting");
         let core = s.core.clone();
@@ -3866,7 +3982,7 @@ mod tests {
         // The office goes on while it asks, and after.
         for said in meant::testing::lines(meant::testing::OFFICE_TALK).into_iter().chain(["Yes.", "Delete it."]) {
             for whose in [Is::Another, Is::Unsure] {
-                d.s.doubted.take_if(|(_, before)| meant::repeats(said, before));
+                d.s.around.doubt("");
                 d.hears(Kind::CutIn, said, whose);
                 d.s.end_pause();
             }
