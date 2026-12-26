@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::owner::{likeness, Print, NOT_THEM};
 use crate::voices::{normalized, write_whole, Voice, Voices};
 
-/// Two samples at least this alike (`owner::likeness`) are one person's. Of 104 people in
+/// Two samples at least this alike (`owner::likeness`) are one person's. Of 58 people in
 /// simulated offices, 1 pair of samples in 5 from the same person fell under it, and 1 in 200
 /// from two people reached it.
 const AGREE: f32 = 0.70;
