@@ -6,13 +6,13 @@ import SwiftUI
 final class FloatingPanel: NSPanel {
     /// Called when a drag ends.
     var onDragged: (() -> Void)?
-    private let movable: Bool
+    private let draggable: Bool
     /// Where the mouse and the panel were when the button went down, and whether it is a drag yet.
     private var drag: (mouse: NSPoint, origin: NSPoint, moved: Bool)?
     var dragging: Bool { drag?.moved == true }
 
-    init<V: View>(_ view: V, movable: Bool) {
-        self.movable = movable
+    init<V: View>(_ view: V, draggable: Bool) {
+        self.draggable = draggable
         super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: 60),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         isFloatingPanel = true
@@ -31,10 +31,11 @@ final class FloatingPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
-    /// Drags the panel from anywhere on it, buttons included. SwiftUI's views take the mouse, so
-    /// AppKit's own dragging by the background never starts here.
+    /// Drags the panel from anywhere on it, buttons included. AppKit's dragging by the background
+    /// counts SwiftUI's buttons as background, and says nothing until the drag is over, so an
+    /// update in the middle of one would put the panel back.
     override func sendEvent(_ event: NSEvent) {
-        guard movable else { return super.sendEvent(event) }
+        guard draggable else { return super.sendEvent(event) }
         switch event.type {
         case .leftMouseDown:
             drag = (NSEvent.mouseLocation, frame.origin, false)
@@ -64,8 +65,8 @@ final class FloatingPanel: NSPanel {
     }
 }
 
-/// The panels never become the key window, and AppKit keeps the first click on such a window from
-/// its views unless they ask for it, so without this no button on them works.
+/// The panels never become the key window, and AppKit may keep the first click on such a window
+/// from its views unless they ask for it.
 private final class PanelHost<V: View>: NSHostingView<V> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
@@ -83,7 +84,7 @@ final class Panels {
     func update(_ m: AppModel) {
         let showPill = m.overlay.phase != "hidden" && m.overlay.phase != "meeting"
         if showPill {
-            if pill == nil { pill = FloatingPanel(PillView().environmentObject(m), movable: false) }
+            if pill == nil { pill = FloatingPanel(PillView().environmentObject(m), draggable: false) }
             place(pill!, bottom: 64)
             pill!.orderFrontRegardless()
         } else {
@@ -94,7 +95,7 @@ final class Panels {
         if m.captions != nil && closedAt == nil {
             if captions == nil {
                 let p = FloatingPanel(CaptionsView(onResize: { [weak self] in self?.placeCaptions() },
-                                                   onClose: { [weak self] in self?.closeCaptions(m) }).environmentObject(m), movable: true)
+                                                   onClose: { [weak self] in self?.closeCaptions(m) }).environmentObject(m), draggable: true)
                 p.onDragged = { [weak self] in self?.captionsDragged() }
                 captions = p
             }
