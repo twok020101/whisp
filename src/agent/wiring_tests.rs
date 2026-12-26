@@ -200,7 +200,9 @@ fn a_microphone_that_gives_nothing_more_ends_the_recording() {
 #[test]
 fn its_own_answer_is_not_the_room_the_key_is_pressed_in() {
     let mut before = room(12.0);
-    talk(&mut before, 800.0, -18.0, 0.0, 7.6);
+    for from in [0.0, 2.0, 4.0, 6.0] {
+        talk(&mut before, ANA, -18.0, from, from + 1.6); // whisp's voice is nobody's here
+    }
     let heard = |room: Vec<f32>| {
         let mut o = Office::new("own-voice", |_| ("open the report", 0.9));
         *o.s.around.room.lock().unwrap() = room;

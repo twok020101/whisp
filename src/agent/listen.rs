@@ -200,7 +200,7 @@ impl Listen {
         let Some((_, text)) = self.last.take_if(|(read, text)| same(read) && (self.request)(text).is_some_and(|asked| asked.is_empty())) else {
             return false;
         };
-        self.last = Some((vec![], text)).filter(|_| !self.begin.lead.is_empty());
+        self.last = (!self.begin.lead.is_empty()).then(|| (vec![], text));
         self.anew = of.last().map_or(self.sound.len(), |r| r.end.min(self.sound.len()));
         self.floor = None;
         for piece in self.sound.split_off(self.anew).chunks(PIECE) {
@@ -273,7 +273,7 @@ impl Listen {
         }
         // Held to go on with a request that was open already: before that, others may have talked.
         if ended == Ended::Held {
-            of = of.into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain([since..self.sound.len()]).collect();
+            of = of.into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain(std::iter::once(since..self.sound.len())).collect();
             return (self.sound_of(&of), None);
         }
         let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
