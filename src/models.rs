@@ -30,7 +30,7 @@ const SPEECH_MODEL_SHA256: &str = "839d87a8b9a60795f6ffeb06f778e30c626dd6665556e
 
 /// The same for the model that hears the Hindi in a meeting (TheWhisper, made smaller).
 const HINDI_MODEL_URL: &str = "https://github.com/twok020101/whisp/releases/download/hindi-model-1/ggml-large-v3-turbo-thewhisper-q5_0.bin";
-const HINDI_MODEL_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const HINDI_MODEL_SHA256: &str = "dde6a0548179a15e2af15e129456fec89b070a0934f6a2e997e464057c877ad4";
 
 fn whisper_file(name: &str) -> ModelFile {
     // The two whisp publishes itself, and anything else from whisper.cpp's own collection.
