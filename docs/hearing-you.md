@@ -24,6 +24,10 @@ default one, such as AirPods, and the Mac's own). It keeps a voiceprint per micr
 of numbers, never sound. `whisp agent status` shows whether it has one. Settings can forget it.
 
 Without this, whisp still learns your voice slowly from dictation and falls back to loudness.
+Each dictation counts once, and the voice most of them share, on more than one occasion, is taken
+for yours: someone who borrows your Mac for a minute is outvoted. A voice learnt by a whisp before
+this rule is checked the same way against your next dictations, and dropped if it was somebody
+else's.
 
 ## How each moment is sorted
 

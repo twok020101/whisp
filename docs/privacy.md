@@ -60,7 +60,7 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | Meeting notes and transcripts | `[meeting] notes_dir` (Markdown files) |
 | What `whisp sync` last saw | `sync-state.json` in `~/Library/Application Support/whisp` |
 | Settings and your dictionary | `~/.config/whisp/config.toml` |
-| Voiceprints (numbers, never audio) | `voices.json` in `~/Library/Application Support/whisp` |
+| Voiceprints (numbers, never audio) | `voices.json`, and your own in `my-voice.json`, in `~/Library/Application Support/whisp` |
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
 | The names of your apps and command-line tools, so whisp hears them right. They go to your organization's cleanup model with your dictionary, as spellings; `mac_words = false` stops that | `agent/app-map.json`, same folder |
 | What the agent was taught | `agent-memory.json`, same folder |

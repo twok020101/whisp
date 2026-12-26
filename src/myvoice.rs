@@ -14,15 +14,15 @@ use crate::audio::WHISPER_RATE;
 use crate::config::Models;
 use crate::diarize::Embedder;
 use crate::focus::{self, Focus, FRAME};
-use crate::samples::{self, How, Sample, Samples};
-use crate::voices::{cosine, Voice, Voices};
+use crate::samples::{self, How, Known, Sample, Samples, State};
+use crate::voices::{cosine, Voices};
 use crate::whose::{self, WINDOW};
 
 /// A stretch scoring below this against your voiceprint is someone else (CAM++ embeddings).
 pub const NOT_YOU: f32 = 0.30;
 /// A stretch scoring at least this is surely you.
 const SURELY_YOU: f32 = 0.45;
-/// Samples from here on (`Voice::samples`) mean the voiceprint is trusted to drop speech.
+/// Samples from here on (`Voice::samples` in voices.json) mean an older whisp trusted the print.
 pub const TRUSTED_AFTER: u32 = 3;
 /// Shorter stretches are kept: too short to tell voices apart.
 const CHECK_MIN_S: f32 = 1.0;
@@ -86,11 +86,11 @@ pub struct Checked {
 /// Which stretches to keep, given each one's likeness to your voice (None: too short to tell).
 /// Pure, so it can be tested without the model.
 ///
-/// Nothing is dropped until the voiceprint has learnt from a few dictations, nor unless this
-/// dictation has a stretch that is surely you: a dictation by a voice whisp doesn't know yet
-/// (you, with a cold) is kept whole rather than lost.
-pub fn judge(me: Option<&Voice>, scores: &[Option<f32>]) -> Vec<bool> {
-    let trusted = me.is_some_and(|v| v.samples >= TRUSTED_AFTER);
+/// Nothing is dropped until whisp is sure of your voice, nor unless this dictation has a stretch
+/// that is surely you: a dictation by a voice whisp doesn't know yet (you, with a cold) is kept
+/// whole rather than lost.
+pub fn judge(state: State, scores: &[Option<f32>]) -> Vec<bool> {
+    let trusted = state == State::Sure;
     let you_present = scores.iter().flatten().any(|s| *s >= SURELY_YOU);
     scores.iter().map(|s| !(trusted && you_present && s.is_some_and(|s| s < NOT_YOU))).collect()
 }
@@ -132,25 +132,27 @@ fn one_voice(samples: &[f32], embed: &mut dyn FnMut(&[f32]) -> Option<Vec<f32>>)
     (most.len() >= 2).then(|| Print { voice: crate::voices::normalized(&voice), speech_s: covered as f32 / WHISPER_RATE as f32 })
 }
 
-/// Every print of your voice (one per microphone taught), once the main one is trusted.
-pub fn trusted_prints() -> Option<Vec<Vec<f32>>> {
-    let voices = Voices::load();
-    let me = voices.me.filter(|v| v.samples >= TRUSTED_AFTER)?;
-    let size = me.embedding.len();
-    let mut prints = vec![me.embedding];
-    prints.extend(
-        voices
-            .me_more
-            .into_iter()
-            .filter(|v| v.embedding.len() == size)
-            .map(|v| v.embedding),
-    );
-    Some(prints)
+/// What whisp knows of your voice.
+pub fn known() -> Known {
+    load().known()
 }
 
-/// Samples a taught voiceprint counts for: trusted at once, and not swept away by the next
-/// few dictations.
-const TAUGHT_SAMPLES: u32 = 10;
+/// Every print of your voice, once it is surely yours: these may drop other people's words.
+pub fn trusted_prints() -> Option<Vec<Vec<f32>>> {
+    let known = known();
+    (known.state == State::Sure).then(|| known.prints.into_iter().map(|p| p.voice).collect())
+}
+
+/// Forgets your voice.
+pub fn forget() -> anyhow::Result<()> {
+    let _one_at_a_time = LEARNING.lock();
+    let mut voices = Voices::load();
+    voices.me = None;
+    voices.me_more.clear();
+    voices.save()?;
+    Samples { model: model().unwrap_or_default().to_owned(), ..Default::default() }.save_to(&samples::path())
+}
+
 /// Speech needed from a microphone to teach its print.
 pub const TEACH_MIN_S: f32 = 8.0;
 
@@ -211,23 +213,16 @@ impl MyVoice {
         let Some(Some(main)) = prints.next() else {
             anyhow::bail!("too little speech was heard ({:.0} s, {TEACH_MIN_S:.0} s needed): read the lines aloud at your usual volume", speech_s.first().copied().unwrap_or(0.0));
         };
+        let at = chrono::Local::now().timestamp();
+        let read = |voice: Vec<f32>, speech_s: f32| Sample { at, how: How::Read, speech_s, voice };
         let more: Vec<Vec<f32>> = prints.flatten().collect();
         let alike = more.first().map(|m| cosine(&main, m));
+        let mut samples = Samples { model: self.models.speaker_embedding.clone(), ..Default::default() };
+        for voice in std::iter::once(main).chain(more) {
+            samples.add(read(voice, speech_s[0]));
+        }
         let _one_at_a_time = LEARNING.lock();
-        Samples { model: self.models.speaker_embedding.clone(), samples: Vec::new() }.save_to(&samples::path())?;
-        let mut voices = Voices::load();
-        voices.me = Some(Voice {
-            embedding: crate::voices::normalized(&main),
-            samples: TAUGHT_SAMPLES,
-        });
-        voices.me_more = more
-            .iter()
-            .map(|e| Voice {
-                embedding: crate::voices::normalized(e),
-                samples: TAUGHT_SAMPLES,
-            })
-            .collect();
-        voices.save()?;
+        save(&mut samples)?;
         Ok(Taught { speech_s, alike })
     }
 
@@ -255,16 +250,18 @@ impl MyVoice {
     /// Drops the stretches of `samples` that clearly aren't you. `keep` comes from
     /// `focus::Focus::find`.
     pub fn check(&self, samples: &[f32], keep: Vec<Range<usize>>) -> Checked {
-        let voices = Voices::load();
+        let known = known();
+        // Before whisp is sure nothing would be dropped: spare the work.
+        if known.state != State::Sure {
+            return Checked { keep, dropped_s: 0.0 };
+        }
+        let prints: Vec<Vec<f32>> = known.prints.into_iter().map(|p| p.voice).collect();
         let result = self.with(|emb| {
             let scores: Vec<Option<f32>> = keep
                 .iter()
-                .map(|r| {
-                    let me = voices.me.as_ref()?;
-                    emb.embed(&samples[r.clone()], CHECK_MIN_S).map(|e| cosine(&me.embedding, &e))
-                })
+                .map(|r| (r.len() as f32 >= CHECK_MIN_S * WHISPER_RATE as f32).then(|| likeness_to(emb, &prints, &samples[r.clone()]))?)
                 .collect();
-            let verdict = judge(voices.me.as_ref(), &scores);
+            let verdict = judge(known.state, &scores);
             let mut checked = Checked::default();
             for ((r, ok), score) in keep.iter().zip(&verdict).zip(&scores) {
                 if *ok {
@@ -282,17 +279,19 @@ impl MyVoice {
     /// Learns from a finished recording, once: from all of it when the key was held down, else
     /// from the opening words. `at` is when it was made, in seconds since 1970.
     pub fn learn(&self, audio: &[f32], how: How, at: i64) {
-        if !load(&self.models).wants(at) {
+        if !load().wants(at) {
             return;
         }
         let said = if how == How::Held { audio } else { opening(audio) };
         let Some(Some(print)) = self.with(|emb| one_voice(said, &mut |w| emb.embed(w, 0.3))) else { return };
         let _one_at_a_time = LEARNING.lock();
-        let mut samples = load(&self.models);
+        let mut samples = load();
         samples.add(Sample { at, how, speech_s: print.speech_s, voice: print.voice });
-        if let Err(e) = samples.save_to(&samples::path()).and_then(|()| publish(&samples)) {
+        if let Err(e) = save(&mut samples) {
             log::warn!("could not save your voiceprint: {e:#}");
         }
+        let known = samples.known();
+        log::info!("your voice: {:?}, {} of {} recordings agree", known.state, known.agree, known.heard);
     }
 }
 
@@ -300,16 +299,24 @@ impl MyVoice {
 /// at the same moment.
 static LEARNING: Mutex<()> = Mutex::new(());
 
-fn load(models: &Models) -> Samples {
-    Samples::load_from(&samples::path(), &models.speaker_embedding)
+fn model() -> Option<&'static str> {
+    get().map(|me| me.models.speaker_embedding.as_str())
 }
 
-/// Puts the voice the samples share in voices.json once it can be trusted.
-fn publish(samples: &Samples) -> anyhow::Result<()> {
-    let Some(shared) = samples.shared().filter(|s| s.trusted()) else { return Ok(()) };
+/// The samples, with what an older whisp left in voices.json.
+fn load() -> Samples {
+    let mut samples = Samples::load_from(&samples::path(), model());
+    samples.take_in(&Voices::load());
+    samples
+}
+
+/// Writes the samples, and the print for an older whisp once it is surely yours.
+fn save(samples: &mut Samples) -> anyhow::Result<()> {
     let mut voices = Voices::load();
-    voices.me = Some(Voice { embedding: shared.print.voice, samples: shared.agree as u32 });
-    voices.save()
+    if samples.give(&mut voices) {
+        voices.save()?;
+    }
+    samples.save_to(&samples::path())
 }
 
 /// The first words of a recording, from the first moment as loud as the person at the
@@ -323,27 +330,24 @@ fn opening(audio: &[f32]) -> &[f32] {
 mod tests {
     use super::*;
 
-    fn me(samples: u32) -> Voice {
-        Voice { embedding: vec![1.0, 0.0], samples }
-    }
-
     #[test]
-    fn nothing_is_dropped_before_the_voiceprint_is_trusted() {
+    fn nothing_is_dropped_before_whisp_is_sure_of_your_voice() {
         let scores = [Some(0.8), Some(0.1)];
-        assert_eq!(judge(None, &scores), vec![true, true]);
-        assert_eq!(judge(Some(&me(2)), &scores), vec![true, true]);
-        assert_eq!(judge(Some(&me(3)), &scores), vec![true, false]);
+        for state in [State::None, State::Learning, State::Likely] {
+            assert_eq!(judge(state, &scores), vec![true, true]);
+        }
+        assert_eq!(judge(State::Sure, &scores), vec![true, false]);
     }
 
     #[test]
     fn an_unknown_voice_alone_is_kept_whole() {
         // No stretch is surely you (a cold, a new microphone): keep everything.
-        assert_eq!(judge(Some(&me(10)), &[Some(0.2), Some(0.25)]), vec![true, true]);
+        assert_eq!(judge(State::Sure, &[Some(0.2), Some(0.25)]), vec![true, true]);
     }
 
     #[test]
     fn short_stretches_are_kept() {
-        assert_eq!(judge(Some(&me(10)), &[Some(0.7), None, Some(0.05)]), vec![true, true, false]);
+        assert_eq!(judge(State::Sure, &[Some(0.7), None, Some(0.05)]), vec![true, true, false]);
     }
 
     /// Sound that repeats itself like a voice, 0.4 s on and 0.1 s off, at some pitch.

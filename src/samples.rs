@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::owner::{likeness, Print};
-use crate::voices::normalized;
+use crate::agent::owner::{likeness, Print, NOT_THEM};
+use crate::voices::{normalized, Voice, Voices};
 
 /// Two samples at least this alike (`owner::likeness`) are one person's. Of 104 people in
 /// simulated offices, 1 pair of samples in 5 from the same person fell under it, and 1 in 200
@@ -36,10 +36,44 @@ const WEIGHT_S: f32 = 6.0;
 const ENOUGH_S: f32 = 8.0;
 const PLENTY_S: f32 = 30.0;
 
+/// Samples an older whisp needs to see before it trusts a print in voices.json, and what a print
+/// given to it counts for there: trusted, and not swept away by the next few dictations.
+const OLDER_TRUSTS: u32 = 3;
+const GIVEN_SAMPLES: u32 = 10;
+
+/// How sure whisp is of your voice.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum State {
+    /// Nothing heard yet.
+    #[default]
+    None,
+    /// Heard, but not often enough to say which voice is yours.
+    Learning,
+    /// Probably yours. Good for telling that someone is you, never that they aren't.
+    Likely,
+    /// Yours: read aloud, or heard often enough. Only now may other voices be dropped.
+    Sure,
+}
+
+/// What whisp knows of your voice.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Known {
+    pub state: State,
+    /// Your prints, none before `Likely`. A voice is yours when it is like any of them.
+    pub prints: Vec<Print>,
+    /// Recordings that agree, of all that were heard.
+    pub agree: usize,
+    pub heard: usize,
+}
+
 /// How a sample was spoken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum How {
+    /// Reading aloud to teach whisp.
+    Read,
+    /// The print an older whisp had learnt, by looser rules: one sample among the others.
+    Older,
     /// While holding the key: whoever holds it is speaking.
     Held,
     /// The opening words after a tap.
@@ -64,6 +98,10 @@ pub struct Samples {
     /// The voice model the numbers come from: another model's can't be compared.
     pub model: String,
     pub samples: Vec<Sample>,
+    /// The print last seen in voices.json, where older versions look for it. Another one there
+    /// means an older whisp has been at work since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given: Option<Vec<f32>>,
 }
 
 pub fn path() -> PathBuf {
@@ -83,21 +121,25 @@ pub struct Shared {
 }
 
 impl Shared {
-    /// Whether this is surely you: most of what was heard, on two occasions or more. A key press
-    /// says more than the wake phrase, which a neighbour can say too.
-    pub fn trusted(&self) -> bool {
+    /// Whether this is you: most of what was heard, on two occasions or more. A key press says
+    /// more than the wake phrase, which a neighbour can say too.
+    pub fn state(&self) -> State {
         let most = self.agree >= 3 && self.occasions >= 2 && 2 * self.agree > self.heard && self.print.speech_s >= ENOUGH_S;
         let by_hand = self.agree >= 4 && self.by_hand >= 2;
         let often = self.agree >= 8 && self.occasions >= 3 && 10 * self.agree >= 6 * self.heard;
-        most && (by_hand || often)
+        match most {
+            false => State::Learning,
+            true if by_hand || often => State::Sure,
+            true => State::Likely,
+        }
     }
 }
 
 impl Samples {
-    /// What is kept, for the voice model in use.
-    pub fn load_from(path: &Path, model: &str) -> Self {
+    /// What is kept, for the voice model in use (None: whichever it was).
+    pub fn load_from(path: &Path, model: Option<&str>) -> Self {
         let kept: Option<Self> = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok());
-        kept.filter(|s| s.model == model).unwrap_or(Self { model: model.to_owned(), samples: Vec::new() })
+        kept.filter(|s| model.is_none_or(|m| m == s.model)).unwrap_or(Self { model: model.unwrap_or_default().to_owned(), ..Default::default() })
     }
 
     /// Written beside the old file and moved over it, so a crash never leaves half a file.
@@ -108,6 +150,59 @@ impl Samples {
         let new = path.with_extension("json.new");
         std::fs::write(&new, serde_json::to_string(self)?).with_context(|| format!("writing {}", new.display()))?;
         std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Takes in what an older whisp left in voices.json: before this version came, or after a
+    /// while back on the older one. Its print may be a colleague's, so it gets one vote.
+    pub fn take_in(&mut self, voices: &Voices) {
+        match &voices.me {
+            Some(v) if self.given.as_ref() == Some(&v.embedding) => {}
+            Some(v) if v.samples >= OLDER_TRUSTS => {
+                self.samples.retain(|s| s.how != How::Older);
+                let size = v.embedding.len();
+                for v in std::iter::once(v).chain(voices.me_more.iter().filter(|m| m.embedding.len() == size)) {
+                    self.add(Sample { at: 0, how: How::Older, speech_s: PLENTY_S, voice: v.embedding.clone() });
+                }
+                self.given = Some(v.embedding.clone());
+            }
+            // The older one was told to forget it.
+            None if self.given.is_some() => *self = Self { model: std::mem::take(&mut self.model), ..Default::default() },
+            _ => {}
+        }
+    }
+
+    /// Puts your print where an older whisp finds it, once it is surely yours. Until then what
+    /// it had there stays.
+    pub fn give(&mut self, voices: &mut Voices) -> bool {
+        let known = self.known();
+        if known.state != State::Sure {
+            return false;
+        }
+        let mut prints = known.prints.into_iter().map(|p| Voice { embedding: p.voice, samples: GIVEN_SAMPLES });
+        voices.me = prints.next();
+        voices.me_more = prints.collect();
+        self.given = voices.me.as_ref().map(|v| v.embedding.clone());
+        true
+    }
+
+    /// What all of it says.
+    pub fn known(&self) -> Known {
+        let (read, heard): (Vec<&Sample>, Vec<&Sample>) = self.samples.iter().partition(|s| s.how == How::Read);
+        let shared = shared(&heard);
+        let state = shared.as_ref().map_or(State::None, Shared::state);
+        let mut prints: Vec<Print> = read.iter().map(|s| Print { voice: s.voice.clone(), speech_s: s.speech_s }).collect();
+        if let Some(s) = shared.as_ref().filter(|_| state >= State::Likely) {
+            // Dictating sounds a little different from reading: both are you.
+            if prints.first().is_none_or(|p| likeness(&s.print.voice, s.print.speech_s, p) >= NOT_THEM) {
+                prints.push(s.print.clone());
+            }
+        }
+        Known {
+            state: if read.is_empty() { state } else { State::Sure },
+            prints,
+            agree: shared.map_or(0, |s| s.agree),
+            heard: heard.len(),
+        }
     }
 
     /// Whether another sample at this moment would add anything.
@@ -121,14 +216,10 @@ impl Samples {
         self.samples.push(Sample { voice: normalized(&sample.voice), ..sample });
         self.samples.sort_by_key(|s| s.at);
         while self.samples.len() > MOST {
-            let crowded = (0..self.samples.len() - NEWEST).min_by_key(|&i| self.samples[i + 1].at - self.samples[i].at);
+            let spare = |i: &usize| !matches!(self.samples[*i].how, How::Read | How::Older);
+            let crowded = (0..self.samples.len() - NEWEST).filter(spare).min_by_key(|&i| self.samples[i + 1].at - self.samples[i].at);
             self.samples.remove(crowded.unwrap_or(0));
         }
-    }
-
-    /// The voice heard on most occasions, and most often.
-    pub fn shared(&self) -> Option<Shared> {
-        shared(&self.samples.iter().collect::<Vec<_>>())
     }
 }
 
@@ -158,6 +249,7 @@ fn print_of(samples: &[&Sample]) -> Print {
     Print { voice: normalized(&sum), speech_s: samples.iter().map(|s| s.speech_s).sum::<f32>().min(PLENTY_S) }
 }
 
+/// The voice heard on most occasions, and most often.
 fn shared(all: &[&Sample]) -> Option<Shared> {
     let like = |p: &Print| all.iter().copied().filter(|s| likeness(&s.voice, s.speech_s, p) >= AGREE).collect::<Vec<_>>();
     let mut group = all
@@ -201,25 +293,107 @@ mod tests {
         s
     }
 
-    fn degrees(s: &Shared) -> f32 {
-        s.print.voice[1].atan2(s.print.voice[0]).to_degrees()
+    /// Where the first print points; none while it is still learning.
+    fn yours(s: &Samples) -> Option<f32> {
+        let known = s.known();
+        assert_eq!(known.prints.is_empty(), known.state < State::Likely);
+        known.prints.first().map(|p| p.voice[1].atan2(p.voice[0]).to_degrees())
     }
 
     #[test]
     fn the_voice_most_recordings_share_is_yours() {
-        let s = heard(&[(0, 5.0), (DAY, 90.0), (2 * DAY, -5.0), (3 * DAY, 0.0)]).shared().unwrap();
-        assert_eq!((s.agree, s.occasions), (3, 3));
-        assert!(degrees(&s).abs() < 2.0, "{}", degrees(&s));
+        let mut s = heard(&[(0, 5.0), (60, -5.0), (120, 0.0), (180, 0.0)]);
+        assert_eq!((s.known().state, yours(&s)), (State::Learning, None), "one occasion could be anyone");
+        s.add(said(DAY, How::Held, 90.0));
+        assert_eq!(s.known().state, State::Learning);
+        s.add(said(DAY + 60, How::Held, 0.0));
+        assert_eq!((s.known().state, s.known().agree, s.known().heard), (State::Sure, 5, 6));
+        assert!(yours(&s).unwrap().abs() < 2.0);
     }
 
     #[test]
-    fn someone_trying_whisp_out_once_is_outvoted_by_two_visits_of_yours() {
-        let demo = [(0, 90.0), (60, 88.0), (120, 92.0), (180, 90.0)];
-        let mut s = heard(&demo);
-        s.add(said(DAY, How::Held, 0.0));
-        assert!(degrees(&s.shared().unwrap()) > 80.0, "one against four says nothing yet");
-        s.add(said(2 * DAY, How::Held, 3.0));
-        assert!(degrees(&s.shared().unwrap()) < 10.0);
+    fn a_colleague_trying_whisp_out_once_is_outvoted() {
+        let mut s = heard(&[(0, 90.0), (60, 88.0), (120, 92.0), (180, 90.0)]);
+        for i in 1..6 {
+            s.add(said(i * DAY, How::Held, 0.0));
+            assert!(yours(&s).is_none_or(|d| d < 10.0), "never the colleague's, day {i}");
+        }
+        assert_eq!(s.known().state, State::Sure);
+    }
+
+    #[test]
+    fn the_wake_phrase_alone_takes_longer_to_be_sure() {
+        let mut s = Samples::default();
+        assert_eq!(s.known(), Known::default());
+        let states: Vec<State> = (0..8)
+            .map(|i| {
+                s.add(said(i * DAY, How::Called, 0.0));
+                s.known().state
+            })
+            .collect();
+        assert_eq!((states[1], states[2], states[6], states[7]), (State::Learning, State::Likely, State::Likely, State::Sure));
+    }
+
+    fn older(degrees: f32, samples: u32) -> Voices {
+        Voices { me: Some(Voice { embedding: said(0, How::Older, degrees).voice, samples }), ..Default::default() }
+    }
+
+    #[test]
+    fn a_print_from_an_older_whisp_is_believed_once_recordings_agree() {
+        let mut s = Samples::default();
+        s.take_in(&older(0.0, 40));
+        assert_eq!(s.known().state, State::Learning);
+        for (i, state) in [State::Learning, State::Likely, State::Sure].into_iter().enumerate() {
+            s.add(said(DAY + i as i64, How::Held, 5.0));
+            assert_eq!(s.known().state, state, "after {} dictations", i + 1);
+        }
+    }
+
+    #[test]
+    fn a_colleagues_print_from_an_older_whisp_never_counts_as_you() {
+        let mut s = Samples::default();
+        s.take_in(&older(90.0, 40));
+        for i in 1..6 {
+            s.add(said(i * DAY, How::Held, 0.0));
+            assert!(yours(&s).is_none_or(|d| d < 10.0), "day {i}");
+        }
+        assert_eq!(s.known().state, State::Sure);
+    }
+
+    #[test]
+    fn going_back_a_version_loses_nothing() {
+        let mut voices = older(90.0, 40);
+        voices.learn("Asha", &[0.6, 0.8]);
+        let mut s = Samples::default();
+        s.take_in(&voices);
+        assert!(!s.give(&mut voices), "still learning: the older print stays where it was");
+        for i in 1..6 {
+            s.add(said(i * DAY, How::Held, 0.0));
+        }
+        assert!(s.give(&mut voices));
+        let me = voices.me.clone().unwrap();
+        assert!(me.embedding[0] > 0.99 && me.samples >= OLDER_TRUSTS && voices.voices.contains_key("Asha"));
+        // Seen again it is nothing new; changed by an older whisp it is one voice among ours.
+        let before = s.clone();
+        s.take_in(&voices);
+        assert_eq!(s, before);
+        s.take_in(&older(80.0, 11));
+        assert_eq!((s.samples.len(), s.known().state), (before.samples.len(), State::Sure));
+        assert!(yours(&s).unwrap() < 10.0);
+        // An older whisp told to forget your voice means this one too.
+        s.take_in(&Voices::default());
+        assert_eq!(s.known(), Known::default());
+    }
+
+    #[test]
+    fn a_voice_read_aloud_is_sure_at_once_and_stays() {
+        let mut s = Samples::default();
+        s.add(said(0, How::Read, 0.0));
+        assert_eq!((s.known().state, s.known().prints.len()), (State::Sure, 1));
+        for i in 1..30 {
+            s.add(said(i * DAY, How::Held, 15.0));
+        }
+        assert_eq!((s.known().state, s.known().prints.len(), s.samples[0].how), (State::Sure, 2, How::Read));
     }
 
     #[test]
@@ -247,9 +421,10 @@ mod tests {
     fn a_print_is_the_middle_of_its_samples_and_a_long_one_counts_like_the_rest() {
         let mut s = heard(&[(0, 0.0), (DAY, 0.0)]);
         s.add(Sample { speech_s: 60.0, ..said(2 * DAY, How::Held, 20.0) });
-        let s = s.shared().unwrap();
-        assert!(degrees(&s) < 10.0, "{}", degrees(&s));
-        assert_eq!(s.print.speech_s, PLENTY_S);
+        let shared = shared(&s.samples.iter().collect::<Vec<_>>()).unwrap();
+        let degrees = shared.print.voice[1].atan2(shared.print.voice[0]).to_degrees();
+        assert!(degrees < 10.0, "{degrees}");
+        assert_eq!(shared.print.speech_s, PLENTY_S);
     }
 
     #[test]
@@ -258,10 +433,11 @@ mod tests {
         let mut s = Samples { model: "a.onnx".into(), ..Default::default() };
         s.add(said(7, How::Called, 30.0));
         s.save_to(&p).unwrap();
-        assert_eq!(Samples::load_from(&p, "a.onnx"), s);
-        assert_eq!(Samples::load_from(&p, "b.onnx").samples, []);
+        assert_eq!(Samples::load_from(&p, Some("a.onnx")), s);
+        assert_eq!(Samples::load_from(&p, None), s, "asked without the voice model at hand");
+        assert_eq!(Samples::load_from(&p, Some("b.onnx")).samples, []);
         std::fs::write(&p, "{ half a fi").unwrap();
-        assert_eq!(Samples::load_from(&p, "a.onnx").samples, []);
+        assert_eq!(Samples::load_from(&p, Some("a.onnx")).samples, []);
         std::fs::remove_file(p).unwrap();
     }
 }
