@@ -24,7 +24,7 @@ const PREVIEW_WINDOW_S: usize = 25;
 /// one still running when you stop holds up the final text. So passes start at least this far
 /// apart, and further on a slow Mac: at least `PREVIEW_REST` times as long as the last one took.
 const PREVIEW_EVERY_S: f32 = 3.0;
-const PREVIEW_REST: f32 = 2.5;
+const PREVIEW_REST: f32 = 1.6;
 /// Speech the first pass waits for: less is a word or a piece of one.
 const PREVIEW_FIRST_S: f32 = 1.0;
 /// Speech there must be, since the last pass, for another to be worth it.
@@ -551,8 +551,8 @@ mod tests {
         let later = Pace { last: Some((3.1, 1.2)), new_speech_s: 2.5, ..talking };
         assert!(later.due());
         assert!(!Pace { last: Some((2.0, 1.2)), ..later }.due(), "not more often than every 3 s");
-        assert!(!Pace { last: Some((5.0, 2.5)), ..later }.due(), "a slow pass is followed by a longer rest");
-        assert!(Pace { last: Some((6.3, 2.5)), ..later }.due());
+        assert!(!Pace { last: Some((3.5, 2.5)), ..later }.due(), "a slow pass is followed by a longer rest");
+        assert!(Pace { last: Some((4.1, 2.5)), ..later }.due());
         assert!(!Pace { new_speech_s: 0.0, quiet_s: 9.0, ..later }.due(), "nothing new was said");
 
         assert!(!Pace { quiet_s: 0.5, ..later }.due(), "you may be about to let go of the key");
