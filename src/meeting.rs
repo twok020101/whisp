@@ -855,7 +855,10 @@ fn name_room(
     let mut turns = d.turns(audio);
     let clusters = d.cluster_embeddings(audio, &turns);
     let clusters = room::join_alike(&mut turns, clusters);
-    let my_prints = crate::myvoice::trusted_prints().unwrap_or_default();
+    // A likely print can say which voice is yours, not that the only one here isn't.
+    let mine = crate::myvoice::known();
+    let usable = mine.state == crate::samples::State::Sure || clusters.len() > 1;
+    let my_prints: Vec<Vec<f32>> = mine.prints.into_iter().filter(|_| usable).map(|p| p.voice).collect();
     let names = room::name_voices(&clusters, me, &my_prints, known, heard);
     voices::relabel(transcript.lines_mut(), ROOM, &turns, &names);
     for (id, voice) in clusters {
