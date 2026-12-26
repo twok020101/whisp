@@ -6,7 +6,7 @@ use super::tests::{reads_with, silent_session};
 use super::*;
 
 const RATE: f32 = audio::WHISPER_RATE as f32;
-const SOON: Duration = Duration::from_secs(20);
+const SOON: Duration = Duration::from_secs(10);
 
 struct Office {
     s: Session,
@@ -64,7 +64,7 @@ impl Office {
     /// The words of the recording that has just ended.
     fn heard(&self) -> Words {
         loop {
-            if let Event::Heard(words) = self.rx.recv_timeout(SOON).expect("its words are read") {
+            if let Event::Heard(words) = self.rx.recv_timeout(SOON).expect("it says what it read") {
                 return words;
             }
         }
@@ -243,7 +243,7 @@ fn a_chime_or_a_cough_is_not_the_request() {
                 over = (step, (i + 1) as f32 / 10.0);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(3)); // for the readings
+            std::thread::sleep(Duration::from_millis(10)); // for the readings
         }
         assert_eq!(over.0, if asks { Step::Done } else { Step::Nobody }, "{kind:?}");
         assert!((over.1 - ends_s).abs() < 0.8, "{kind:?}: over after {} s", over.1);
@@ -255,4 +255,15 @@ fn a_chime_or_a_cough_is_not_the_request() {
             assert!((2.0..3.5).contains(&read_s), "all of the request, and little else: {read_s:.2} s");
         }
     }
+}
+
+#[test]
+fn a_reading_that_breaks_still_ends() {
+    let mut o = Office::new("breaks", |_| panic!("the model broke (this test wants it to)"));
+    let mut sound = room(3.0);
+    talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+    o.mic.push(&sound);
+    o.open(Kind::Key);
+    o.s.send_now(None, false);
+    assert_eq!(o.heard().text.as_deref(), Some(""), "or the wake word would stay off");
 }

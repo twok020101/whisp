@@ -1136,6 +1136,17 @@ struct Words {
     stops: u64,
 }
 
+/// Tells the session these words when it goes away.
+struct Tell(Sender<Event>, Option<Words>);
+
+impl Drop for Tell {
+    fn drop(&mut self) {
+        if let Some(words) = self.1.take() {
+            let _ = self.0.send(Event::Heard(words));
+        }
+    }
+}
+
 /// The running voice agent, for the shortcut thread to talk to.
 #[derive(Clone)]
 pub struct Handle {
@@ -2483,6 +2494,8 @@ impl Session {
             .name("whisp-agent-hear".into())
             .spawn(move || {
                 let started = Instant::now();
+                // Whatever goes wrong in here, the session hears that this is over.
+                let mut tell = Tell(tx, Some(Words { kind, text: Some(String::new()), whose: Is::Unsure, stops }));
                 let mut listen = listen.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(file) = keep_heard(&heard_dir(), &[listen.lead(), &all].concat(), chrono::Local::now()) {
                     log::info!("agent recording kept: {}", file.display());
@@ -2502,7 +2515,7 @@ impl Session {
                 } else if kind == Kind::Called {
                     around.goes_on(listen.owner());
                 }
-                let _ = tx.send(Event::Heard(Words { kind, text: hearing.request(&text), whose, stops }));
+                tell.1 = Some(Words { kind, text: hearing.request(&text), whose, stops });
             });
         if thread.is_ok() {
             self.hearing += 1;
