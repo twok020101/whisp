@@ -118,10 +118,10 @@ pub struct Samples {
     /// The voice model the numbers come from: another model's can't be compared.
     pub model: String,
     pub samples: Vec<Sample>,
-    /// The print last seen in voices.json, where older versions look for it. Another one there
-    /// means an older whisp has been at work since.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub given: Option<Vec<f32>>,
+    /// The prints last seen in voices.json, where older versions look for them. Others there
+    /// mean an older whisp has been at work since.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub given: Vec<Vec<f32>>,
 }
 
 pub fn path() -> PathBuf {
@@ -174,22 +174,28 @@ impl Samples {
     }
 
     /// Takes in what an older whisp left in voices.json: before this version came, or after a
-    /// while back on the older one. Its print may be a colleague's, so it gets one vote.
+    /// while back on the older one. Its print may be a colleague's, so it gets one vote, unless
+    /// it was read aloud to it.
     pub fn take_in(&mut self, voices: &Voices) {
-        match &voices.me {
-            Some(v) if self.given.as_ref() == Some(&v.embedding) => {}
-            Some(v) if v.samples >= OLDER_TRUSTS => {
-                self.samples.retain(|s| s.how != How::Older);
-                let size = v.embedding.len();
-                for v in std::iter::once(v).chain(voices.me_more.iter().filter(|m| m.embedding.len() == size)) {
-                    self.add(Sample { at: 0, how: How::Older, mic: String::new(), speech_s: PLENTY_S, voice: v.embedding.clone() });
-                }
-                self.given = Some(v.embedding.clone());
+        let Some(me) = &voices.me else {
+            if !self.given.is_empty() {
+                // The older one was told to forget it.
+                *self = Self { model: std::mem::take(&mut self.model), ..Default::default() };
             }
-            // The older one was told to forget it.
-            None if self.given.is_some() => *self = Self { model: std::mem::take(&mut self.model), ..Default::default() },
-            _ => {}
+            return;
+        };
+        let there: Vec<Vec<f32>> = std::iter::once(me).chain(&voices.me_more).map(|v| v.embedding.clone()).collect();
+        if me.samples < OLDER_TRUSTS || there == self.given {
+            return;
         }
+        // Nothing but reading aloud gave an older whisp a print for a second microphone.
+        let taught = there.len() > 1 && there.get(1..) != self.given.get(1..);
+        let how = if taught { How::Read } else { How::Older };
+        self.samples.retain(|s| s.how != how);
+        for voice in there.iter().take(if taught { there.len() } else { 1 }) {
+            self.add(Sample { at: 0, how, mic: String::new(), speech_s: PLENTY_S, voice: voice.clone() });
+        }
+        self.given = there;
     }
 
     /// Puts your print where an older whisp finds it, once it is surely yours. Until then what
@@ -199,10 +205,10 @@ impl Samples {
         if known.state != State::Sure {
             return false;
         }
-        let mut prints = known.prints.into_iter().map(|p| Voice { embedding: p.voice, samples: GIVEN_SAMPLES });
+        self.given = known.prints.into_iter().map(|p| p.voice).collect();
+        let mut prints = self.given.iter().map(|p| Voice { embedding: p.clone(), samples: GIVEN_SAMPLES });
         voices.me = prints.next();
         voices.me_more = prints.collect();
-        self.given = voices.me.as_ref().map(|v| v.embedding.clone());
         true
     }
 
@@ -391,6 +397,24 @@ mod tests {
             assert!(yours(&s).is_none_or(|d| d < 10.0), "day {i}");
         }
         assert_eq!(s.known().state, State::Sure);
+    }
+
+    #[test]
+    fn a_voice_read_aloud_to_an_older_whisp_stays_sure() {
+        let mut s = Samples::default();
+        s.take_in(&Voices { me_more: vec![Voice { embedding: said(0, How::Read, 20.0).voice, samples: 10 }], ..older(0.0, 12) });
+        assert_eq!((s.known().state, s.known().prints.len()), (State::Sure, 2));
+        // Two prints given by this whisp are not a reading, even once the older one has changed the first.
+        let mut s = heard(&[(0, 0.0), (DAY, 0.0), (2 * DAY, 0.0), (3 * DAY, 0.0)]);
+        for i in 4..8 {
+            s.add(Sample { mic: "Headset".into(), ..said(i * DAY, How::Held, 65.0) });
+        }
+        let mut voices = Voices::default();
+        assert!(s.give(&mut voices) && voices.me_more.len() == 1);
+        voices.me = older(12.0, 11).me;
+        s.take_in(&voices);
+        let count = |how: How| s.samples.iter().filter(|s| s.how == how).count();
+        assert_eq!((count(How::Read), count(How::Older)), (0, 1));
     }
 
     #[test]

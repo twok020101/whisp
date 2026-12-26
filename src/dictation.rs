@@ -89,6 +89,11 @@ impl Gesture {
         self.recording && self.hands_free
     }
 
+    /// How the recording now running is spoken. Ask before the event that ends it.
+    fn how(&self) -> How {
+        if self.hands_free() { How::Tapped } else { How::Held }
+    }
+
     /// A pause ended hands-free dictation.
     pub fn pause_ended(&mut self) -> Option<Action> {
         if !self.hands_free() {
@@ -133,7 +138,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     }
     let mut recording_id = 0u64;
     for msg in rx {
-        let tapped = gesture.hands_free(); // asked before the event that may end it
+        let how = gesture.how();
         let action = match msg {
             Msg::Key(event) => gesture.on(event, Instant::now()),
             // Only the pause of the recording still running counts.
@@ -200,7 +205,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                     }
                     // Afterwards, so it never holds up the words.
                     if let Some(me) = myvoice::get().filter(|_| cfg.dictation.only_my_voice) {
-                        me.learn(&audio, if tapped { How::Tapped } else { How::Held }, &mic, chrono::Local::now().timestamp());
+                        me.learn(&audio, how, &mic, chrono::Local::now().timestamp());
                     }
                 });
             }
@@ -339,6 +344,18 @@ mod tests {
         assert_eq!(g.on(KeyEvent::Down, at(t, 9_000)), Some(Action::Finish));
         assert_eq!(g.on(KeyEvent::Up, at(t, 9_100)), None);
         assert_eq!(g.on(KeyEvent::Down, at(t, 12_000)), Some(Action::Start));
+    }
+
+    #[test]
+    fn a_held_key_vouches_for_the_voice_and_a_tap_only_for_the_opening() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.on(KeyEvent::Down, t);
+        assert_eq!(g.how(), How::Held, "just before the release");
+        g.on(KeyEvent::Up, at(t, 2000));
+        g.on(KeyEvent::Down, at(t, 3000));
+        g.on(KeyEvent::Up, at(t, 3100));
+        assert_eq!(g.how(), How::Tapped, "just before the press or the pause that ends it");
     }
 
     #[test]
