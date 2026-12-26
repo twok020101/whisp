@@ -187,7 +187,8 @@ fn rest(text: &str) -> String {
 fn whole(text: &str) -> String {
     format!(
         "The user had only paused, and went on. This is all of the request you are working on: \"{text}\". Do all it asks, in \
-         place of what you had heard of it. What is done stays done: don't do it again."
+         place of what you had heard of it. What is done stays done: don't do it again. If the new part was plainly said to \
+         somebody else in the room, do what you were doing as if you had not heard it, and don't mention it."
     )
 }
 

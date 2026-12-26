@@ -821,12 +821,22 @@ fn a_half_that_was_done_or_answered_already_is_asked_again_as_a_whole() {
 }
 
 #[test]
-fn whisps_own_voice_and_its_question_close_the_microphone() {
+fn whisps_own_voice_its_question_and_a_dictation_close_the_microphone() {
     let mut o = Office::half("answers-aloud", true);
     assert_eq!(o.hears_on(&room(0.1), &mut no_look), (1, true));
     o.d.s.speaker.pretends();
     assert_eq!(o.hears_on(&room(0.1), &mut no_look), (1, false), "its own voice would be all it hears");
     assert!(o.d.s.goes_on.is_none());
+    o.d.s.on_escape();
+    // They dictate something: that is for the page in front.
+    let mut o = Office::half("dictates", true);
+    let mut ear = goes_on::tests::ear_of(&o.d.s.stt).unwrap();
+    assert!(ear.step());
+    ear.dictating = || true;
+    assert!(!ear.step());
+    drop(ear);
+    o.catches_up();
+    assert!(o.d.s.goes_on.is_none() && !o.waits());
     o.d.s.on_escape();
     // "Send it?" stands on the card: a question of its own microphone.
     let mut o = Office::half("asks-first", true);

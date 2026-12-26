@@ -8,7 +8,7 @@
 //! * a half that waits its turn is put right where it waits.
 //!
 //! Only with a voice model on this Mac: without one nobody is ever surely the asker. Whatever else opens a microphone,
-//! talks or asks ends it: the key, the name, Esc, whisp's own voice, a question on the card, a call.
+//! talks or asks ends it: the key, the name, Esc, whisp's own voice, a question on the card, a dictation, a call.
 
 use super::after::Then;
 use super::*;
@@ -68,6 +68,8 @@ pub(super) struct Ear {
     pub speaker: Arc<Speaker>,
     pub core: Arc<Core>,
     pub stop: Arc<AtomicBool>,
+    /// They dictate: their words go elsewhere.
+    pub dictating: fn() -> bool,
     pub tx: Sender<Event>,
     /// What the session was told last (`Wait`, and whether surely), and when.
     pub told: (Option<bool>, Instant),
@@ -93,7 +95,7 @@ impl Ear {
     /// One look. False once it is over.
     pub fn step(&mut self) -> bool {
         // Over whisp's voice, and for its questions, other microphones listen.
-        if self.stop.load(Ordering::Relaxed) || self.speaker.aloud() || self.core.tools.question.waits().is_some() {
+        if self.stop.load(Ordering::Relaxed) || (self.dictating)() || self.speaker.aloud() || self.core.tools.question.waits().is_some() {
             return false;
         }
         let mic = self.mic.hear();
@@ -150,7 +152,7 @@ impl Session {
         let ((id, kind), stop, since) = (rec, Arc::new(AtomicBool::new(false)), Instant::now());
         self.goes_on = Some(GoingOn { id, kind, since, half: None, sure: false, reply: false, _ear: MeterStop(stop.clone()) });
         let (speaker, core, tx) = (self.speaker.clone(), self.core.clone(), self.tx.clone());
-        Ear { id, listen: listen.clone(), mic, hearing: hearing.clone(), speaker, core, stop, tx, told: (None, since) }
+        Ear { id, listen: listen.clone(), mic, hearing: hearing.clone(), speaker, core, stop, dictating: crate::status::dictating, tx, told: (None, since) }
     }
 
     /// Nothing asks before a step here, so none may run on half a request.
@@ -276,7 +278,7 @@ impl Session {
 /// Told to the brain with the whole of a request whose half it had, or whisp had done, already.
 pub(super) const NOTE: &str = "<went_on>They had only paused in what they asked last, and went on. This is all of it, in place of what you had \
      of it. Do what it asks as a whole. What was done for the first half stays done: don't do it again. They may not have heard what you \
-     said to it.</went_on>\n";
+     said to it. If the new part was plainly said to somebody else in the room, do nothing and reply with nothing at all.</went_on>\n";
 
 /// What the whole request has that the half hadn't. None when that is nothing. (Read again in one piece, the half may be
 /// written another way.)
