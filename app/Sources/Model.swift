@@ -208,6 +208,10 @@ final class AppModel: ObservableObject {
             refreshStats()
         case "overlay":
             applyOverlay(OverlayState(e))
+        case "captions":
+            // They go on in their own window while the pill shows something else.
+            applyCaptions(OverlayState(e))
+            Panels.shared.update(self)
         case "voice_progress":
             if e["finished"] as? Bool == true {
                 voiceDownload = nil
@@ -256,6 +260,12 @@ final class AppModel: ObservableObject {
     }
 
     private func applyOverlay(_ o: OverlayState) {
+        if o.phase == "meeting" || o.phase == "hidden" { applyCaptions(o) }
+        overlay = o.phase == "meeting" ? OverlayState() : o
+        Panels.shared.update(self)
+    }
+
+    private func applyCaptions(_ o: OverlayState) {
         if o.phase == "meeting" {
             captions = o
             // The engine sends the last finished line and the words being said now; earlier
@@ -266,12 +276,9 @@ final class AppModel: ObservableObject {
                 lastFinished = first
             }
             captionLines = finished + lines
-            overlay = OverlayState()
         } else {
-            if o.phase == "hidden" { captions = nil; captionLines = []; finished = []; lastFinished = nil }
-            overlay = o
+            captions = nil; captionLines = []; finished = []; lastFinished = nil
         }
-        Panels.shared.update(self)
     }
 
     // MARK: requests

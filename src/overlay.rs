@@ -166,13 +166,15 @@ struct Screen {
     sharing: bool,
     /// What the panel was told last.
     shown: Option<State>,
+    /// The captions Whisp.app was told last.
+    told: Option<State>,
 }
 
 static SCREEN: Mutex<Screen> = Mutex::new(Screen::new());
 
 impl Screen {
     const fn new() -> Self {
-        Screen { top: None, work: None, next: String::new(), note: None, turn: 0, captions: None, sharing: false, shown: None }
+        Screen { top: None, work: None, next: String::new(), note: None, turn: 0, captions: None, sharing: false, shown: None, told: None }
     }
 
     fn put(&mut self, top: Option<State>) -> u64 {
@@ -198,12 +200,28 @@ impl Screen {
     }
 }
 
+impl Screen {
+    /// The captions, when they change while something else shows. Whisp.app has a window of its
+    /// own for them: they go on there beside a question that waits, and leave it when you share
+    /// your screen.
+    fn beside(&mut self, now: &State) -> Option<State> {
+        let captions = Some(if self.sharing { State::default() } else { self.captions.clone().unwrap_or_default() });
+        let covered = !matches!(now.phase, Phase::Hidden | Phase::Meeting);
+        let changed = self.told != captions;
+        self.told = captions;
+        self.told.clone().filter(|_| covered && changed)
+    }
+}
+
 /// Makes a change and shows what comes of it. One at a time, so that the panel never gets an
 /// older state after a newer one.
 fn change<R>(how: impl FnOnce(&mut Screen) -> R) -> R {
     let mut screen = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
     let r = how(&mut screen);
     let now = screen.now();
+    if let Some(captions) = screen.beside(&now).filter(|_| crate::serve::serving()) {
+        crate::serve::captions(&captions);
+    }
     if screen.shown.as_ref() != Some(&now) {
         send(&now);
         screen.shown = Some(now);
@@ -378,6 +396,25 @@ mod tests {
         assert_eq!((s.now().text.as_str(), s.now().hint.as_str()), ("find the report", "Heard someone else, carrying on"));
         s.work = None;
         assert_eq!(s.now(), says(Phase::Meeting, "Others: hello"), "nothing of the work is left on the captions");
+    }
+
+    #[test]
+    fn captions_go_on_beside_a_question_and_leave_a_shared_screen() {
+        let mut s = Screen::new();
+        let told = |s: &mut Screen| {
+            let now = s.now();
+            s.beside(&now).map(|c| (c.phase, c.text))
+        };
+        s.captions = Some(says(Phase::Meeting, "Others: hello"));
+        assert_eq!(told(&mut s), None, "the panel itself shows them");
+        s.work = Some(says(Phase::Asking, "Send it?"));
+        assert_eq!(told(&mut s), None, "nothing new");
+        s.captions = Some(says(Phase::Meeting, "Others: next topic"));
+        assert_eq!(told(&mut s), Some((Phase::Meeting, "Others: next topic".into())));
+        s.sharing = true;
+        assert_eq!(told(&mut s), Some((Phase::Hidden, String::new())));
+        s.captions = Some(says(Phase::Meeting, "Others: secret"));
+        assert_eq!(told(&mut s), None);
     }
 
     #[test]

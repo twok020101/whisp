@@ -25,6 +25,7 @@ final class FloatingPanel: NSPanel {
         hidesOnDeactivate = false
         allowsToolTipsWhenApplicationIsInactive = true // whisp is hardly ever the active app
         isMovable = false // moved in sendEvent
+        setAccessibilityTitle("whisp") // it has no title bar to read it from
         let host = PanelHost(rootView: view)
         host.sizingOptions = [.intrinsicContentSize]
         contentView = host
@@ -168,6 +169,7 @@ struct PillView: View {
                 mark // the agent's pill has its buttons at the end
             } else {
                 Button { m.dictate() } label: { mark }.buttonStyle(.plain)
+                    .accessibilityLabel(m.dictating ? "Finish dictation" : "Dictate")
             }
             content
         }
@@ -180,6 +182,7 @@ struct PillView: View {
 
     private var mark: some View {
         Mark(size: 13).frame(width: 32, height: 32).background(RoundedRectangle(cornerRadius: 10).fill(Night.page))
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder private var content: some View {
@@ -193,12 +196,13 @@ struct PillView: View {
                     Text(tail(o.text)).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
                 }
                 if !o.hint.isEmpty {
-                    Text(o.hint).font(Night.font(10)).foregroundStyle(Night.innerMeta).lineLimit(1)
+                    Text(o.hint).font(Night.font(11)).foregroundStyle(Night.innerTitle).lineLimit(1)
                 }
             }
-            Bars(levels: o.levels, count: 5, color: Night.wave)
+            Bars(levels: o.levels, count: 5, color: Night.wave).accessibilityHidden(true)
             if let left = o.autoStopIn {
                 Text("\(Int(left.rounded(.up)))").font(Night.font(11).monospacedDigit()).foregroundStyle(Night.innerMeta)
+                    .accessibilityLabel("Finishes in \(Int(left.rounded(.up))) seconds")
             }
             // While the key is held, letting go of it is what sends.
             if o.fromAgent && o.handsFree {
@@ -208,19 +212,19 @@ struct PillView: View {
                 Button("Done") { m.dictate() }.buttonStyle(PrimaryButton())
             }
         case "transcribing", "cleaning":
-            ProgressView().controlSize(.small).tint(Night.pillIdle)
+            ProgressView().controlSize(.small).tint(Night.pillIdle).accessibilityHidden(true)
             Text(o.text.isEmpty ? finishing(o) : tail(o.text))
                 .font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
             if o.fromAgent { SignButton(sign: "xmark", help: "Stop") { m.agentStop() } }
         case "done":
             Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Night.ready)
-                .frame(width: 16, height: 16).background(Circle().fill(Night.ready.opacity(0.15)))
+                .frame(width: 16, height: 16).background(Circle().fill(Night.ready.opacity(0.15))).accessibilityHidden(true)
             Text(o.text.isEmpty ? "Pasted" : tail(o.text, 48)).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
         case "copied":
-            Image(systemName: "doc.on.clipboard").font(.system(size: 11)).foregroundStyle(Night.pillActive)
+            Image(systemName: "doc.on.clipboard").font(.system(size: 11)).foregroundStyle(Night.pillActive).accessibilityHidden(true)
             Text("Copied: press ⌘V to paste").font(Night.font(13)).foregroundStyle(Night.pillActive)
         case "failed":
-            Circle().fill(Night.live).frame(width: 6, height: 6)
+            Circle().fill(Night.live).frame(width: 6, height: 6).accessibilityHidden(true)
             Text(o.text.isEmpty ? "Something went wrong" : o.text).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
         default:
             Text(o.text).font(Night.font(13)).foregroundStyle(Night.pillActive).lineLimit(1)
@@ -232,8 +236,8 @@ struct PillView: View {
     @ViewBuilder private func cardButtons(_ o: OverlayState) -> some View {
         switch o.phase {
         case "asking":
-            Button("Yes") { m.agentAnswer(true) }.buttonStyle(PrimaryButton())
-            Button("No") { m.agentAnswer(false) }.buttonStyle(GhostButton())
+            Button("Yes") { m.agentAnswer(true) }.buttonStyle(PrimaryButton()).accessibilityHint(o.text)
+            Button("No") { m.agentAnswer(false) }.buttonStyle(QuietButton()).accessibilityHint(o.text)
         case "stopped":
             SignButton(sign: "xmark", help: "Leave it") { m.agentDiscard() }
         default:
@@ -249,7 +253,7 @@ struct PillView: View {
                 Text(heading(o)).font(Night.font(13)).foregroundStyle(Night.head)
                 Spacer(minLength: 8)
                 if o.phase == "thinking" || (o.phase == "asking" && o.handsFree) { // listening for the answer
-                    Bars(levels: o.levels.isEmpty ? [0.2, 0.5, 0.3, 0.6, 0.25] : o.levels, count: 5, color: Night.listenBars)
+                    Bars(levels: o.levels.isEmpty ? [0.2, 0.5, 0.3, 0.6, 0.25] : o.levels, count: 5, color: Night.listenBars).accessibilityHidden(true)
                 }
             }
             if !o.text.isEmpty {
@@ -257,14 +261,13 @@ struct PillView: View {
                     .lineLimit(6).fixedSize(horizontal: false, vertical: true)
             }
             if !o.next.isEmpty {
-                Text(o.next).font(Night.font(11)).foregroundStyle(Night.innerMeta).lineLimit(1)
+                Text(o.next).font(Night.font(11)).foregroundStyle(Night.winText).lineLimit(1)
             }
             HStack(spacing: 8) {
                 if o.phase == "stopped" {
-                    Button("Carry on") { m.agentCarryOn() }.buttonStyle(PrimaryButton())
-                } else {
-                    Text(o.hint).font(Night.font(10)).foregroundStyle(Night.innerMeta).lineLimit(2)
+                    Button("Carry on") { m.agentCarryOn() }.buttonStyle(PrimaryButton()).accessibilityHint(o.text)
                 }
+                Text(o.hint).font(Night.font(10)).foregroundStyle(Night.winText).lineLimit(2)
                 Spacer(minLength: 8)
                 cardButtons(o)
             }
@@ -299,6 +302,18 @@ struct PillView: View {
 
 extension Night {
     static let agentReply = Color(hex: 0x969299)
+}
+
+/// As easy to hit as the bright button beside it, without asking to be.
+private struct QuietButton: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(Night.font(12))
+            .foregroundStyle(Night.head)
+            .padding(.horizontal, 13).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8).fill(configuration.isPressed ? Night.nameChip : Night.keycapBg))
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(Night.keycapBorder, lineWidth: 1))
+    }
 }
 
 /// A small sign to press on a panel. Its name shows under the mouse, and VoiceOver reads it.

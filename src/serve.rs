@@ -93,13 +93,18 @@ pub fn meetings_changed() {
 
 /// What the pill, captions and agent panel should show now.
 pub fn overlay(state: &overlay::State) {
-    broadcast(&overlay_event(state));
+    broadcast(&state_event("overlay", state));
 }
 
-fn overlay_event(state: &overlay::State) -> Value {
+/// The captions' own window, while the pill shows something else.
+pub fn captions(state: &overlay::State) {
+    broadcast(&state_event("captions", state));
+}
+
+fn state_event(name: &str, state: &overlay::State) -> Value {
     let mut v = serde_json::to_value(state).unwrap_or(Value::Null);
     if let Value::Object(m) = &mut v {
-        m.insert("event".into(), json!("overlay"));
+        m.insert("event".into(), json!(name));
     }
     v
 }
@@ -167,7 +172,7 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             }));
             client.send(&status_event(&status::snapshot(), 0));
             // An app started again in the middle of something shows it too.
-            client.send(&overlay_event(&overlay::now()));
+            client.send(&state_event("overlay", &overlay::now()));
             CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
             let start = start.clone();
             let _ = std::thread::Builder::new().name("whisp-serve-client".into()).spawn(move || serve_client(stream, client, start));
