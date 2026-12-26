@@ -27,6 +27,10 @@ const ALONE_S: f32 = 1.0;
 /// Two sets of words this close (seconds of sound) are the same to read, or to act on.
 const SAME_TO_READ_S: f32 = 0.05;
 const SAME_TO_ACT_S: f32 = 0.3;
+/// After so many steps (100 ms each) without any sound the microphone is gone; a Bluetooth headset
+/// takes a while to give its first.
+const GONE: usize = 30;
+const SLOW_TO_OPEN: usize = 80;
 /// How long the end of a recording waits for a reading under way.
 const READ_WAIT: Duration = Duration::from_secs(5);
 
@@ -96,6 +100,8 @@ pub struct Listen {
     /// Heard, but less than a piece.
     rest: Vec<f32>,
     sound: Vec<f32>,
+    /// For how many steps the microphone has given nothing.
+    dry: usize,
     /// Where in `sound` the key went down that is held now.
     held: Option<usize>,
     pass: Option<Pass>,
@@ -105,7 +111,7 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], held: None, pass: None, last: None }
+        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], dry: 0, held: None, pass: None, last: None }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -113,9 +119,13 @@ impl Listen {
     pub fn step(&mut self, mic: &SharedBuffer, free: bool) -> Step {
         let fresh = mic.copy_from(self.at);
         self.at += fresh.len();
-        let fresh = self.to_16k.process(&fresh);
-        self.rest.extend(fresh);
+        self.rest.extend(self.to_16k.process(&fresh));
         self.held = if free { None } else { self.held.or(Some(self.sound.len())) };
+        // A headset that was taken off gives nothing more, not even silence.
+        self.dry = if fresh.is_empty() { self.dry + 1 } else { 0 };
+        if free && self.dry >= if self.sound.is_empty() { SLOW_TO_OPEN } else { GONE } {
+            return if self.spoke() { Step::Done } else { Step::Nobody };
+        }
         let mut news = Step::Nothing;
         while self.rest.len() >= PIECE {
             let piece: Vec<f32> = self.rest.drain(..PIECE).collect();

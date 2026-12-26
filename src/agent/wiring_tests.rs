@@ -177,3 +177,21 @@ fn a_reply_sent_with_the_key_counts_however_unsure_the_words_are() {
     let words = o.heard();
     assert_eq!((words.text.as_deref(), words.whose), (Some("make it Thursday"), Is::Them));
 }
+
+/// The headset is taken off: the microphone stays open and gives nothing more.
+#[test]
+fn a_microphone_that_gives_nothing_more_ends_the_recording() {
+    for (kind, heard_s, said) in [(Kind::Key, 1.0, false), (Kind::Key, 1.0, true), (Kind::FollowUp, 1.0, false), (Kind::App, 0.0, false)] {
+        let mut o = Office::new("dead-mic", |_| ("open the browser", 0.9));
+        let mut sound = room(heard_s);
+        if said {
+            talk(&mut sound, OWNER, -20.0, 0.1, 1.0);
+        }
+        o.open(kind);
+        assert_eq!(o.hears(&sound), Step::Nothing);
+        // The meter asks every 100 ms.
+        let listen = o.s.recording.as_ref().unwrap().listen.clone();
+        let over = (0..200).find_map(|i| Some(i / 10).zip(Some(listen.lock().unwrap().step(&o.mic, true)).filter(|step| *step != Step::Nothing)));
+        assert_eq!(over, Some((if heard_s > 0.0 { 2 } else { 7 }, if said { Step::Done } else { Step::Nobody })), "{kind:?}");
+    }
+}
