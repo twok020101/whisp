@@ -417,6 +417,15 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             engine()?.agent.escape();
             json!(true)
         }
+        // The pill's buttons while it listens.
+        "agent_send" => {
+            engine()?.agent.send();
+            json!(true)
+        }
+        "agent_discard" => {
+            engine()?.agent.discard();
+            json!(true)
+        }
         "agent_activity" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             let words = req.get("q").and_then(Value::as_str).map(agent::activity::query_words).unwrap_or_default();

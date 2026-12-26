@@ -18,6 +18,7 @@ pub mod appmap;
 pub mod brain;
 pub mod claude_code;
 pub mod docs;
+mod gesture;
 pub mod instant;
 pub mod mcp;
 pub mod owner;
@@ -45,7 +46,6 @@ use tokio::runtime::Runtime;
 
 use crate::audio::{self, MicRecorder, SharedBuffer};
 use crate::config::{self, Config};
-use crate::dictation::{Action, Gesture};
 use crate::live::{display_level, Heard, Pause};
 use crate::platform::{self, KeyEvent};
 use crate::shortcut::{self as keys, Shortcuts};
@@ -54,6 +54,7 @@ use crate::{dictionary, overlay};
 
 use brain::{Brain, BedrockModel, Conversation};
 use claude_code::{ClaudeCode, NotSignedIn};
+use gesture::Do;
 use memory::Memory;
 use policy::{Mode, Policy};
 use speech::{Hold, Speaker, Splitter};
@@ -270,6 +271,13 @@ fn push_level(levels: &mut Vec<f32>, level: f32) {
     levels.push(level);
     if levels.len() > overlay::LEVELS {
         levels.remove(0);
+    }
+}
+
+/// Says on the pill, for a moment, why nothing comes of what the user just did.
+fn sorry(why: &str) {
+    if overlay_on() {
+        overlay::flash(overlay::State { phase: overlay::Phase::Failed, text: why.into(), ..Default::default() }, Duration::from_millis(1_800));
     }
 }
 
@@ -1080,8 +1088,13 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
 
 /// What the session thread reacts to.
 enum Event {
-    Key(KeyEvent),
+    /// The agent's key, and when it moved (this thread may be busy opening a microphone).
+    Key(KeyEvent, Instant),
     Escape,
+    /// Act on what was said so far (the pill's button).
+    Send,
+    /// Forget what is being said; what whisp was doing goes on.
+    Discard,
     Wake(wake::Capture),
     Note(Note),
     /// The recording with this id heard a pause after speech. With what it said, when that
@@ -1112,12 +1125,20 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn key(&self, event: KeyEvent) {
-        let _ = self.tx.send(Event::Key(event));
+    pub fn key(&self, event: KeyEvent, at: Instant) {
+        let _ = self.tx.send(Event::Key(event, at));
     }
 
     pub fn escape(&self) {
         let _ = self.tx.send(Event::Escape);
+    }
+
+    pub fn send(&self) {
+        let _ = self.tx.send(Event::Send);
+    }
+
+    pub fn discard(&self) {
+        let _ = self.tx.send(Event::Discard);
     }
 
     pub fn listen(&self) {
@@ -1191,14 +1212,29 @@ impl Switch {
     }
 
     pub fn key(&self, event: KeyEvent) {
+        let at = Instant::now();
         if let Some(h) = self.handle().as_ref() {
-            h.key(event);
+            h.key(event, at);
         }
     }
 
     pub fn escape(&self) {
         if let Some(h) = self.handle().as_ref() {
             h.escape();
+        }
+    }
+
+    /// Acts on what was said so far, as a tap on the key does.
+    pub fn send(&self) {
+        if let Some(h) = self.handle().as_ref() {
+            h.send();
+        }
+    }
+
+    /// Forgets what is being said, and only that.
+    pub fn discard(&self) {
+        if let Some(h) = self.handle().as_ref() {
+            h.discard();
         }
     }
 
@@ -1238,6 +1274,17 @@ impl Source {
         }
     }
 
+    /// The same open microphone, but only what it heard from just before `at` on.
+    fn since(self, at: Instant) -> Source {
+        match self {
+            Source::Mic(rec) => {
+                let from = heard_from(rec.buffer.len(), rec.buffer.rate, at.elapsed());
+                Source::CutIn(cutin::CutIn { rec, lead: Vec::new(), from })
+            }
+            other => other,
+        }
+    }
+
     /// What was already heard before that (16 kHz).
     fn lead(&self) -> Vec<f32> {
         match self {
@@ -1257,6 +1304,14 @@ impl Source {
             }
         }
     }
+}
+
+/// People often start to speak a moment before the key is down.
+const BEFORE_PRESS: Duration = Duration::from_millis(500);
+
+/// Where in an open microphone's sound a request starts whose key went down `ago`.
+fn heard_from(len: usize, rate: u32, ago: Duration) -> usize {
+    len.saturating_sub(((ago + BEFORE_PRESS).as_secs_f32() * rate as f32) as usize)
 }
 
 /// How a recording started, which decides how it ends.
@@ -1357,6 +1412,8 @@ struct Recording {
     _meter: MeterStop,
     /// Hands-free (the meter may end it).
     free: Arc<AtomicBool>,
+    /// Somebody has said something in it (the meter tells).
+    spoke: Arc<AtomicBool>,
 }
 
 /// Stops a recording's meter when the recording goes away.
@@ -1392,9 +1449,7 @@ struct Session {
     ids: AtomicU64,
     /// The request that counts now; an older one still winding down gives up.
     current: Arc<AtomicU64>,
-    gesture: Gesture,
-    /// The key was pressed to end a keyless recording: its release means nothing.
-    swallow_up: bool,
+    key: gesture::Key,
     recording: Option<Recording>,
     working: Option<Working>,
     waiting_notes: Vec<Note>,
@@ -1502,8 +1557,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         tx: tx.clone(),
         ids: AtomicU64::new(0),
         current: Arc::new(AtomicU64::new(0)),
-        gesture: Gesture::default(),
-        swallow_up: false,
+        key: Default::default(),
         recording: None,
         working: None,
         waiting_notes: Vec::new(),
@@ -1549,8 +1603,10 @@ impl Session {
     fn run(&mut self, rx: Receiver<Event>) {
         for event in rx {
             match event {
-                Event::Key(k) => self.on_key(k),
+                Event::Key(k, at) => self.on_key(k, at),
                 Event::Escape => self.on_escape(),
+                Event::Send => self.send_now(None),
+                Event::Discard => self.discard(),
                 Event::Wake(capture) => {
                     // whisp saying the word itself is not the user calling it.
                     let own_voice = self.speaker.speaking() && sounds_like_wake_word(&self.speaker.saying());
@@ -1581,8 +1637,13 @@ impl Session {
                     let read = if let Event::Paused(_, read) = event { read } else { None };
                     let rec = self.recording.take();
                     if silent {
-                        drop(rec);
-                        overlay::hide();
+                        // They asked it to listen: say that it heard nothing. Its own few
+                        // seconds after an answer end without a word.
+                        if rec.is_some_and(|r| matches!(r.kind, Kind::Key | Kind::App)) {
+                            sorry("No speech heard");
+                        } else {
+                            overlay::hide();
+                        }
                         self.give_floor_back();
                     } else if let Some(rec) = rec {
                         self.finish(rec, read);
@@ -1609,12 +1670,14 @@ impl Session {
                     }
                 }
                 Event::Tick => self.tick(),
-                Event::Listen => {
-                    if self.recording.is_none() {
+                Event::Listen => match self.open() {
+                    None => {
                         self.take_floor();
                         self.start_recording(Kind::App, None);
                     }
-                }
+                    Some(gesture::Open { by_itself: true, spoke: false }) => self.take_over(Kind::App, Instant::now()),
+                    Some(_) => {}
+                },
                 Event::Stop => {
                     self.shut_down();
                     return;
@@ -1632,14 +1695,14 @@ impl Session {
         }
     }
 
-    /// The user is about to speak (the key, the wake word): whisp drops what it was saying, and
-    /// whatever the brain still adds to it stays unheard until it is clear what they want.
+    /// The user is about to speak (the key, the wake word): whisp falls silent. What it was
+    /// saying is only dropped once they have asked for something (`begin`): a brush of the key
+    /// or a word that sounded like its name costs a moment's pause, not the answer.
     fn take_floor(&mut self) {
         if self.speaker.speaking() {
             self.cut_off = Some(self.speaker.saying());
         }
         self.speaker.hold(Hold::Listening);
-        self.speaker.stop();
     }
 
     /// They said nothing for whisp to act on: it goes on with what it was saying, if it was.
@@ -1673,41 +1736,58 @@ impl Session {
         self.ids.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    fn on_key(&mut self, k: KeyEvent) {
-        // A recording the key did not start: a press ends it, like a hands-free one.
-        if let Some(rec) = &self.recording {
-            if rec.kind != Kind::Key {
-                if k == KeyEvent::Down {
-                    self.swallow_up = true;
-                    if let Some(rec) = self.recording.take() {
-                        self.finish(rec, None);
-                    }
-                }
-                return;
-            }
-        }
-        if k == KeyEvent::Up && std::mem::take(&mut self.swallow_up) {
-            return;
-        }
-        match self.gesture.on(k, Instant::now()) {
-            Some(Action::Start) => {
-                // Cut in: stop talking at once. The work goes on until the new request is in.
+    /// What is being recorded, as far as the key needs to know.
+    fn open(&self) -> Option<gesture::Open> {
+        self.recording.as_ref().map(|r| gesture::Open { by_itself: r.kind == Kind::FollowUp, spoke: r.spoke.load(Ordering::Relaxed) })
+    }
+
+    fn on_key(&mut self, k: KeyEvent, at: Instant) {
+        match self.key.on(k, at, self.open()) {
+            Do::Listen => {
+                // Cut in: it falls silent at once. The work goes on until the new request is in.
                 self.take_floor();
                 self.start_recording(Kind::Key, None);
             }
-            Some(Action::Finish) => {
-                if let Some(rec) = self.recording.take() {
-                    self.finish(rec, None);
-                }
-            }
-            Some(Action::Cancel) => {
-                self.recording = None;
-                overlay::hide();
-            }
-            None => {}
+            Do::TakeOver => self.take_over(Kind::Key, at),
+            Do::Send => self.send_now(None),
+            Do::SendSince(at) => self.send_now(Some(at)),
+            Do::Drop => self.discard(),
+            Do::Nothing => {}
         }
         if let Some(rec) = &self.recording {
-            rec.free.store(self.gesture.hands_free(), Ordering::Relaxed);
+            rec.free.store(!self.key.down(), Ordering::Relaxed);
+        }
+    }
+
+    /// The microphone was open for a reply and the user asked whisp to listen: it is theirs
+    /// from here on, without the few seconds' limit.
+    fn take_over(&mut self, kind: Kind, at: Instant) {
+        if let Some(rec) = self.recording.take() {
+            let Recording { source, _meter, .. } = rec;
+            drop(_meter);
+            self.start_from(kind, source.since(at));
+        }
+    }
+
+    /// Acts on the open recording now, or on what it heard `since` a moment.
+    fn send_now(&mut self, since: Option<Instant>) {
+        let Some(mut rec) = self.recording.take() else { return };
+        if rec.kind == Kind::FollowUp {
+            // Sent by hand, so it was meant for whisp, whoever it sounds like.
+            rec.kind = Kind::Key;
+        }
+        if let Some(at) = since {
+            rec.source = rec.source.since(at);
+            rec.began = at;
+        }
+        self.finish(rec, None);
+    }
+
+    /// Forgets what is being said, and nothing else: an answer or a task goes on.
+    fn discard(&mut self) {
+        if self.recording.take().is_some() {
+            log::info!("agent: not sent");
+            overlay::hide();
         }
     }
 
@@ -1721,7 +1801,6 @@ impl Session {
             activity::log().add(activity::Kind::Failed, "Stopped by you", "", false);
         }
         self.recording = None;
-        self.gesture = Gesture::default();
         self.stop_work();
     }
 
@@ -1776,8 +1855,8 @@ impl Session {
                 }
                 self.take_floor();
                 self.start_recording(Kind::FollowUp, None);
-            } else if idle && matches!(kind, Kind::Key | Kind::App) && overlay_on() {
-                overlay::flash(overlay::State { phase: overlay::Phase::Failed, text: "No speech heard".into(), ..Default::default() }, Duration::from_millis(1_200));
+            } else if self.recording.is_none() && matches!(kind, Kind::Key | Kind::App) {
+                sorry("No speech heard");
             } else if idle {
                 overlay::hide();
             }
@@ -1815,6 +1894,9 @@ impl Session {
                 Ok(r) => Source::Mic(r),
                 Err(e) => {
                     log::error!("microphone: {e:#}");
+                    if kind != Kind::FollowUp {
+                        sorry("Could not open the microphone");
+                    }
                     return;
                 }
             },
@@ -1863,13 +1945,15 @@ impl Session {
         let id = self.next_id();
         let meter_stop = Arc::new(AtomicBool::new(false));
         let free = Arc::new(AtomicBool::new(kind != Kind::Key));
+        let spoke = Arc::new(AtomicBool::new(false));
         let follow_up = (kind == Kind::FollowUp).then_some(self.cfg.agent.follow_up_seconds);
         {
-            let (buffer, start, stop, free, tx) = (
+            let (buffer, start, stop, free, spoke, tx) = (
                 source.buffer(),
                 source.start(),
                 meter_stop.clone(),
                 free.clone(),
+                spoke.clone(),
                 self.tx.clone(),
             );
             let quieter = self
@@ -1883,7 +1967,7 @@ impl Session {
             let lead = source.lead();
             std::thread::Builder::new()
                 .name("whisp-agent-meter".into())
-                .spawn(move || meter(id, buffer, start, lead, stop, free, follow_up, quieter, pause_s, reader, watch, tx))
+                .spawn(move || meter(id, buffer, start, lead, stop, free, spoke, follow_up, quieter, pause_s, reader, watch, tx))
                 .ok();
         }
         // Get the brain and the speech model ready while the user speaks.
@@ -1897,7 +1981,7 @@ impl Session {
             });
         }
         let began = if kind == Kind::Wake { Instant::now().checked_sub(Duration::from_millis(1_200)).unwrap_or_else(Instant::now) } else { Instant::now() };
-        self.recording = Some(Recording { id, kind, began, source, _meter: MeterStop(meter_stop), free });
+        self.recording = Some(Recording { id, kind, began, source, _meter: MeterStop(meter_stop), free, spoke });
     }
 
     /// Ends a recording and has it transcribed. `read`: what it said, when the pause that ended
@@ -2118,6 +2202,8 @@ fn meter(
     lead: Vec<f32>,
     stop: Arc<AtomicBool>,
     free: Arc<AtomicBool>,
+    // Set once something was said, for the key.
+    spoke: Arc<AtomicBool>,
     follow_up: Option<f32>,
     quieter: Option<f32>,
     // A silence this long ends what they are saying, hands-free.
@@ -2199,6 +2285,7 @@ fn meter(
             }
         }
         let heard = pause.frame(rms, secs, hands_free.then_some(wait));
+        spoke.store(pause.heard_speech(), Ordering::Relaxed);
         if show {
             overlay::show(&overlay::State {
                 phase: overlay::Phase::Listening,
@@ -2215,7 +2302,8 @@ fn meter(
                 return;
             }
         }
-        if hands_free && heard == Heard::Done {
+        // Asked again: the key may have gone down in this very moment, and then it decides.
+        if hands_free && heard == Heard::Done && free.load(Ordering::Relaxed) {
             // A reading under way is about to say what the recording holds: starting over
             // once the recording ends would only take longer.
             if reading.is_some_and(|(_, since)| since.elapsed() < READ_WAIT) {
@@ -2591,8 +2679,7 @@ mod tests {
             tx,
             ids: AtomicU64::new(0),
             current: Default::default(),
-            gesture: Gesture::default(),
-            swallow_up: false,
+            key: Default::default(),
             recording: None,
             working: None,
             waiting_notes: Vec::new(),
@@ -2639,6 +2726,63 @@ mod tests {
         s.on_escape();
         assert!(s.queue.is_empty());
         assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
+    }
+
+    /// A recording this session has open, in which somebody has spoken.
+    fn listening(s: &mut Session, kind: Kind) {
+        s.recording = Some(Recording {
+            id: 1,
+            kind,
+            began: Instant::now(),
+            source: Source::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE))),
+            _meter: MeterStop(Default::default()),
+            free: Arc::new(AtomicBool::new(true)),
+            spoke: Arc::new(AtomicBool::new(true)),
+        });
+    }
+
+    #[test]
+    fn gesture_a_tap_or_a_hold_sends_what_is_being_said_whoever_opened_the_microphone() {
+        for kind in [Kind::Key, Kind::App, Kind::Wake, Kind::FollowUp, Kind::CutIn] {
+            for held_ms in [90, 2_000] {
+                let (mut s, _rx, _asked) = silent_session("key-sends");
+                listening(&mut s, kind);
+                let pressed = Instant::now();
+                s.on_key(KeyEvent::Down, pressed);
+                let free = s.recording.as_ref().map(|r| r.free.load(Ordering::Relaxed));
+                assert_eq!(free, Some(false), "{kind:?}: goes on for as long as the key is down");
+                s.on_key(KeyEvent::Up, pressed + Duration::from_millis(held_ms));
+                assert!(s.recording.is_none(), "{kind:?} after {held_ms} ms");
+                assert_eq!(s.hearing, 1, "{kind:?}: its words are read");
+            }
+        }
+    }
+
+    #[test]
+    fn gesture_the_pill_sends_or_forgets_and_leaves_the_work_alone() {
+        let (mut s, _rx, asked) = silent_session("pill-buttons");
+        s.begin(request("how many mails do I have?"));
+        asked.recv_timeout(SOON).unwrap();
+        s.queue.push_back((Kind::Key, "and then this".into()));
+        listening(&mut s, Kind::Wake);
+        s.discard();
+        assert!(s.recording.is_none());
+        assert_eq!((s.hearing, s.queue.len()), (0, 1), "nothing is read, and what waits still waits");
+        assert!(!s.working.as_ref().unwrap().cancel.load(Ordering::Relaxed), "the task goes on");
+        listening(&mut s, Kind::Wake);
+        s.send_now(None);
+        assert_eq!(s.hearing, 1);
+        // Escape is still the way to stop all of it.
+        s.on_escape();
+        assert!(s.working.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_request_after_an_answer_starts_where_the_key_went_down() {
+        // 10 s of the room, then a press handled 0.3 s after it happened.
+        let from = heard_from(16_000 * 10, 16_000, Duration::from_millis(300));
+        assert_eq!(from, 16_000 * 10 - 16_000 * 8 / 10, "half a second before the press");
+        assert_eq!(heard_from(4_000, 16_000, Duration::ZERO), 0);
     }
 
     #[test]
@@ -2881,7 +3025,7 @@ mod tests {
         let reader = Arc::new(Reader { hear: Box::new(move |_| hears.to_owned()), request: Box::new(|t| t.to_owned()), open_first: Box::new(|_| {}) });
         {
             let (buffer, stop) = (buffer.clone(), stop.clone());
-            std::thread::spawn(move || meter(7, buffer, 0, Vec::new(), stop, Arc::new(AtomicBool::new(true)), None, None, pause_s, Some(reader), None, tx));
+            std::thread::spawn(move || meter(7, buffer, 0, Vec::new(), stop, Arc::new(AtomicBool::new(true)), Default::default(), None, None, pause_s, Some(reader), None, tx));
         }
         let frame = |loud: bool| -> Vec<f32> { (0..800).map(|i| if loud { if i % 2 == 0 { 0.2 } else { -0.2 } } else { 0.0 }).collect() };
         let began = Instant::now();
