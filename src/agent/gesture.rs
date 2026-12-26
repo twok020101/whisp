@@ -24,8 +24,10 @@ pub enum Do {
     Listen,
     /// The microphone is open already: from this press on it listens for the key.
     TakeOver,
-    /// Act on what was said.
+    /// Act on what was said: they tapped the key.
     Send,
+    /// They let go of the key after speaking: every word said while it was down is for whisp.
+    SendHeld,
     /// Act on what was said since this moment, not on what came before it.
     SendSince(Instant),
     /// The press belonged to another shortcut: drop what it opened, as if it never happened.
@@ -71,6 +73,7 @@ impl Key {
                     (true, true) => Do::Nothing,
                     // Held after an answer: what the room said before the press is not the request.
                     (false, false) if open.by_itself => Do::SendSince(press.at),
+                    (_, false) => Do::SendHeld,
                     _ => Do::Send,
                 }
             }
@@ -116,7 +119,7 @@ mod tests {
                     self.opened += 1;
                     self.open = Some(Open { by_itself: false, spoke: false });
                 }
-                Do::Send | Do::SendSince(_) => {
+                Do::Send | Do::SendHeld | Do::SendSince(_) => {
                     self.sent += 1;
                     self.open = None;
                 }
@@ -178,7 +181,8 @@ mod tests {
         let mut d = Desk::new();
         d.tap(0);
         d.says_something();
-        d.tap(4_000);
+        d.key(Down, 4_000);
+        assert_eq!(d.key(Up, 4_090), Do::Send, "a tap, not a hold: others may have been talking");
         assert_eq!(d.sent, 1);
         // Even one in which nothing was said yet: they changed their mind.
         d.tap(8_000);
@@ -191,7 +195,7 @@ mod tests {
         let mut d = Desk::new();
         assert_eq!(d.key(Down, 0), Do::Listen);
         assert!(d.key.down());
-        assert_eq!(d.key(Up, 2_000), Do::Send);
+        assert_eq!(d.key(Up, 2_000), Do::SendHeld);
         assert!(!d.key.down());
     }
 
@@ -200,7 +204,7 @@ mod tests {
         let mut d = Desk::new();
         d.answers();
         assert_eq!(d.key(Down, 1_000), Do::TakeOver, "nobody had spoken: it is the key's recording now");
-        assert_eq!(d.key(Up, 3_000), Do::Send);
+        assert_eq!(d.key(Up, 3_000), Do::SendHeld);
         // A colleague spoke before the press: that is not part of the request.
         d.answers();
         d.says_something();
@@ -224,7 +228,7 @@ mod tests {
         d.tap(0);
         d.says_something();
         assert_eq!(d.key(Down, 3_000), Do::Nothing, "the words said while holding used to be lost");
-        assert_eq!(d.key(Up, 5_000), Do::Send);
+        assert_eq!(d.key(Up, 5_000), Do::SendHeld);
     }
 
     #[test]

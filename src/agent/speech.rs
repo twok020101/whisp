@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Cuts streamed text into pieces worth speaking: whole sentences, or a long clause.
 #[derive(Debug, Default)]
@@ -163,6 +163,8 @@ struct Inner {
     wake: Condvar,
     child: Mutex<Option<Child>>,
     speaking: AtomicBool,
+    /// When it last stopped speaking.
+    silent_since: Mutex<Option<Instant>>,
     /// Bumped by `stop`, so a sentence queued before it is never said after it.
     epoch: AtomicU64,
     voice: String,
@@ -206,6 +208,7 @@ impl Speaker {
             wake: Condvar::new(),
             child: Mutex::new(None),
             speaking: AtomicBool::new(false),
+            silent_since: Mutex::default(),
             epoch: AtomicU64::new(0),
             voice: voice.to_owned(),
             rate: rate.clamp(90, 400),
@@ -249,12 +252,20 @@ impl Speaker {
                 let _ = child.kill();
             }
         }
-        self.inner.speaking.store(false, Ordering::SeqCst);
+        self.inner.fall_silent();
     }
 
     /// True while something is being said or waiting to be.
     pub fn speaking(&self) -> bool {
         self.inner.speaking.load(Ordering::SeqCst)
+    }
+
+    /// For how long it has been silent. None when it never spoke.
+    pub fn silent_for(&self) -> Option<Duration> {
+        if self.speaking() {
+            return Some(Duration::ZERO);
+        }
+        self.inner.silent_since.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed())
     }
 
     /// Falls silent at once but forgets nothing: `release` goes on from the same place.
@@ -325,6 +336,12 @@ impl Drop for Speaker {
 }
 
 impl Inner {
+    fn fall_silent(&self) {
+        if self.speaking.swap(false, Ordering::SeqCst) {
+            *self.silent_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
     fn run(&self) {
         // No voice set: the most natural one installed, else the system's own.
         let voice = if self.voice.is_empty() && cfg!(target_os = "macos") {
@@ -349,7 +366,7 @@ impl Inner {
                     // The natural voice runs ahead of the speaker: still speaking until it drains.
                     let playing = natural.playing();
                     if !playing {
-                        self.speaking.store(false, Ordering::SeqCst);
+                        self.fall_silent();
                         if let Ok(mut c) = self.current.lock() {
                             c.clear();
                         }
@@ -626,9 +643,12 @@ Lekha               hi_IN    # नमस्ते\n";
     #[test]
     fn stop_clears_the_queue() {
         let sp = Speaker::new("", 200);
+        assert_eq!(sp.silent_for(), None);
         sp.say("hello there");
+        assert_eq!(sp.silent_for(), Some(Duration::ZERO));
         sp.stop();
         sp.wait();
         assert!(!sp.speaking());
+        assert!(sp.silent_for().is_some_and(|s| s < Duration::from_secs(10)));
     }
 }

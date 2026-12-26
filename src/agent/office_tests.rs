@@ -1,0 +1,647 @@
+//! A task in an open office: what the microphone hears is followed through the whole session, to
+//! see that nobody but the asker can lose, change or stall it. People are tones (`listen::tests`):
+//! the asker is one pitch, the colleague another. Whisper is a function that tells who is in the
+//! sound it is given and says their line.
+
+use super::ears::{tests::{in_a_room, speech, Outcome}, Ears, Guard, Whose};
+use super::listen::tests::{model, room, talk, ANA, OWNER};
+use super::meant::testing::{lines, OFFICE_TALK};
+use super::overhear::{Overhear, Said};
+use super::tests::{mic_for, reads_with, Desk, Order};
+use super::*;
+
+const RATE: usize = audio::WHISPER_RATE as usize;
+const SOON: Duration = Duration::from_secs(10);
+const ASKED: &str = "Mail the March budget to Asha.";
+
+const SEND: &str = "press \"Send\" in Mail (send)";
+/// As loud as they asked, and like somebody who only sounds like them from further away: whisp
+/// knows the asker's voice, and can't tell whether this one is theirs.
+const NEAR: f32 = -20.0;
+const FAR: f32 = -32.0;
+
+/// What is said one after the other: who, how loud (dB), what.
+type Spoken = [(f32, f32, &'static str)];
+
+/// Who says what at the moment.
+type Lines = Arc<Mutex<(String, String)>>;
+
+struct Office {
+    d: Desk,
+    lines: Lines,
+}
+
+/// How much of this voice there is in some sound, in seconds.
+fn seconds_of(who: f32, sound: &[f32]) -> f32 {
+    let heard = |piece: &&[f32]| {
+        let v = model(piece).unwrap();
+        let mine = if who == OWNER { v[0] } else { v[1] };
+        mine > v[0].max(v[1]) * 0.6 && mine > 8.0
+    };
+    sound.chunks(RATE / 10).filter(heard).count() as f32 / 10.0
+}
+
+/// Somebody says something for so long, and then nobody does.
+fn says(who: f32, db: f32, secs: f32) -> Vec<f32> {
+    let mut sound = room(secs + 4.0);
+    talk(&mut sound, who, db, 0.3, 0.3 + secs);
+    sound
+}
+
+fn name(who: f32) -> Vec<f32> {
+    let mut name = room(0.8);
+    talk(&mut name, who, -20.0, 0.0, 0.8);
+    name
+}
+
+impl Office {
+    /// The session with nothing to do. `voice`: whether this Mac has the voice model.
+    fn new(name: &str, voice: bool) -> Self {
+        let mut around = Around::default();
+        around.voice = if voice { model } else { |_| None };
+        around.hears_voices = if voice { || true } else { || false };
+        let mut d = Desk::idle(name, around);
+        let mut cfg = (*d.s.cfg).clone();
+        cfg.agent.screen_names = false;
+        d.s.cfg = Arc::new(cfg);
+        let lines = Lines::default();
+        let say = lines.clone();
+        reads_with(&d.s.stt, Arc::new(move |sound| {
+            let lines = say.lock().unwrap();
+            let said = [(OWNER, &lines.0), (ANA, &lines.1)].into_iter().filter(|(who, _)| seconds_of(*who, sound) >= 0.3);
+            (said.map(|(_, line)| line.as_str()).collect::<Vec<_>>().join(" "), 0.9)
+        }));
+        Self { d, lines }
+    }
+
+    /// The asker has asked for something with the key, and it is at work on it.
+    fn at_work(name: &str, voice: bool) -> Self {
+        let mut o = Self::new(name, voice);
+        o.asks(Kind::Key, OWNER, ASKED);
+        assert!(o.d.told().contains(ASKED));
+        o
+    }
+
+    fn line(&self, who: f32, words: &str) {
+        let mut lines = self.lines.lock().unwrap();
+        *if who == OWNER { &mut lines.0 } else { &mut lines.1 } = words.to_owned();
+    }
+
+    /// One event, as the session's own thread would take it.
+    fn takes(&mut self, event: Event) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(event).unwrap();
+        drop(tx);
+        self.d.s.run(rx);
+    }
+
+    /// A recording of this kind that hears `sound`. Gives how it ended; its words were acted on.
+    fn records(&mut self, kind: Kind, lead: Vec<f32>, sound: &[f32]) -> Step {
+        let s = &mut self.d.s;
+        let mic = SharedBuffer::new(audio::WHISPER_RATE);
+        let hearing = Hearing { cfg: s.cfg.clone(), stt: s.stt.clone(), around: s.around.clone(), kind, voice: Is::Unsure, answer: false };
+        let mut capture = wake::Capture::of(mic.clone());
+        (capture.name, capture.before) = (lead, room(3.0));
+        let source = Source::Wake(capture);
+        let meter = MeterStop(Default::default());
+        let listen = s.listen(&hearing, &source, &meter.0);
+        let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+        s.recording = Some(Recording { id: 7, kind, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen: listen.clone() });
+        let mut over = Step::Nothing;
+        for fresh in sound.chunks(RATE / 10) {
+            mic.push(fresh);
+            over = listen.lock().unwrap().step(&mic, true);
+            if matches!(over, Step::Done | Step::Nobody) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2)); // what is being read is read quickly here
+        }
+        self.takes(if over == Step::Nobody { Event::Silent(7) } else { Event::Finished(7) });
+        if self.d.s.hearing > 0 {
+            let words = loop {
+                if let Event::Heard(words) = self.d.rx.recv_timeout(SOON).expect("it says what it read") {
+                    break words;
+                }
+            };
+            self.takes(Event::Heard(words));
+        }
+        over
+    }
+
+    /// What the session gets to hear of its other threads, until nobody is being listened to.
+    fn settles(&mut self, mic: &SharedBuffer, sound: &[f32]) {
+        let mut sound = sound.chunks(RATE / 10).map(<[f32]>::to_vec).chain(std::iter::repeat_with(|| room(0.1)));
+        let started = Instant::now();
+        while self.d.s.recording.is_some() || self.d.s.hearing > 0 {
+            assert!(started.elapsed() < SOON);
+            mic.push(&sound.next().unwrap());
+            while let Ok(event) = self.d.rx.recv_timeout(Duration::from_millis(5)) {
+                self.takes(event);
+            }
+        }
+    }
+
+    /// Whisp talks for `long` seconds, on speakers that its microphone hears, and somebody talks
+    /// from `at` seconds on. `line` says what they say, each time words are read.
+    fn talks_over(&mut self, long: f32, at: f32, near: &[f32], line: &mut dyn FnMut() -> &'static str) -> Outcome {
+        self.d.order(Order::Say("This is a long answer. It has two sentences."));
+        let started = Instant::now();
+        while !self.d.s.speaker.speaking() {
+            assert!(started.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let around = self.d.s.around.clone();
+        let names = self.d.s.cfg.agent.wake_words.clone();
+        let mut look = |sound: &[f32]| around.look(sound);
+        let who: Option<Whose> = if around.knows() { Some(&mut look) } else { None };
+        let mut words = None;
+        let mut read = |said: &Said| {
+            let text = line();
+            let counts = around.for_whisp(text, said.voice, &names);
+            words = counts.then(|| text.to_owned());
+            counts
+        };
+        let rate = audio::WHISPER_RATE;
+        let far = speech(long, 0.1, 210.0, 3);
+        let mut heard = in_a_room(&mut Ears::new(rate, rate), &mut Guard::default(), 60, &far, 0.2, near, at, who, &mut read);
+        if let Some((when, said)) = heard.listened.as_mut() {
+            // As `cutin::watch` hands it over; the rest of what they say is still to come.
+            let (words, lead) = (words.filter(|_| said.over), std::mem::take(&mut said.sound));
+            let mic = SharedBuffer::new(rate);
+            let (closed, _) = mpsc::channel();
+            let cut = cutin::CutIn { rec: MicRecorder::of(mic.clone(), closed), lead, from: 0, voice: said.voice, words };
+            self.takes(Event::CutIn(cut));
+            self.d.s.speaker.hold(Hold::Checking);
+            let rest = near.get(((*when - at) * RATE as f32) as usize..).unwrap_or_default().to_vec();
+            self.settles(&mic, &rest);
+        }
+        heard
+    }
+
+    /// Whisp works without a word while this is heard. Gives what was read as for whisp.
+    fn beside_the_work(&mut self, sound: &[f32], line: &mut dyn FnMut() -> &'static str) -> Vec<String> {
+        let (mut overhear, mut heard) = (Overhear::new(audio::WHISPER_RATE), Vec::new());
+        let s = &self.d.s;
+        let (around, names) = (s.around.clone(), s.cfg.agent.wake_words.clone());
+        for frame in room(3.0).chunks(RATE / 10).chain(sound.chunks(RATE / 10)) {
+            // The switch in `Session::listen_aside`'s `wake::Aside`.
+            if !(around.at_work.load(Ordering::Relaxed) && around.knows()) {
+                overhear.reset();
+                continue;
+            }
+            let Some(said) = overhear.push(frame, &mut |sound| around.look(sound)) else { continue };
+            let text = line();
+            if around.for_whisp(text, said.voice, &names) {
+                heard.push(text.to_owned());
+                self.takes(Event::Overheard(text.to_owned(), said.voice));
+            }
+        }
+        heard
+    }
+
+    /// Somebody presses the key, or says its name, and then this.
+    fn asks(&mut self, kind: Kind, who: f32, words: &str) {
+        self.line(who, words);
+        let lead = if kind == Kind::Wake { name(who) } else { Vec::new() };
+        self.records(kind, lead, &says(who, -20.0, 1.5));
+    }
+
+    /// The model finishes with this answer, and it has been said.
+    fn answers(&mut self, text: &'static str) {
+        self.d.answers(text);
+        self.d.s.speaker.stop();
+        let id = self.d.id().unwrap();
+        let listen = self.d.ends();
+        self.takes(Event::Done(id, listen));
+    }
+
+    /// Whisp asks whether to send the mail, aloud, and this is said in the room: who, how loud
+    /// and what, one after the other. Gives what it took for the answer.
+    fn asked_to_send(&mut self, said: &Spoken) -> Answer {
+        let s = &self.d.s;
+        s.speaker.release(Hold::Checking);
+        s.quiet.store(false, Ordering::Relaxed);
+        let mic = SharedBuffer::new(audio::WHISPER_RATE);
+        let closed = mic_for(&s.stt, mic.clone());
+        let core = s.core.clone();
+        let answer = std::thread::spawn(move || core.tools.front.confirm(SEND, &core.tools.question).answer);
+        let started = Instant::now();
+        while s.core.tools.question.waits().is_none() {
+            assert!(started.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Ten times as fast as in life: the microphone is open for a second here, not for ten.
+        let hears = |sound: &[f32]| {
+            for piece in sound.chunks(RATE / 10) {
+                mic.push(piece);
+                if closed.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut open = hears(&room(3.0));
+        for (who, db, words) in said {
+            self.line(*who, words);
+            open = open && hears(&says(*who, *db, 0.8));
+            // It may be asking again.
+            while open && s.speaker.speaking() {
+                open = hears(&room(0.1));
+            }
+            open = open && hears(&room(2.0));
+        }
+        while open {
+            assert!(started.elapsed() < 2 * SOON);
+            open = hears(&room(1.0));
+        }
+        // The microphone is closed. Without an answer the question stands on the card.
+        std::thread::sleep(Duration::from_millis(50));
+        let standing = !answer.is_finished();
+        s.cancel.store(standing, Ordering::Relaxed);
+        let answer = answer.join().unwrap();
+        s.cancel.store(false, Ordering::Relaxed);
+        s.speaker.hold(Hold::Checking);
+        answer
+    }
+
+    /// Whose voice whisp takes for its asker's.
+    fn asker(&self) -> Option<f32> {
+        let is = |who| self.d.s.around.look(&says(who, -20.0, 2.0)[RATE / 2..2 * RATE]).map(|l| l.is);
+        [OWNER, ANA].into_iter().find(|who| is(*who) == Some(Is::Them))
+    }
+
+    fn goes_on(&self, id: Option<u64>) -> bool {
+        self.d.id() == id && !self.d.s.cancel.load(Ordering::Relaxed) && self.d.s.stopped.is_none()
+    }
+}
+
+#[test]
+fn a_colleague_who_calls_it_for_nothing_does_not_become_the_asker() {
+    // What the colleague said after the name, none of it a request of their own.
+    for said in ["Hey Wisp, be quiet.", "Hey Wisp, hold on.", "Hey Wisp, no, the other file.", "Hey Wisp, carry on.", "Hey Wisp."] {
+        let mut o = Office::at_work("called-for-nothing", true);
+        assert_eq!(o.asker(), Some(OWNER));
+        let id = o.d.id();
+        o.asks(Kind::Wake, ANA, said);
+        if said == "Hey Wisp." {
+            // It listens for the request now, and none comes.
+            assert_eq!(o.records(Kind::Called, Vec::new(), &room(9.0)), Step::Nobody);
+        }
+        assert_eq!((o.asker(), o.goes_on(id)), (Some(OWNER), true), "after {said:?}");
+        o.d.s.end_pause();
+        o.d.s.speaker.stop();
+        // The asker goes on without the name, as after any answer: it is still their voice.
+        o.d.order(Order::Finish);
+        if said.contains("file") {
+            assert!(o.d.told().contains("the other file"));
+            o.d.order(Order::Finish);
+        }
+        o.d.ends();
+        o.d.s.working = None;
+        o.asks(Kind::FollowUp, OWNER, "And what about April?");
+        assert!(o.d.told().contains("what about April"));
+        assert_eq!(o.asker(), Some(OWNER), "{said:?}, and then the asker went on");
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn what_comes_after_the_task_belongs_to_whoever_asked_for_it() {
+    // Waiting its turn, and a colleague calls in between.
+    let mut o = Office::at_work("queue-owner", true);
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, open Slack.");
+    o.asks(Kind::Wake, ANA, "Hey Wisp, what's the score?");
+    o.asks(Kind::Wake, ANA, "Hey Wisp, carry on.");
+    assert_eq!((o.asker(), o.d.s.queue.len()), (Some(OWNER), 2));
+    o.answers("Sent.");
+    assert!(o.d.told().contains("open Slack"));
+    assert_eq!(o.asker(), Some(OWNER), "their own next request");
+    o.answers("It is open.");
+    assert!(o.d.told().contains("the score"));
+    assert_eq!(o.asker(), Some(ANA), "the colleague's request is the colleague's");
+    // News from a background task asks for nobody.
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, carry on.");
+    o.answers("Two nil.");
+    o.takes(Event::Note(Note { answer: false, task: "build".into(), text: "ready".into() }));
+    assert!(o.d.told().contains("<background>"));
+    assert_eq!(o.asker(), Some(ANA));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_task_that_is_carried_on_is_still_its_askers() {
+    // The name gets anyone in, so a colleague can stop it. The button brings it back.
+    let mut o = Office::at_work("carry-on-owner", true);
+    o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+    assert!(o.d.s.stopped.is_some());
+    o.takes(Event::CarryOn);
+    assert!(o.d.told().contains(ASKED));
+    assert_eq!(o.asker(), Some(OWNER));
+    // Pushed aside for something of the colleague's, and back again: each time it is about the right one.
+    o.asks(Kind::Wake, ANA, "Hey Wisp, stop and open Chess.");
+    assert!(o.d.told().contains("open Chess"));
+    assert_eq!(o.asker(), Some(ANA));
+    o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+    o.takes(Event::CarryOn);
+    assert!(o.d.told().contains("open Chess"));
+    assert_eq!(o.asker(), Some(ANA));
+    o.d.s.on_escape();
+    // The colleague's own request in between.
+    let mut o = Office::at_work("carry-on-later", true);
+    o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+    o.asks(Kind::Wake, ANA, "Hey Wisp, what's the score?");
+    assert!(o.d.told().contains("the score"));
+    o.answers("Two nil.");
+    assert_eq!(o.asker(), Some(ANA));
+    o.takes(Event::CarryOn);
+    assert!(o.d.told().contains(ASKED));
+    assert_eq!(o.asker(), Some(OWNER));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_yes_for_something_that_cant_be_undone_is_the_askers() {
+    use Answer::{No, Unclear, Yes};
+    let cases: [(&str, bool, &Spoken, Answer); 9] = [
+        ("the asker", true, &[(OWNER, NEAR, "Send it.")], Yes),
+        ("the asker, nobody else talking", true, &[(OWNER, NEAR, "Yes.")], Yes),
+        ("a colleague", true, &[(ANA, NEAR, "Yes, send it."), (ANA, NEAR, "Send it.")], Unclear),
+        ("a voice it can't tell", true, &[(OWNER, FAR, "Send it.")], Unclear),
+        ("a voice it can't tell, asked again", true, &[(OWNER, FAR, "Send it."), (OWNER, FAR, "Send it.")], Yes),
+        ("a voice it can't tell, no yes before", true, &[(OWNER, FAR, "I like it."), (OWNER, FAR, "Send it.")], Unclear),
+        ("a voice it can't tell, with a no", true, &[(OWNER, FAR, "No.")], No),
+        ("no voice model, the action's own word", false, &[(ANA, NEAR, "Send it.")], Yes),
+        ("no voice model, any other yes", false, &[(ANA, NEAR, "Yes, go ahead."), (ANA, NEAR, "Haan, okay.")], Unclear),
+    ];
+    for (who, voice, said, answer) in cases {
+        let mut o = Office::at_work("whose-yes", voice);
+        assert_eq!(o.asked_to_send(said), answer, "{who}");
+        o.d.s.on_escape();
+    }
+}
+
+/// A colleague talks for so long, in sentences with a breath between them.
+fn minute(who: f32, secs: f32) -> Vec<f32> {
+    let mut sound = room(secs);
+    let (mut at, mut i) = (0.2, 0);
+    while at < secs {
+        let long = [1.4, 3.2, 0.8, 5.0, 2.1][i % 5];
+        talk(&mut sound, who, NEAR, at, at + long);
+        (at, i) = (at + long + [0.4, 0.9, 0.25][i % 3], i + 1);
+    }
+    sound
+}
+
+#[test]
+fn a_colleague_talks_for_a_minute_and_nothing_changes() {
+    for voice in [true, false] {
+        let mut o = Office::at_work("a-minute", voice);
+        let id = o.d.id();
+        let mut next = lines(OFFICE_TALK).into_iter().cycle();
+        let mut line = || next.next().unwrap();
+        assert!(o.beside_the_work(&minute(ANA, 60.0), &mut line).is_empty());
+        assert!(o.goes_on(id) && o.d.s.pausing.is_none());
+        let heard = o.talks_over(25.0, 2.0, &minute(ANA, 23.0), &mut line);
+        // It falls silent for two seconds at most, and not again in the eight after that.
+        assert!(heard.pauses.iter().all(|p| p.1.is_some_and(|s| s < 2.1)), "{:?}", heard.pauses);
+        assert!(heard.pauses.windows(2).all(|p| p[1].0 - p[0].0 - p[0].1.unwrap() > 7.9), "{:?}", heard.pauses);
+        assert!(heard.listened.is_none() && o.goes_on(id));
+        o.d.told_nothing();
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn a_colleagues_sentence_as_whisp_starts_to_speak_is_talked_through() {
+    for (voice, said) in [(true, "Stop sending me those files, yaar."), (false, "Can you wait for me at the lift?"), (false, "No, I told him the numbers are fine.")] {
+        let mut o = Office::at_work("as-it-starts", voice);
+        let id = o.d.id();
+        let heard = o.talks_over(9.0, 0.2, &minute(ANA, 4.0), &mut || said);
+        assert!(heard.listened.is_none() && o.goes_on(id), "{said:?}: {:?}", heard.pauses);
+        assert!(heard.pauses.iter().all(|p| p.1.is_some_and(|s| s < 2.1)), "{said:?}: {:?}", heard.pauses);
+        o.d.told_nothing();
+        o.d.s.on_escape();
+    }
+}
+
+/// Says one word or two over whisp's voice: what became of the task.
+fn said_over_it(o: &mut Office, who: f32, secs: f32, words: &'static str) {
+    o.line(who, words);
+    let mut near = room(2.5);
+    talk(&mut near, who, NEAR, 0.0, secs);
+    o.talks_over(10.0, 6.5, &near, &mut || words);
+}
+
+#[test]
+fn a_colleagues_stop_can_stop_a_task_but_never_replace_or_lose_it() {
+    // Where it can't tell whose word it was, a plain stop counts at once: it may be the asker's.
+    // "Wait" and "no no no" only make it hold still for a moment. It can't tell without the voice
+    // model, and nor for a word this short from close by: half a second of anybody is hardly like them.
+    for (said, stops) in [("Stop.", true), ("Cancel that.", true), ("Wait.", false), ("No no no.", false)] {
+        let short = matches!(said, "Stop." | "Wait.");
+        for (voice, secs) in [(true, 1.4), (true, 0.7), (false, 0.7)].into_iter().filter(|(voice, _)| short || !voice) {
+            for aloud in [true, false] {
+                let mut o = Office::at_work("their-stop", voice);
+                let id = o.d.id();
+                if aloud {
+                    said_over_it(&mut o, ANA, secs, said);
+                } else {
+                    let mut sound = room(3.0);
+                    talk(&mut sound, ANA, NEAR, 0.2, 0.2 + secs);
+                    o.beside_the_work(&sound, &mut || said);
+                }
+                // (A silent task isn't listened to without the voice model.)
+                let counts = if voice { secs < 1.0 } else { aloud };
+                let (stopped, waits) = (o.d.s.stopped.is_some(), o.d.s.pausing.is_some());
+                assert_eq!((stopped, waits), (counts && stops, counts && !stops), "{said:?} for {secs} s, voice model: {voice}, aloud: {aloud}");
+                if waits {
+                    o.d.time_passes();
+                }
+                o.d.told_nothing();
+                if stopped {
+                    o.takes(Event::CarryOn);
+                    assert!(o.d.told().contains(ASKED), "all of it is still there");
+                    assert_eq!(o.asker().is_some(), voice);
+                } else {
+                    assert!(o.goes_on(id));
+                }
+                o.d.s.on_escape();
+            }
+        }
+    }
+}
+
+#[test]
+fn the_asker_stops_it_at_once_and_changes_it_without_starting_over() {
+    // Without the voice model only over its voice: a silent task isn't listened to then.
+    for (voice, aloud) in [(true, false), (true, true), (false, true)] {
+        for said in ["Stop.", "No, the other file."] {
+            let mut o = Office::at_work("the-asker", voice);
+            let id = o.d.id();
+            if aloud {
+                said_over_it(&mut o, OWNER, 0.7, said);
+            } else {
+                let mut sound = room(2.5);
+                talk(&mut sound, OWNER, NEAR, 0.2, 1.2);
+                assert_eq!(o.beside_the_work(&sound, &mut || said), [said]);
+            }
+            if said == "Stop." {
+                assert!(o.d.s.stopped.is_some() && o.d.s.cancel.load(Ordering::Relaxed), "voice model: {voice}, aloud: {aloud}");
+            } else {
+                assert!(o.goes_on(id), "voice model: {voice}, aloud: {aloud}");
+                o.d.order(Order::Finish);
+                assert!(o.d.told().contains("the other file"), "voice model: {voice}, aloud: {aloud}");
+            }
+            o.d.s.on_escape();
+        }
+    }
+}
+
+#[test]
+fn two_colleagues_at_once_are_nobody() {
+    let both = |secs: f32| {
+        let mut sound = minute(ANA, secs);
+        talk(&mut sound, 410.0, NEAR, 0.5, secs - 1.0);
+        sound
+    };
+    for voice in [true, false] {
+        let mut o = Office::at_work("two-of-them", voice);
+        let id = o.d.id();
+        // What Whisper makes of the two.
+        let mut line = || "No, stop, I said the other one, right?";
+        assert!(o.beside_the_work(&both(20.0), &mut line).is_empty());
+        let heard = o.talks_over(12.0, 2.0, &both(10.0), &mut || "so the budget I said Thursday but he is");
+        assert!(heard.listened.is_none() && o.goes_on(id), "{:?}", heard.pauses);
+        o.d.told_nothing();
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn after_an_answer_talk_between_colleagues_starts_nothing() {
+    // The first to speak is read, whoever it is; then their voice or their words say it was nobody.
+    for (voice, db) in [(true, NEAR), (true, FAR), (false, NEAR), (false, FAR)] {
+        for said in ["So did you send him the invoice?", "Haan, theek hai, let's go for lunch.", "I will be there by five."] {
+            let mut o = Office::at_work("after-it", voice);
+            o.d.order(Order::Finish);
+            o.d.ends();
+            o.d.s.working = None;
+            o.line(ANA, said);
+            let mut talk_on = room(21.0);
+            [(0.4, 3.0), (3.5, 5.0), (5.3, 9.0)].into_iter().for_each(|(from, to)| talk(&mut talk_on, ANA, db, from, to));
+            o.records(Kind::FollowUp, Vec::new(), &talk_on);
+            assert!(o.d.id().is_none() && o.d.s.queue.is_empty(), "{said:?}");
+            o.d.told_nothing();
+        }
+    }
+}
+
+#[test]
+fn what_a_colleague_says_while_it_waits_for_the_rest_is_no_order() {
+    for (said, voice) in [("Can you send me the deck by five?", false), ("Stop and open the other one.", false), ("Can you send me the deck by five?", true)] {
+        let mut o = Office::at_work("the-rest", voice);
+        let id = o.d.id();
+        o.asks(Kind::Wake, OWNER, "Hey Wisp, wait.");
+        assert!(o.d.s.pausing.is_some() && o.goes_on(id));
+        o.line(ANA, said);
+        o.records(Kind::More, Vec::new(), &says(ANA, NEAR, 1.5));
+        assert!(o.goes_on(id), "{said:?} threw the task away");
+        o.d.s.end_pause();
+        o.d.order(Order::Finish);
+        if voice {
+            o.d.told_nothing();
+        } else {
+            // It may be the asker's own "the March one", so the task hears of it, with the doubt.
+            let told = o.d.told();
+            assert!(told.contains(said) && told.contains("others talk in this room"), "{told}");
+        }
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn a_yes_after_the_asker_said_wait_is_not_taken_for_theirs() {
+    let mut o = Office::at_work("wait-then-yes", false);
+    let core = o.d.s.core.clone();
+    let _standing = core.tools.question.put(SEND);
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, wait.");
+    for said in ["Yes.", "Haan, okay.", "Go ahead."] {
+        o.line(ANA, said);
+        o.records(Kind::More, Vec::new(), &says(ANA, NEAR, 1.0));
+        assert_eq!(core.tools.question.answered(), None, "{said:?}");
+        o.d.s.pause(WAIT, true);
+    }
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, send it.");
+    assert_eq!(core.tools.question.answered(), Some(true));
+    o.d.s.on_escape();
+}
+
+/// `WHISP_SWEEP=file cargo test office_sweep -- --ignored --nocapture`: what every line of a file
+/// ("where it is from, seconds, words", with tabs) would do to a task.
+#[test]
+#[ignore = "a count for the report"]
+fn office_sweep() {
+    let all = std::fs::read_to_string(std::env::var("WHISP_SWEEP").unwrap()).unwrap();
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut said: Vec<(String, f32, String)> = all.lines().map(|l| l.splitn(3, '\t').collect::<Vec<_>>()).map(|l| (l[0].into(), l[1].parse().unwrap(), l[2].into())).collect();
+    said.extend(lines(OFFICE_TALK).into_iter().map(|l| ("list".to_owned(), 0.0, l.to_owned())));
+    let states = [("working", Doing::Working), ("speaking", Doing::Answering), ("after", Doing::After { asked: false }), ("after its question", Doing::After { asked: true })];
+    for (from, _, words) in &said {
+        for voice in [Is::Them, Is::Unsure, Is::Another] {
+            for (state, doing) in states {
+                for again in [false, true] {
+                    let what = meant::meant(words, Now { doing, how: How::Unasked(voice), again, more: false });
+                    if !matches!(what, Meant::Nothing | Meant::NeedsName) {
+                        *counts.entry(format!("{from} | {voice:?} | {state}{} | {what:?}", if again { " (said twice)" } else { "" })).or_default() += 1;
+                        if voice == Is::Unsure && !again && doing == Doing::Working {
+                            println!("  {from}: {words:?} {what:?}");
+                        }
+                    }
+                }
+            }
+            for question in [SEND, "delete ~/dev/notes.txt", "run git push origin main"] {
+                for others in [false, true] {
+                    let answer = meant::answer(words, How::Unasked(voice), others, question);
+                    if answer != Answer::Unclear {
+                        *counts.entry(format!("{from} | {voice:?} | asked {question:?}, others talk: {others} | {answer:?}")).or_default() += 1;
+                        if answer == Answer::Yes && voice == Is::Unsure {
+                            println!("  YES {from}: {words:?} to {question:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for from in said.iter().map(|s| &s.0).collect::<std::collections::BTreeSet<_>>() {
+        let of: Vec<_> = said.iter().filter(|s| s.0 == *from).collect();
+        println!("{from}: {} lines, {:.1} min", of.len(), of.iter().map(|s| s.1).sum::<f32>() / 60.0);
+    }
+    counts.iter().for_each(|(what, n)| println!("{n:4} {what}"));
+}
+
+#[test]
+fn a_colleague_who_takes_over_and_stops_again_leaves_the_task_to_carry_on() {
+    for finished in [true, false] {
+        let mut o = Office::at_work("taken-over", true);
+        o.asks(Kind::Wake, ANA, "Hey Wisp, stop and open Chess.");
+        assert!(o.d.told().contains("open Chess"));
+        if finished {
+            // Two answers that were cut short don't push it out either.
+            o.d.answers("It is open. Have fun with it.");
+            o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+            o.asks(Kind::Wake, ANA, "Hey Wisp, what's the score?");
+            assert!(o.d.told().contains("the score"));
+            o.d.answers("Two nil. It was a good game.");
+        }
+        o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+        // First what was stopped last: Chess, or the rest of what whisp said about it.
+        o.takes(Event::CarryOn);
+        if !finished {
+            assert!(o.d.told().contains("open Chess"));
+        }
+        o.takes(Event::CarryOn);
+        assert!(o.d.told().contains(ASKED), "finished: {finished}");
+        assert_eq!(o.asker(), Some(OWNER));
+        o.d.s.on_escape();
+    }
+}

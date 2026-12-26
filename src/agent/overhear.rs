@@ -41,9 +41,10 @@ pub struct Look {
 /// Reads some words: what was said, if it is for whisp.
 pub type Reader = Arc<dyn Fn(&Said) -> Option<String> + Send + Sync>;
 
-/// The owner's voice as this microphone heard it, and how loud it was.
+/// The voice of whoever asked for something as this microphone heard it, and how loud it was. It
+/// goes with their request: into the queue, through a stop and "carry on".
 #[derive(Debug, Clone, Default)]
-struct Known {
+pub struct Known {
     owner: Owner,
     level: Option<f32>,
     /// How they asked and on which microphone: what whisp learns of the user's voice by.
@@ -57,11 +58,13 @@ pub type VoiceModel = fn(&[f32]) -> Option<Vec<f32>>;
 /// What the session and its listeners tell each other.
 pub struct Around {
     pub voice: VoiceModel,
+    /// Whether this Mac has it.
+    pub hears_voices: fn() -> bool,
     /// The room as it was before the last request (16 kHz), without whisp's own voice.
     pub room: Mutex<Vec<f32>>,
     /// Whose request is being worked on.
     known: Mutex<Known>,
-    /// The one who just asked for something, until it is clear that it was a request.
+    /// The one who just called it, until the session has their words.
     asked: Mutex<Option<Known>>,
     /// A task runs, and nobody is on a call: a "stop" may come any moment.
     pub at_work: AtomicBool,
@@ -101,14 +104,30 @@ impl Around {
         Some(self.theirs(called).owner).filter(|o| !o.them.is_empty())
     }
 
-    /// The next words came without a call: whoever called last, for nothing, isn't their owner.
-    pub fn unasked(&self) {
-        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Whoever called it with the words that have just been read.
+    pub fn who_asked(&self) -> Option<Known> {
+        self.asked.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
-    /// What they said was a request, and is taken up now: from here on it is theirs.
-    pub fn taken_up(&self) {
-        if let Some(known) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).take() {
+    /// They only said the name, and what they say next is theirs too.
+    pub fn still_asks(&self, who: Option<Known>) {
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = who;
+    }
+
+    /// Whose request is being worked on.
+    pub fn whose(&self) -> Known {
+        self.known.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// A request that was stopped goes on: it is still whose it was.
+    pub fn belongs_to(&self, known: Known) {
+        *self.known.lock().unwrap_or_else(|e| e.into_inner()) = known;
+    }
+
+    /// A request is taken up: from here on it is about the one who asked `by` calling. Whoever only
+    /// called, for nothing or to change something, never gets here. None: the same person goes on.
+    pub fn taken_up(&self, by: Option<Known>) {
+        if let Some(known) = by {
             // Once per request, and only what this one brought: `by` is there when its own sample is.
             if let (Some((how, mic)), Some(print)) = (known.by.clone(), known.owner.them.first().cloned()) {
                 std::thread::spawn(move || crate::myvoice::learn_print(&print, how, &mic, chrono::Local::now().timestamp()));
@@ -119,7 +138,7 @@ impl Around {
 
     /// Whether anybody's voice is known to compare with.
     pub fn knows(&self) -> bool {
-        !self.known.lock().unwrap_or_else(|e| e.into_inner()).owner.them.is_empty() && crate::myvoice::get().is_some_and(|m| m.available())
+        !self.known.lock().unwrap_or_else(|e| e.into_inner()).owner.them.is_empty() && (self.hears_voices)()
     }
 
     /// Whether words nobody called whisp for are for it all the same, by what it is doing and
@@ -163,7 +182,8 @@ impl Around {
 impl Default for Around {
     fn default() -> Self {
         let voice = |sound: &[f32]| crate::myvoice::get()?.voice(sound);
-        Self { voice, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
+        let hears_voices = || crate::myvoice::get().is_some_and(|m| m.available());
+        Self { voice, hears_voices, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
     }
 }
 
@@ -457,16 +477,20 @@ mod tests {
     #[test]
     fn the_owner_changes_only_when_a_request_is_taken_up() {
         let around = Around::default();
-        let print = |x: f32| Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by: None };
-        *around.asked.lock().unwrap() = Some(print(1.0));
-        around.taken_up();
+        let print = |x: f32| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by: None });
+        let owner = || around.whose().owner.them[0].voice[0];
+        around.taken_up(print(1.0));
         // A false "hey wisp" from across the room, which came to nothing.
-        *around.asked.lock().unwrap() = Some(print(2.0));
-        assert_eq!(around.known.lock().unwrap().owner.them[0].voice, [1.0]);
+        around.still_asks(print(2.0));
+        assert_eq!(owner(), 1.0);
         // "No, do this instead", said over it: the same person goes on.
-        around.unasked();
-        around.taken_up();
-        assert_eq!(around.known.lock().unwrap().owner.them[0].voice, [1.0]);
+        around.taken_up(None);
+        assert_eq!(owner(), 1.0);
+        let before = around.whose();
+        around.taken_up(around.who_asked());
+        assert_eq!(owner(), 2.0);
+        around.belongs_to(before);
+        assert_eq!(owner(), 1.0);
     }
 
     #[test]

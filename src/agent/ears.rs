@@ -534,7 +534,7 @@ pub(crate) mod tests {
 
     /// Something like speech: syllables of a buzz whose pitch and colour change from one to the
     /// next, so that two voices don't look like echoes of each other.
-    fn speech(secs: f32, amp: f32, pitch: f32, mut seed: u32) -> Vec<f32> {
+    pub(crate) fn speech(secs: f32, amp: f32, pitch: f32, mut seed: u32) -> Vec<f32> {
         let mut dice = || {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (seed >> 8) as f32 / (1u32 << 24) as f32

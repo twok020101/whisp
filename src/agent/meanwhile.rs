@@ -26,8 +26,8 @@ pub struct Meanwhile(Mutex<Task>);
 struct Task {
     /// Which request it is. 0: its model has finished, or none runs.
     id: u64,
-    /// Said, and not handed over yet. `true`: surely for whisp.
-    words: Vec<(String, bool)>,
+    /// Said, and not handed over yet: what the model will be told.
+    words: Vec<String>,
     /// The model was told something in this reply. Its other steps were decided before that, so
     /// they come back too.
     told: bool,
@@ -54,13 +54,22 @@ impl Meanwhile {
     }
 
     /// Hands words to the running task. False when its model has just finished: they need a turn
-    /// of their own then.
+    /// of their own then. `sure`: they are surely for whisp.
     pub fn add(&self, text: &str, sure: bool) -> bool {
+        self.tell(note(text, sure))
+    }
+
+    /// The same for what was said after "Hey Wisp, wait" or "no", when it can't tell by whom.
+    pub fn add_rest(&self, text: &str) -> bool {
+        self.tell(rest(text))
+    }
+
+    fn tell(&self, note: String) -> bool {
         let mut task = self.task();
         if task.id == 0 {
             return false;
         }
-        task.words.push((text.to_owned(), sure));
+        task.words.push(note);
         true
     }
 
@@ -136,8 +145,7 @@ impl Task {
         if self.words.is_empty() {
             return None;
         }
-        let said: Vec<String> = std::mem::take(&mut self.words).iter().map(|(text, sure)| note(text, *sure)).collect();
-        Some(format!("<meanwhile>{}</meanwhile>", said.join("\n")))
+        Some(format!("<meanwhile>{}</meanwhile>", std::mem::take(&mut self.words).join("\n")))
     }
 }
 
@@ -150,6 +158,14 @@ fn note(text: &str, sure: bool) -> String {
              or ends this task, follow it. Otherwise go on as if you had not heard it, and don't mention it."
         )
     }
+}
+
+fn rest(text: &str) -> String {
+    format!(
+        "The user told you to hold on, and then this was said near the Mac: \"{text}\". Most likely it is the rest of what they \
+         want: change course accordingly. But others talk in this room. If it makes no sense for this task it was for one of \
+         them: go on as if you had not heard it, and don't mention it."
+    )
 }
 
 const NOT_RUN: &str = "This step was not run. If nothing changes, call it again.";

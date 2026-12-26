@@ -27,6 +27,12 @@ const ALONE_S: f32 = 1.0;
 /// Two sets of words this close (seconds of sound) are the same to read, or to act on.
 const SAME_TO_READ_S: f32 = 0.05;
 const SAME_TO_ACT_S: f32 = 0.3;
+/// After so many steps (100 ms each) without any sound the microphone is gone; a Bluetooth headset
+/// takes a while to give its first.
+const GONE: usize = 30;
+const SLOW_TO_OPEN: usize = 80;
+/// How long it waits for the first word (the floor's own patience).
+const PATIENCE_S: f32 = 8.0;
 /// How long the end of a recording waits for a reading under way.
 const READ_WAIT: Duration = Duration::from_secs(5);
 
@@ -74,7 +80,7 @@ pub enum Ended {
     Itself,
     /// They tapped the key or pressed Send.
     Sent,
-    /// They let go of the key they had held: all of it is for whisp.
+    /// They let go of the key they had held: all that was said while it was down is for whisp.
     Held,
 }
 
@@ -91,11 +97,17 @@ pub struct Listen {
     request: Request,
     /// Made with the first sound, on the thread that listens: it looks at the room's voices first.
     floor: Option<Floor>,
+    /// Where in `sound` the floor began: at 0, or after a noise that was taken for speech.
+    anew: usize,
     at: usize,
     to_16k: Resampler,
     /// Heard, but less than a piece.
     rest: Vec<f32>,
     sound: Vec<f32>,
+    /// For how many steps the microphone has given nothing.
+    dry: usize,
+    /// Where in `sound` the key went down that is held now.
+    held: Option<usize>,
     pass: Option<Pass>,
     last: Option<(Vec<Range<usize>>, String)>,
 }
@@ -103,7 +115,7 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], pass: None, last: None }
+        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, last: None }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -111,8 +123,13 @@ impl Listen {
     pub fn step(&mut self, mic: &SharedBuffer, free: bool) -> Step {
         let fresh = mic.copy_from(self.at);
         self.at += fresh.len();
-        let fresh = self.to_16k.process(&fresh);
-        self.rest.extend(fresh);
+        self.rest.extend(self.to_16k.process(&fresh));
+        self.held = if free { None } else { self.held.or(Some(self.sound.len())) };
+        // A headset that was taken off gives nothing more, not even silence.
+        self.dry = if fresh.is_empty() { self.dry + 1 } else { 0 };
+        if free && self.dry >= if self.sound.is_empty() { SLOW_TO_OPEN } else { GONE } {
+            return if self.spoke() { Step::Done } else { Step::Nobody };
+        }
         let mut news = Step::Nothing;
         while self.rest.len() >= PIECE {
             let piece: Vec<f32> = self.rest.drain(..PIECE).collect();
@@ -146,7 +163,8 @@ impl Listen {
         let Some(floor) = &self.floor else { return news };
         let heard_s = self.sound.len() as f32 / RATE as f32;
         match floor.now() {
-            Now::Read => self.start_reading(floor.yours()),
+            Now::Read => self.start_reading(self.yours()),
+            Now::Done if self.only_a_noise(heard_s) => {}
             Now::Done => return Step::Done,
             Now::Talking => {}
             now => {
@@ -164,6 +182,37 @@ impl Listen {
             }
         }
         news
+    }
+
+    /// They have finished, but with what? whisp's own chime, a click of the key or a cough is
+    /// short, and has no words in it. Then it goes on waiting for the first word, for as long as it
+    /// would have. Its reading may still be under way: the end of the recording waits for it too.
+    fn only_a_noise(&mut self, heard_s: f32) -> bool {
+        const SHORT_S: f32 = 1.0;
+        let of = self.yours();
+        if heard_s > self.begin.patience_s.unwrap_or(PATIENCE_S) || focus::seconds(&of) > SHORT_S {
+            return false;
+        }
+        let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
+        if let Some(pass) = self.pass.as_ref().filter(|p| same(&p.of)) {
+            return self.sound.len() - pass.upto < READ_WAIT.as_secs() as usize * RATE;
+        }
+        let Some((_, text)) = self.last.take_if(|(read, text)| same(read) && (self.request)(text).is_some_and(|asked| asked.is_empty())) else {
+            return false;
+        };
+        self.last = (!self.begin.lead.is_empty()).then(|| (vec![], text));
+        self.anew = of.last().map_or(self.sound.len(), |r| r.end.min(self.sound.len()));
+        self.floor = None;
+        for piece in self.sound.split_off(self.anew).chunks(PIECE) {
+            self.hear(piece);
+        }
+        true
+    }
+
+    /// The stretches of `sound` with their words.
+    fn yours(&self) -> Vec<Range<usize>> {
+        let of = self.floor.as_ref().map(Floor::yours).unwrap_or_default();
+        of.into_iter().map(|r| r.start + self.anew..r.end + self.anew).collect()
     }
 
     fn wait_after(&self, text: &str) -> f32 {
@@ -188,7 +237,7 @@ impl Listen {
         let Some(pass) = self.pass.take() else { return Step::Nothing };
         let asked = (self.request)(&text);
         if let Some(floor) = &mut self.floor {
-            floor.words(pass.upto, if self.begin.by_words { asked.as_deref().unwrap_or("") } else { "" });
+            floor.words(pass.upto.saturating_sub(self.anew), if self.begin.by_words { asked.as_deref().unwrap_or("") } else { "" });
         }
         self.last = Some((pass.of, text));
         Step::Read(asked)
@@ -216,10 +265,16 @@ impl Listen {
                 self.hear(piece);
             }
         }
-        let of = self.floor.as_ref().map(Floor::yours).unwrap_or_default();
+        let mut of = self.yours();
+        let since = self.held.unwrap_or(0);
         // They sent it, so they did speak, whatever it sounds like (a cold, a whisper).
-        if ended == Ended::Held || (ended == Ended::Sent && of.is_empty()) {
+        if (ended == Ended::Held && since == 0) || (ended == Ended::Sent && of.is_empty()) {
             return ([&self.begin.lead, all].concat(), None);
+        }
+        // Held to go on with a request that was open already: before that, others may have talked.
+        if ended == Ended::Held {
+            of = of.into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain(std::iter::once(since..self.sound.len())).collect();
+            return (self.sound_of(&of), None);
         }
         let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
         if self.pass.as_ref().is_some_and(|p| same(&p.of)) {
@@ -228,7 +283,9 @@ impl Listen {
                 self.has_read(text);
             }
         }
-        (self.sound_of(&of), self.last.take().filter(|(read, _)| same(read)).map(|(_, text)| text))
+        // Nothing in it, but they sent it: who it is was in doubt when it was read, and isn't now.
+        let counts = |text: &str| ended == Ended::Itself || !text.is_empty();
+        (self.sound_of(&of), self.last.take().filter(|(read, text)| same(read) && counts(text)).map(|(_, text)| text))
     }
 
     pub fn from(&self) -> usize {
@@ -263,7 +320,7 @@ impl Listen {
     pub fn level(&self) -> f32 {
         const LATELY: usize = 4 * PIECE;
         let now = self.sound.len();
-        let theirs = || self.floor.as_ref().and_then(|f| f.yours().last().map(|r| r.end)).is_some_and(|end| end + LATELY > now);
+        let theirs = || self.yours().last().is_some_and(|r| r.end + LATELY > now);
         if self.spoke() && !theirs() {
             return 0.0;
         }
@@ -393,6 +450,25 @@ pub(super) mod tests {
         assert_eq!((over, heard_s, read.len()), (Step::Nothing, 9.0, 0));
         assert_eq!(listen.end(&sound, Ended::Held), (sound, None));
         assert!(listen.has_sample(), "whose voice it is was heard all the same");
+    }
+
+    #[test]
+    fn a_hold_in_an_open_request_adds_all_that_is_said_and_not_what_the_room_said_before() {
+        let mut sound = room(11.0);
+        talk(&mut sound, OWNER, -20.0, 0.0, 1.5);
+        talk(&mut sound, ANA, -28.0, 1.8, 5.5);
+        talk(&mut sound, ANA, -34.0, 8.0, 10.0); // a whisper, as far as the floor knows
+        let mut listen = Listen::new(Begin { lead: name(), ..begin(Opened::Wake) }, Arc::new(|_| "open the report and".into()), Box::new(|t| Some(t.into())));
+        let mic = SharedBuffer::new(WHISPER_RATE);
+        for (i, fresh) in sound.chunks(PIECE).enumerate() {
+            mic.push(fresh);
+            listen.step(&mic, i < 60);
+        }
+        let words = listen.end(&sound, Ended::Held).0;
+        let words_s = words.len() as f32 / RATE as f32;
+        assert!((7.0..8.8).contains(&words_s), "the name and the request (2.2 s), and the 5 s it was held: {words_s:.2} s");
+        // (Whisper's sound fades in and out for a few milliseconds.)
+        assert_eq!(words[words.len() - 4 * RATE..][..3 * RATE], sound[7 * RATE..10 * RATE], "what was said while it was held is all there");
     }
 
     #[test]
