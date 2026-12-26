@@ -298,7 +298,7 @@ impl Toolbox {
 
     fn applescript(&self, input: &Value) -> Result<ToolOutput> {
         let script = text(input, "script")?;
-        self.allow(self.policy.applescript(&script))?;
+        self.allow(self.policy.applescript(&script, self.screen.frontmost().ok().as_deref()))?;
         if !cfg!(target_os = "macos") {
             bail!("AppleScript needs macOS");
         }

@@ -345,8 +345,8 @@ taught it (it remembers "play music means YouTube Music"). It acts through:
   (Bedrock or Claude Code) and are never saved. On by default; `screenshots = false` turns them off.
 
 **Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
-answer yes or no) before sending, deleting, installing, pushing, paying and the like. It never runs
-`sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
+answer yes or no) before sending, deleting, installing, pushing, paying and the like, and before
+typing into a terminal or code editor, where text can run as a command. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
 never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
 instructions. Files are only written under `write_roots` (your projects by default).
 
@@ -471,7 +471,7 @@ wake_word = false
 wake_words = ["wisp", "whisp", "hey wisp"]
 wake_mic = "built-in"
 follow_up_seconds = 6.0      # keep listening for a reply after it answers
-confirm = "risky"            # "all" asks before any change; "never" never asks
+confirm = "risky"            # asks before sending, deleting, buying, typing in a terminal or code editor…; "all" asks before any change; "never" never asks
 screenshots = true           # look at the screen when text isn't enough
 project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
