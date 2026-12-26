@@ -17,6 +17,10 @@ app/build.sh target/release/whisp   # Whisp.app, on a Mac
 CI runs the tests and clippy on Linux for every push, and builds and tests on Apple Silicon for
 pull requests.
 
+whisper.cpp is patched while it builds: `.cargo/config.toml` hands `patches/whisper.cmake` to
+cmake. After changing the patch, run `cargo clean -p whisper-rs-sys`, since cargo does not watch
+that file. If an update of `whisper-rs` changes the lines it edits, the build stops and says so.
+
 Please do not run `cargo fmt --all`: the repo is not formatted with rustfmt's defaults, and it
 would rewrite every file. Match the style of the code around your change.
 

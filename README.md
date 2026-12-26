@@ -438,7 +438,7 @@ notes_dir = "/Users/you/Notes/whisp"
 captions = true              # live captions in a floating panel during calls
 
 [models]
-whisper = "ggml-large-v3-turbo-q5_0.bin"
+whisper = "ggml-large-v3-turbo-whisp-q5_0.bin"   # whisp's own: docs/speech-model.md
 unload_after_minutes = 10    # frees ~1 GB when idle
 
 [llm]
@@ -501,7 +501,8 @@ call and is freed after 10 idle minutes. Transcribing uses the GPU for a second 
 ## Development
 
 `cargo test` runs anywhere; the macOS parts (shortcuts, paste, call detection, Teams audio, probe)
-are stubbed on other systems. CI builds and tests on an Apple Silicon runner.
+are stubbed on other systems. whisper.cpp gets a small [patch](patches/whisper.cmake) while it builds,
+for quicker short dictations. CI builds and tests on an Apple Silicon runner.
 
 ## Releasing
 

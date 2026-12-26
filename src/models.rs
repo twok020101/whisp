@@ -2,12 +2,15 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
-use crate::config::Models;
+use crate::config::{self, Config, Models, OLD_SPEECH_MODEL, SPEECH_MODEL};
+use crate::stt::Transcriber;
 
 pub struct ModelFile {
     pub name: String,
@@ -16,19 +19,29 @@ pub struct ModelFile {
     pub min_bytes: u64,
     /// A `.tar.bz2` that unpacks into a folder called `name`.
     pub archive: bool,
+    /// What the file must be, for the one whisp publishes itself.
+    pub sha256: Option<&'static str>,
+}
+
+/// Where whisp publishes its own speech model, and what the file must be. The workflow
+/// `speech-model.yml` makes it and checks it against this.
+const SPEECH_MODEL_URL: &str = "https://github.com/twok020101/whisp/releases/download/speech-model-1/ggml-large-v3-turbo-whisp-q5_0.bin";
+const SPEECH_MODEL_SHA256: &str = "839d87a8b9a60795f6ffeb06f778e30c626dd6665556edf64fc124d58db322df";
+
+fn whisper_file(name: &str) -> ModelFile {
+    let own = name == SPEECH_MODEL;
+    ModelFile {
+        url: if own { SPEECH_MODEL_URL.into() } else { format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}") },
+        min_bytes: if name.contains("tiny") { 30_000_000 } else { 100_000_000 },
+        name: name.to_owned(),
+        archive: false,
+        sha256: own.then_some(SPEECH_MODEL_SHA256),
+    }
 }
 
 pub fn wanted(models: &Models) -> Vec<ModelFile> {
     vec![
-        ModelFile {
-            url: format!(
-                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{}",
-                models.whisper
-            ),
-            min_bytes: if models.whisper.contains("tiny") { 30_000_000 } else { 100_000_000 },
-            name: models.whisper.clone(),
-            archive: false,
-        },
+        whisper_file(&models.whisper),
         ModelFile {
             url: format!(
                 "https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}",
@@ -37,6 +50,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 500_000,
             name: models.vad.clone(),
             archive: false,
+            sha256: None,
         },
         // Speaker models from sherpa-onnx's GitHub releases (Apache-2.0), for telling voices
         // apart in meetings. Not on Hugging Face, so they download where it is blocked.
@@ -48,6 +62,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 3_000_000,
             name: models.segmentation.clone(),
             archive: true,
+            sha256: None,
         },
         ModelFile {
             url: format!(
@@ -57,6 +72,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 5_000_000,
             name: models.speaker_embedding.clone(),
             archive: false,
+            sha256: None,
         },
     ]
 }
@@ -92,11 +108,7 @@ pub async fn pull_files(models: &Models, files: Vec<ModelFile>, from: Option<&Pa
             None => download(&file, &fetched).await?,
         }
         if fetched.exists() {
-            let size = std::fs::metadata(&fetched)?.len();
-            if size < file.min_bytes {
-                let _ = std::fs::remove_file(&fetched);
-                bail!("{} is only {size} bytes; the download looks wrong", file.name);
-            }
+            check(&file, &fetched)?;
             println!("  sha256 {}", sha256_file(&fetched)?);
         }
         if file.archive && fetched.exists() {
@@ -117,8 +129,14 @@ pub async fn fetch_quietly(models: &Models, file: &ModelFile) -> Result<()> {
 
 /// The same, calling `progress(bytes so far, total bytes or 0)` as it goes, at most every 1%.
 pub async fn fetch_with_progress(models: &Models, file: &ModelFile, mut progress: impl FnMut(u64, u64)) -> Result<()> {
+    // One at a time: two downloads of a file would write the same part of it.
+    static FETCHING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = FETCHING.lock().await;
     std::fs::create_dir_all(&models.dir)?;
     let dest = models.dir.join(&file.name);
+    if dest.exists() {
+        return Ok(()); // it came down while this one waited
+    }
     let fetched = if file.archive { models.dir.join(format!("{}.tar.bz2", file.name)) } else { dest.clone() };
     let resp = reqwest::get(&file.url).await?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
@@ -138,17 +156,52 @@ pub async fn fetch_with_progress(models: &Models, file: &ModelFile, mut progress
         }
     }
     out.sync_all()?;
+    check(file, &part)?;
     std::fs::rename(&part, &fetched)?;
-    let size = std::fs::metadata(&fetched)?.len();
-    if size < file.min_bytes {
-        let _ = std::fs::remove_file(&fetched);
-        bail!("{} is only {size} bytes; the download looks wrong", file.name);
-    }
     if file.archive {
         unpack(&fetched, &models.dir)?;
         std::fs::remove_file(&fetched)?;
     }
     Ok(())
+}
+
+/// Removes a downloaded file that isn't the model it should be, and says so.
+fn check(file: &ModelFile, fetched: &Path) -> Result<()> {
+    let size = std::fs::metadata(fetched)?.len();
+    let wrong = if size < file.min_bytes {
+        format!("is only {size} bytes")
+    } else if file.sha256.is_some_and(|want| !sha256_file(fetched).is_ok_and(|got| got == want)) {
+        "is not the file whisp published".to_owned()
+    } else {
+        return Ok(());
+    };
+    let _ = std::fs::remove_file(fetched);
+    bail!("{} {wrong}; the download looks wrong", file.name);
+}
+
+/// How long until the next try when the new speech model could not be downloaded: at login the
+/// network is often not up yet.
+const TRY_AGAIN: Duration = Duration::from_secs(30 * 60);
+
+/// Brings down whisp's own speech model on a Mac that still uses the one before it, changes over,
+/// and removes the old one. The old one goes on working in the meantime.
+pub async fn change_over(models: Models, stt: Arc<Transcriber>) {
+    log::info!("downloading whisp's own speech model; the old one stays in use until it is here");
+    while let Err(e) = fetch_quietly(&models, &whisper_file(SPEECH_MODEL)).await {
+        log::info!("the new speech model is not here yet: {e:#}");
+        tokio::time::sleep(TRY_AGAIN).await;
+    }
+    match Config::load(None) {
+        // Unless another one was chosen while it came down.
+        Ok(cfg) if cfg.models.whisper == SPEECH_MODEL => {
+            stt.change_model(cfg.models.whisper_path());
+            let _ = std::fs::remove_file(cfg.models.dir.join(OLD_SPEECH_MODEL));
+            config::set_live(Arc::new(cfg));
+            log::info!("changed over to whisp's own speech model");
+        }
+        Ok(_) => {}
+        Err(e) => log::warn!("the new speech model is used after a restart: {e:#}"),
+    }
 }
 
 async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
@@ -227,7 +280,10 @@ mod tests {
     fn urls_follow_the_configured_names() {
         let m = Models::default();
         let w = wanted(&m);
-        assert!(w[0].url.ends_with("/ggml-large-v3-turbo-q5_0.bin"));
+        assert!(w[0].url.starts_with("https://github.com/twok020101/whisp/") && w[0].url.ends_with(&format!("/{SPEECH_MODEL}")));
+        assert!(w[0].sha256.is_some());
+        let stock = &wanted(&Models { whisper: "ggml-small.bin".into(), ..Models::default() })[0];
+        assert!(stock.url.ends_with("ggerganov/whisper.cpp/resolve/main/ggml-small.bin") && stock.sha256.is_none());
         assert!(w[1].url.contains("whisper-vad"));
         assert!(w[2].archive && w[2].url.ends_with("pyannote-segmentation-3-0.tar.bz2"));
         assert!(w[3].url.ends_with("campplus_sv_zh_en_16k-common_advanced.onnx"));
@@ -251,6 +307,18 @@ mod tests {
         unpack(&archive, &dir).unwrap();
         assert_eq!(std::fs::read(dir.join("seg/model.onnx")).unwrap(), b"abc");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_wrong_download_is_removed() {
+        let p = std::env::temp_dir().join(format!("whisp-check-{}", std::process::id()));
+        let file = |min_bytes, sha256| ModelFile { name: "m".into(), url: String::new(), min_bytes, archive: false, sha256 };
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        std::fs::write(&p, "abc").unwrap();
+        assert!(check(&file(3, Some(abc)), &p).is_ok() && check(&file(3, None), &p).is_ok());
+        assert!(check(&file(4, None), &p).is_err() && !p.exists());
+        std::fs::write(&p, "abd").unwrap();
+        assert!(check(&file(3, Some(abc)), &p).is_err() && !p.exists());
     }
 
     #[test]
