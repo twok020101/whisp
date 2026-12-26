@@ -349,6 +349,23 @@ fn at_least_a_second(sound: &[f32]) -> std::borrow::Cow<'_, [f32]> {
     out.into()
 }
 
+/// The room as it was before the key (16 kHz), from after whisp's own last words on: out of the
+/// speakers they are the loudest there is, and next to them the asker would pass for a colleague
+/// further away. None when too little is left; what was known of the room before is better.
+fn without_its_voice(mut room: Vec<f32>, silent_for: Option<Duration>) -> Option<Vec<f32>> {
+    const FADES: Duration = Duration::from_millis(500);
+    const ENOUGH: usize = 3 * audio::WHISPER_RATE as usize;
+    let Some(silent_for) = silent_for else { return Some(room) };
+    let since = (silent_for.saturating_sub(FADES).as_secs_f32() * audio::WHISPER_RATE as f32) as usize;
+    if room.len() > since {
+        if since < ENOUGH {
+            return None;
+        }
+        room.drain(..room.len() - since);
+    }
+    Some(room)
+}
+
 /// What there is to know of a recording like this as it begins.
 fn begin(hearing: &Hearing, mic: &SharedBuffer) -> Begin {
     let Hearing { cfg, around, kind, .. } = hearing;
@@ -2370,7 +2387,11 @@ impl Session {
         let room = match source {
             Source::Wake(c) => c.before.clone(),
             _ if !kind.asks() || self.speaker.speaking() => return,
-            _ => self._wake.as_ref().filter(|_| same()).map(wake::Listener::room).unwrap_or_default(),
+            _ => {
+                let room = self._wake.as_ref().filter(|_| same()).map(wake::Listener::room).unwrap_or_default();
+                let Some(room) = without_its_voice(room, self.speaker.silent_for()) else { return };
+                room
+            }
         };
         *self.around.room.lock().unwrap_or_else(|e| e.into_inner()) = room;
     }

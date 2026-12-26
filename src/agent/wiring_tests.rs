@@ -195,3 +195,24 @@ fn a_microphone_that_gives_nothing_more_ends_the_recording() {
         assert_eq!(over, Some((if heard_s > 0.0 { 2 } else { 7 }, if said { Step::Done } else { Step::Nobody })), "{kind:?}");
     }
 }
+
+/// whisp has just answered out of the speakers, and they press the key for the next request.
+#[test]
+fn its_own_answer_is_not_the_room_the_key_is_pressed_in() {
+    let mut before = room(12.0);
+    talk(&mut before, 800.0, -18.0, 0.0, 7.6);
+    let heard = |room: Vec<f32>| {
+        let mut o = Office::new("own-voice", |_| ("open the report", 0.9));
+        *o.s.around.room.lock().unwrap() = room;
+        let mut sound = super::listen::tests::room(12.0);
+        talk(&mut sound, OWNER, -28.0, 0.8, 3.0);
+        o.open(Kind::Key);
+        o.hears(&sound)
+    };
+    // (With all 12 seconds of `before` as the room, the floor takes them for a colleague further away.)
+    let silent_for = |s: f32| Some(Duration::from_secs_f32(s));
+    assert_eq!(heard(without_its_voice(before.clone(), silent_for(4.4)).unwrap()), Step::Done);
+    let seconds = |silent_for| without_its_voice(before.clone(), silent_for).map(|room| room.len() as f32 / RATE);
+    assert_eq!((seconds(None), seconds(silent_for(60.0))), (Some(12.0), Some(12.0)));
+    assert_eq!((seconds(silent_for(0.0)), seconds(silent_for(2.0))), (None, None), "too little: what it knew before stays");
+}
