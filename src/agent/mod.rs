@@ -312,6 +312,10 @@ impl Hearing {
 
     /// What it says (16 kHz, only words that are to be read).
     fn words(&self, sound: &[f32], whose: Is) -> String {
+        #[cfg(test)]
+        if let Some(text) = tests::reads(&self.stt, sound) {
+            return text;
+        }
         let heard = if self.answer { hear_answer(&self.cfg, &self.stt, sound) } else { hear(&self.cfg, &self.stt, sound, self.kind == Kind::Wake) };
         let (text, sure) = heard.unwrap_or_else(|e| {
             log::error!("agent: could not transcribe: {e:#}");
@@ -1772,7 +1776,7 @@ impl Session {
             match event {
                 Event::Key(k, at) => self.on_key(k, at),
                 Event::Escape => self.on_escape(),
-                Event::Send => self.send_now(None),
+                Event::Send => self.send_now(None, self.key.down()),
                 Event::Discard => self.discard(),
                 Event::Answer(yes, at) => self.core.tools.question.click(yes, at),
                 Event::CarryOn => {
@@ -1984,8 +1988,9 @@ impl Session {
                 self.start_recording(Kind::Key, None);
             }
             Do::TakeOver => self.take_over(Kind::Key, at),
-            Do::Send => self.send_now(None),
-            Do::SendSince(at) => self.send_now(Some(at)),
+            Do::Send => self.send_now(None, false),
+            Do::SendHeld => self.send_now(None, true),
+            Do::SendSince(at) => self.send_now(Some(at), true),
             Do::Drop => self.discard(),
             Do::Nothing => {}
         }
@@ -2004,8 +2009,9 @@ impl Session {
         }
     }
 
-    /// Acts on the open recording now, or on what it heard `since` a moment.
-    fn send_now(&mut self, since: Option<Instant>) {
+    /// Acts on the open recording now, or on what it heard `since` a moment. `held`: they let go of
+    /// the key they had held.
+    fn send_now(&mut self, since: Option<Instant>, held: bool) {
         let Some(mut rec) = self.recording.take() else { return };
         if rec.kind.by_itself() {
             // Sent by hand, so it was meant for whisp, whoever it sounds like.
@@ -2016,7 +2022,6 @@ impl Session {
             rec.began = at;
             rec.listen = self.listen(&rec.hearing, &rec.source);
         }
-        let held = !rec.free.load(Ordering::Relaxed);
         self.finish(rec, if held { Ended::Held } else { Ended::Sent });
     }
 
@@ -3052,8 +3057,23 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 }
 
 #[cfg(test)]
+mod wiring_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What stands in for Whisper in a test, by its session's transcriber.
+    static READERS: Mutex<Vec<(usize, listen::Read)>> = Mutex::new(Vec::new());
+
+    pub(super) fn reads_with(stt: &Arc<Transcriber>, read: listen::Read) {
+        READERS.lock().unwrap().push((Arc::as_ptr(stt) as usize, read));
+    }
+
+    pub(super) fn reads(stt: &Arc<Transcriber>, sound: &[f32]) -> Option<String> {
+        let reader = READERS.lock().unwrap().iter().rfind(|(of, _)| *of == Arc::as_ptr(stt) as usize).map(|(_, read)| read.clone());
+        reader.map(|read| read(sound))
+    }
 
     /// A brain that works on a request until it is stopped.
     struct Busy(Sender<String>);
@@ -3076,7 +3096,7 @@ mod tests {
     }
 
     /// A session without a microphone or a voice, its events, and what its brain was asked.
-    fn silent_session(name: &str) -> (Session, Receiver<Event>, Receiver<String>) {
+    pub(super) fn silent_session(name: &str) -> (Session, Receiver<Event>, Receiver<String>) {
         let (asked_tx, asked) = mpsc::channel();
         let (session, rx) = session_of(name, false, |_| Box::new(Busy(asked_tx)));
         (session, rx, asked)
@@ -3619,7 +3639,7 @@ mod tests {
         assert_eq!((s.hearing, s.queue.len()), (0, 1), "nothing is read, and what waits still waits");
         assert!(!s.working.as_ref().unwrap().cancel.load(Ordering::Relaxed), "the task goes on");
         listening(&mut s, Kind::Wake);
-        s.send_now(None);
+        s.send_now(None, false);
         assert_eq!(s.hearing, 1);
         // Escape is still the way to stop all of it.
         s.on_escape();

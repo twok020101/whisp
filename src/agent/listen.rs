@@ -74,7 +74,7 @@ pub enum Ended {
     Itself,
     /// They tapped the key or pressed Send.
     Sent,
-    /// They let go of the key they had held: all of it is for whisp.
+    /// They let go of the key they had held: all that was said while it was down is for whisp.
     Held,
 }
 
@@ -96,6 +96,8 @@ pub struct Listen {
     /// Heard, but less than a piece.
     rest: Vec<f32>,
     sound: Vec<f32>,
+    /// Where in `sound` the key went down that is held now.
+    held: Option<usize>,
     pass: Option<Pass>,
     last: Option<(Vec<Range<usize>>, String)>,
 }
@@ -103,7 +105,7 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], pass: None, last: None }
+        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], held: None, pass: None, last: None }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -113,6 +115,7 @@ impl Listen {
         self.at += fresh.len();
         let fresh = self.to_16k.process(&fresh);
         self.rest.extend(fresh);
+        self.held = if free { None } else { self.held.or(Some(self.sound.len())) };
         let mut news = Step::Nothing;
         while self.rest.len() >= PIECE {
             let piece: Vec<f32> = self.rest.drain(..PIECE).collect();
@@ -216,10 +219,16 @@ impl Listen {
                 self.hear(piece);
             }
         }
-        let of = self.floor.as_ref().map(Floor::yours).unwrap_or_default();
+        let mut of = self.floor.as_ref().map(Floor::yours).unwrap_or_default();
+        let since = self.held.unwrap_or(0);
         // They sent it, so they did speak, whatever it sounds like (a cold, a whisper).
-        if ended == Ended::Held || (ended == Ended::Sent && of.is_empty()) {
+        if (ended == Ended::Held && since == 0) || (ended == Ended::Sent && of.is_empty()) {
             return ([&self.begin.lead, all].concat(), None);
+        }
+        // Held to go on with a request that was open already: before that, others may have talked.
+        if ended == Ended::Held {
+            of = of.into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain([since..self.sound.len()]).collect();
+            return (self.sound_of(&of), None);
         }
         let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
         if self.pass.as_ref().is_some_and(|p| same(&p.of)) {
@@ -393,6 +402,25 @@ pub(super) mod tests {
         assert_eq!((over, heard_s, read.len()), (Step::Nothing, 9.0, 0));
         assert_eq!(listen.end(&sound, Ended::Held), (sound, None));
         assert!(listen.has_sample(), "whose voice it is was heard all the same");
+    }
+
+    #[test]
+    fn a_hold_in_an_open_request_adds_all_that_is_said_and_not_what_the_room_said_before() {
+        let mut sound = room(11.0);
+        talk(&mut sound, OWNER, -20.0, 0.0, 1.5);
+        talk(&mut sound, ANA, -28.0, 1.8, 5.5);
+        talk(&mut sound, ANA, -34.0, 8.0, 10.0); // a whisper, as far as the floor knows
+        let mut listen = Listen::new(Begin { lead: name(), ..begin(Opened::Wake) }, Arc::new(|_| "open the report and".into()), Box::new(|t| Some(t.into())));
+        let mic = SharedBuffer::new(WHISPER_RATE);
+        for (i, fresh) in sound.chunks(PIECE).enumerate() {
+            mic.push(fresh);
+            listen.step(&mic, i < 60);
+        }
+        let words = listen.end(&sound, Ended::Held).0;
+        let words_s = words.len() as f32 / RATE as f32;
+        assert!((7.0..8.8).contains(&words_s), "the name and the request (2.2 s), and the 5 s it was held: {words_s:.2} s");
+        // (Whisper's sound fades in and out for a few milliseconds.)
+        assert_eq!(words[words.len() - 4 * RATE..][..3 * RATE], sound[7 * RATE..10 * RATE], "what was said while it was held is all there");
     }
 
     #[test]
