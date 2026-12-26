@@ -313,11 +313,11 @@ impl Hearing {
     /// What it says (16 kHz, only words that are to be read).
     fn words(&self, sound: &[f32], whose: Is) -> String {
         let sound = &*at_least_a_second(sound);
+        let heard = || if self.answer { hear_answer(&self.cfg, &self.stt, sound) } else { hear(&self.cfg, &self.stt, sound, self.kind == Kind::Wake) };
+        #[cfg(not(test))]
+        let heard = heard();
         #[cfg(test)]
-        if let Some(text) = tests::reads(&self.stt, sound) {
-            return text;
-        }
-        let heard = if self.answer { hear_answer(&self.cfg, &self.stt, sound) } else { hear(&self.cfg, &self.stt, sound, self.kind == Kind::Wake) };
+        let heard = tests::reads(&self.stt, sound).map_or_else(heard, Ok);
         let (text, sure) = heard.unwrap_or_else(|e| {
             log::error!("agent: could not transcribe: {e:#}");
             Default::default()
@@ -2034,7 +2034,7 @@ impl Session {
         if let Some(at) = since {
             rec.source = rec.source.since(at);
             rec.began = at;
-            rec.listen = self.listen(&rec.hearing, &rec.source);
+            rec.listen = self.listen(&rec.hearing, &rec.source, &rec._meter.0);
         }
         self.finish(rec, if held { Ended::Held } else { Ended::Sent });
     }
@@ -2375,7 +2375,7 @@ impl Session {
     }
 
     /// Follows a recording: what is read at each pause, and when it is over.
-    fn listen(&self, hearing: &Hearing, source: &Source) -> Arc<Mutex<Listen>> {
+    fn listen(&self, hearing: &Hearing, source: &Source, over: &Arc<AtomicBool>) -> Arc<Mutex<Listen>> {
         let kind = hearing.kind;
         let begin = Begin {
             from: source.start(),
@@ -2390,13 +2390,14 @@ impl Session {
         // "Open Chrome and…": Chrome is opened while the rest is still being said. Not in a call,
         // not while a task runs (it has the screen), not for words said over an answer, which may
         // be a correction, and not in a voice that nobody called whisp with and it doesn't know.
+        // Nor once the recording is `over`: they may have thrown it away while it was read.
         let early = self.cfg.agent.instant && self.call == Call::None && self.working.is_none() && !matches!(kind, Kind::CutIn | Kind::More);
-        let (core, me, opened) = (self.core.clone(), hearing.clone(), Mutex::new(None::<String>));
+        let (core, me, over, opened) = (self.core.clone(), hearing.clone(), over.clone(), Mutex::new(None::<String>));
         let read = move |sound: &[f32]| {
             let whose = me.whose(sound);
             let text = me.words(sound, whose);
             log::info!("agent: read at a pause: \"{text}\"");
-            let first = me.request(&text).and_then(|request| instant::opens_first(&request)).filter(|_| early && whose == Is::Them);
+            let first = me.request(&text).and_then(|request| instant::opens_first(&request)).filter(|_| early && whose == Is::Them && !over.load(Ordering::Relaxed));
             let mut opened = opened.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(app) = first.filter(|app| opened.as_deref() != Some(app)) {
                 if let Some(done) = instant::open_app(&app, &core.tools) {
@@ -2423,7 +2424,7 @@ impl Session {
         let free = Arc::new(AtomicBool::new(kind != Kind::Key));
         let spoke = Arc::new(AtomicBool::new(false));
         let hearing = Hearing { cfg: self.cfg.clone(), stt: self.stt.clone(), around: self.around.clone(), kind, voice: source.voice(), answer: false };
-        let listen = self.listen(&hearing, &source);
+        let listen = self.listen(&hearing, &source, &meter_stop);
         {
             let (mic, listen, stop, free, spoke, tx) = (source.buffer(), listen.clone(), meter_stop.clone(), free.clone(), spoke.clone(), self.tx.clone());
             let chime = self.cfg.dictation.sounds && kind == Kind::Wake;
@@ -3078,13 +3079,16 @@ mod tests {
     use super::*;
 
     /// What stands in for Whisper in a test, by its session's transcriber.
-    static READERS: Mutex<Vec<(usize, listen::Read)>> = Mutex::new(Vec::new());
+    static READERS: Mutex<Vec<(usize, Reader)>> = Mutex::new(Vec::new());
 
-    pub(super) fn reads_with(stt: &Arc<Transcriber>, read: listen::Read) {
+    /// Gives the words, and how sure they are.
+    pub(super) type Reader = Arc<dyn Fn(&[f32]) -> (String, f32) + Send + Sync>;
+
+    pub(super) fn reads_with(stt: &Arc<Transcriber>, read: Reader) {
         READERS.lock().unwrap().push((Arc::as_ptr(stt) as usize, read));
     }
 
-    pub(super) fn reads(stt: &Arc<Transcriber>, sound: &[f32]) -> Option<String> {
+    pub(super) fn reads(stt: &Arc<Transcriber>, sound: &[f32]) -> Option<(String, f32)> {
         let reader = READERS.lock().unwrap().iter().rfind(|(of, _)| *of == Arc::as_ptr(stt) as usize).map(|(_, read)| read.clone());
         reader.map(|read| read(sound))
     }
@@ -3619,7 +3623,7 @@ mod tests {
     fn listening(s: &mut Session, kind: Kind) {
         let hearing = Hearing { cfg: s.cfg.clone(), stt: s.stt.clone(), around: s.around.clone(), kind, voice: Is::Unsure, answer: false };
         let source = Source::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE)));
-        let listen = s.listen(&hearing, &source);
+        let listen = s.listen(&hearing, &source, &Arc::default());
         let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
         s.recording = Some(Recording { id: 1, kind, began: Instant::now(), source, _meter: MeterStop(Default::default()), free, spoke, hearing, listen });
     }

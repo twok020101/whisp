@@ -17,7 +17,7 @@ struct Office {
 }
 
 impl Office {
-    fn new(name: &str, says: impl Fn(&[f32]) -> String + Send + Sync + 'static) -> Self {
+    fn new(name: &str, says: impl Fn(&[f32]) -> (&'static str, f32) + Send + Sync + 'static) -> Self {
         let (mut s, rx, _) = silent_session(name);
         let mut around = Around::default();
         around.voice = model;
@@ -29,7 +29,8 @@ impl Office {
         let seen = read.clone();
         reads_with(&s.stt, Arc::new(move |sound| {
             seen.lock().unwrap().push(sound.to_vec());
-            says(sound)
+            let (words, sure) = says(sound);
+            (words.to_owned(), sure)
         }));
         Self { s, rx, mic: SharedBuffer::new(audio::WHISPER_RATE), read }
     }
@@ -42,9 +43,10 @@ impl Office {
     fn open(&mut self, kind: Kind) {
         let hearing = Hearing { cfg: self.s.cfg.clone(), stt: self.s.stt.clone(), around: self.s.around.clone(), kind, voice: Is::Unsure, answer: false };
         let source = self.source();
-        let listen = self.s.listen(&hearing, &source);
+        let meter = MeterStop(Default::default());
+        let listen = self.s.listen(&hearing, &source, &meter.0);
         let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
-        self.s.recording = Some(Recording { id: 1, kind, began: Instant::now(), source, _meter: MeterStop(Default::default()), free, spoke, hearing, listen });
+        self.s.recording = Some(Recording { id: 1, kind, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen });
     }
 
     /// What the meter does, without waiting for it: hears `sound` as it comes in. What that came to.
@@ -90,7 +92,7 @@ fn a_tap_sends_the_askers_words_and_a_hold_everything_said_while_it_was_down() {
     talk(&mut sound, OWNER, -20.0, 0.5, 2.5);
     talk(&mut sound, ANA, -30.0, 3.0, 8.5);
     for kind in [Kind::Wake, Kind::App, Kind::Key, Kind::CutIn] {
-        let mut o = Office::new("tap-sends", |_| "open Chrome".into());
+        let mut o = Office::new("tap-sends", |_| ("open Chrome", 0.9));
         o.mic.push(&sound);
         o.open(kind);
         let pressed = Instant::now();
@@ -101,7 +103,7 @@ fn a_tap_sends_the_askers_words_and_a_hold_everything_said_while_it_was_down() {
         assert!(theirs > 1.7 && hers < 0.6, "{kind:?}: Whisper got {theirs:.1} s of the asker and {hers:.1} s of the colleague");
     }
     // Held from the start: whoever holds the key decides what counts.
-    let mut o = Office::new("hold-sends", |_| "open Chrome".into());
+    let mut o = Office::new("hold-sends", |_| ("open Chrome", 0.9));
     o.mic.push(&sound);
     o.open(Kind::Key);
     o.s.send_now(None, true);
@@ -115,7 +117,7 @@ fn a_word_of_one_syllable_is_long_enough_for_whisper() {
     for (kind, word_s) in [(Kind::Key, 0.15), (Kind::Key, 0.25), (Kind::FollowUp, 0.2), (Kind::CutIn, 0.3)] {
         let mut sound = room(5.0);
         talk(&mut sound, OWNER, -20.0, 0.8, 0.8 + word_s);
-        let mut o = Office::new("short", |_| "yes".into());
+        let mut o = Office::new("short", |_| ("yes", 0.9));
         o.open(kind);
         assert_eq!(o.hears(&sound), Step::Done);
         let rec = o.s.recording.take().unwrap();
@@ -127,4 +129,51 @@ fn a_word_of_one_syllable_is_long_enough_for_whisper() {
     }
     let short = |seconds: f32| at_least_a_second(&vec![0.1; (seconds * RATE) as usize]).len() as f32 / RATE;
     assert_eq!((short(0.0), short(0.3), short(0.4), short(1.2)), (0.0, 0.3, 1.0, 1.2), "nothing and a click stay what they are");
+}
+
+/// "Open the browser and…", a pause, and Whisper is slow: they throw it away while it is read.
+#[test]
+fn nothing_is_opened_for_a_request_that_was_thrown_away() {
+    for keep in [true, false] {
+        let mut sound = room(2.2);
+        talk(&mut sound, OWNER, -20.0, 0.2, 1.4);
+        let (reads, reading) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (reads, wait) = (Mutex::new(reads), Mutex::new(wait));
+        let mut o = Office::new("thrown-away", move |_| {
+            reads.lock().unwrap().send(()).unwrap();
+            let _ = wait.lock().unwrap().recv_timeout(SOON);
+            ("open the browser and", 0.9)
+        });
+        o.open(Kind::Key);
+        assert_eq!(o.hears(&sound), Step::Nothing);
+        reading.recv_timeout(SOON).expect("it is read at the pause");
+        if !keep {
+            o.s.discard();
+        }
+        go.send(()).unwrap();
+        let since = Instant::now();
+        while o.s.core.did.lock().unwrap().is_empty() && since.elapsed() < Duration::from_millis(if keep { 20_000 } else { 500 }) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(!o.s.core.did.lock().unwrap().is_empty(), keep);
+    }
+}
+
+/// A soft reply in a voice it can't place, and Whisper isn't sure of the words: they are left out,
+/// for it may be the room. Then they tap the key, so it was them.
+#[test]
+fn a_reply_sent_with_the_key_counts_however_unsure_the_words_are() {
+    let mut sound = room(2.4);
+    talk(&mut sound, OWNER, -30.0, 0.2, 1.5);
+    let mut o = Office::new("sent-anyway", |_| ("make it Thursday", 0.4));
+    o.open(Kind::FollowUp);
+    o.hears(&sound);
+    let since = Instant::now();
+    while o.read.lock().unwrap().is_empty() && since.elapsed() < SOON {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    o.s.send_now(None, false);
+    let words = o.heard();
+    assert_eq!((words.text.as_deref(), words.whose), (Some("make it Thursday"), Is::Them));
 }

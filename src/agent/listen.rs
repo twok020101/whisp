@@ -237,7 +237,9 @@ impl Listen {
                 self.has_read(text);
             }
         }
-        (self.sound_of(&of), self.last.take().filter(|(read, _)| same(read)).map(|(_, text)| text))
+        // Nothing in it, but they sent it: who it is was in doubt when it was read, and isn't now.
+        let counts = |text: &str| ended == Ended::Itself || !text.is_empty();
+        (self.sound_of(&of), self.last.take().filter(|(read, text)| same(read) && counts(text)).map(|(_, text)| text))
     }
 
     pub fn from(&self) -> usize {
