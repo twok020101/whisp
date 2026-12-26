@@ -1,6 +1,6 @@
 [package]
 name = "whisp"
-version = "2.6.3"
+version = "2.7.0"
 edition = "2021"
 description = "Local dictation and meeting notes for macOS. Speech stays on the Mac; only text goes to your organization's model (Bedrock)."
 license = "MIT"
@@ -17,7 +17,7 @@ dirs = "6"
 chrono = { version = "0.4", features = ["serde"] }
 log = "0.4"
 env_logger = "0.11"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 aws-config = { version = "1", features = ["behavior-version-latest"] }
 aws-sdk-bedrockruntime = "1"
 aws-sdk-bedrock = "1"
@@ -68,3 +68,12 @@ mlx-rs = "=0.34.0"
 lto = "thin"
 codegen-units = 1
 strip = true
+
+# cargo does not see that patches/whisper.cmake changes whisper-rs-sys, and would go on using a
+# whisper.cpp it built before. A setting of its own gives the changed one a new build folder; the
+# crate is only bindings, so the value itself does nothing.
+[profile.release.package.whisper-rs-sys]
+opt-level = 2
+
+[profile.dev.package.whisper-rs-sys]
+opt-level = 2

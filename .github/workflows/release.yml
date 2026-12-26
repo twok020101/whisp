@@ -65,6 +65,9 @@ jobs:
             *) v="${WANT#v}" ;;
           esac
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::\"$WANT\" is not patch, minor, major or X.Y.Z"; exit 1; }
+          # New copies of whisp download this first, so it has to be there.
+          model="$(sed -n 's/^const SPEECH_MODEL_URL: &str = "\(.*\)";/\1/p' src/models.rs)"
+          curl -fsSIL --retry 3 -o /dev/null "$model" || { echo "::error::$model is not published yet: run the \"Speech model\" workflow with publish on"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
             echo "::error::v$v already exists"; exit 1
           fi

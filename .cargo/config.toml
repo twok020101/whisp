@@ -1,0 +1,4 @@
+# whisper-rs-sys hands every CMAKE_* variable to whisper.cpp's build. This one changes whisper.cpp
+# before it is compiled: see the file it names.
+[env]
+CMAKE_PROJECT_INCLUDE_BEFORE = { value = "patches/whisper.cmake", relative = true }

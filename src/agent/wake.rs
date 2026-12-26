@@ -31,6 +31,7 @@ pub fn model_file() -> ModelFile {
         url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{MODEL}"),
         min_bytes: 50_000_000,
         archive: false,
+        sha256: None,
     }
 }
 
