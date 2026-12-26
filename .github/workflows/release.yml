@@ -131,6 +131,12 @@ jobs:
         # Newer Xcode ships the Metal toolchain as a separate download.
         run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
       - run: cargo test --workspace --locked
+      - name: Test program, for measuring on a Mac (temporary, not for main)
+        if: matrix.arch == 'arm64'
+        run: |
+          mkdir -p dist
+          cp "$(cargo test --locked --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test and .target.name == "whisp") | .executable' | tail -1)" dist/whisp-tests
+          ls -l dist
       - run: cargo build --release --locked
       - name: MLX GPU kernels
         if: matrix.arch == 'arm64'
