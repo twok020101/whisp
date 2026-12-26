@@ -69,21 +69,6 @@ impl Voices {
         v.samples += 1;
     }
 
-    /// Adds a dictation to your own voiceprint. Older dictations count less once there are
-    /// many, so the voiceprint follows a cold or a new microphone.
-    pub fn learn_me(&mut self, embedding: &[f32]) {
-        let e = normalized(embedding);
-        match &mut self.me {
-            Some(v) if v.embedding.len() == e.len() => {
-                let n = v.samples.min(30) as f32;
-                let blended: Vec<f32> = v.embedding.iter().zip(&e).map(|(a, b)| (a * n + b) / (n + 1.0)).collect();
-                v.embedding = normalized(&blended);
-                v.samples += 1;
-            }
-            _ => self.me = Some(Voice { embedding: e, samples: 1 }),
-        }
-    }
-
     pub fn forget(&mut self, name: &str) -> bool {
         self.voices.remove(name).is_some()
     }

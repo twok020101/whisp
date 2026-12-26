@@ -18,6 +18,7 @@ use crate::live::{AutoStop, Session};
 use crate::overlay;
 use crate::focus::{self, Focus};
 use crate::myvoice::{self, Checked};
+use crate::samples::How;
 use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
@@ -132,6 +133,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     }
     let mut recording_id = 0u64;
     for msg in rx {
+        let tapped = gesture.hands_free(); // asked before the event that may end it
         let action = match msg {
             Msg::Key(event) => gesture.on(event, Instant::now()),
             // Only the pause of the recording still running counts.
@@ -195,6 +197,10 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 std::thread::spawn(move || {
                     if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio) {
                         log::error!("dictation: {e:#}");
+                    }
+                    // Afterwards, so it never holds up the words.
+                    if let Some(me) = myvoice::get().filter(|_| cfg.dictation.only_my_voice) {
+                        me.learn(&audio, if tapped { How::Tapped } else { How::Held }, chrono::Local::now().timestamp());
                     }
                 });
             }
