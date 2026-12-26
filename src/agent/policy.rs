@@ -65,6 +65,38 @@ const ASK_PROGRAMS: &[&str] = &[
     "ansible-playbook", "psql", "mysql", "mongosh", "redis-cli",
 ];
 
+/// Where typed text is a command: by name, and by the identifiers scripts use.
+const TERMINALS: &[&str] = &[
+    "terminal", "iterm", "iterm2", "warp", "warppreview", "ghostty", "wezterm", "kitty", "alacritty", "hyper", "tabby", "rio",
+    "com.apple.terminal", "com.googlecode.iterm2", "dev.warp.warp-stable", "com.mitchellh.ghostty", "com.github.wez.wezterm",
+    "net.kovidgoyal.kitty", "org.alacritty", "co.zeit.hyper", "org.tabby",
+];
+
+/// Code editors: they have a terminal of their own, and an assistant that runs commands.
+const EDITORS: &[&str] = &[
+    "code", "code - insiders", "visual studio code", "visual studio code - insiders", "vscodium", "cursor", "windsurf", "zed", "xcode",
+    "intellij idea", "intellij idea ce", "intellij idea ultimate", "pycharm", "pycharm ce", "webstorm", "goland", "rustrover", "clion",
+    "phpstorm", "rubymine", "rider", "datagrip", "android studio", "sublime text", "nova",
+    "com.microsoft.vscode", "com.todesktop.230313mzl4w4u92", "dev.zed.zed", "com.apple.dt.xcode",
+];
+
+/// Apps where Return sends what was written.
+const TALK: &[&str] = &["outlook", "mail", "teams", "slack", "messages", "whatsapp", "discord", "telegram", "signal", "spark", "airmail", "zoom", "webex"];
+
+fn plain_app(app: &str) -> String {
+    let app = app.trim().to_lowercase();
+    app.strip_suffix(".app").unwrap_or(&app).to_owned()
+}
+
+fn is_terminal(app: &str) -> bool {
+    TERMINALS.contains(&plain_app(app).as_str())
+}
+
+/// Typing here can run a command, past everything `Policy::shell` checks.
+pub fn runs_commands(app: &str) -> bool {
+    is_terminal(app) || EDITORS.contains(&plain_app(app).as_str())
+}
+
 /// Programs that only look.
 const READ_ONLY: &[&str] = &[
     "ls", "cat", "head", "tail", "grep", "rg", "ag", "pwd", "echo", "printf", "which", "whereis", "type", "ps",
@@ -123,6 +155,16 @@ impl Policy {
             if ASK_PROGRAMS.contains(&name.as_str()) {
                 ask.get_or_insert(format!("run `{}`", short(&segment)));
                 continue;
+            }
+            if name == "osascript" {
+                // The script is judged as one; which app is in front is not known here.
+                match self.applescript(&args.join("\n"), None) {
+                    Verdict::Deny(why) => return Verdict::Deny(why),
+                    Verdict::Ask(why) => {
+                        ask.get_or_insert(why);
+                    }
+                    Verdict::Allow => {}
+                }
             }
             if let Some(why) = risky_subcommand(&name, args) {
                 ask.get_or_insert(format!("{why}: `{}`", short(&segment)));
@@ -198,8 +240,9 @@ impl Policy {
         p.starts_with("/tmp") || p.starts_with("/private/tmp") || self.write_roots.iter().any(|r| p.starts_with(normalize(&self.expand(&r.to_string_lossy()))))
     }
 
-    /// AppleScript (or JavaScript for Automation) source.
-    pub fn applescript(&self, source: &str) -> Verdict {
+    /// AppleScript (or JavaScript for Automation) source. `front` is the app in front, which gets
+    /// the keys a script presses; `None` when that is not known.
+    pub fn applescript(&self, source: &str, front: Option<&str>) -> Verdict {
         let lower = source.to_lowercase();
         if lower.contains("administrator privileges") {
             return Verdict::Deny("administrator rights are on the never-list".into());
@@ -217,6 +260,9 @@ impl Policy {
         }
         if let Some(why) = secret_touch(&lower) {
             return Verdict::Deny(why);
+        }
+        if let Some(v) = self.script_types(source, &lower, front) {
+            return v;
         }
         const ASKS: &[(&str, &str)] = &[
             ("send", "send a message"),
@@ -243,6 +289,59 @@ impl Policy {
         }
     }
 
+    /// A script that runs a command in a terminal window, or presses keys there or in a chat.
+    fn script_types(&self, source: &str, lower: &str, front: Option<&str>) -> Option<Verdict> {
+        let texts = literals(source);
+        let named = |is: &dyn Fn(&str) -> bool| texts.iter().find(|t| is(t)).cloned();
+        let presses = ["keystroke", "key code", "keycode"].iter().any(|w| has_word(lower, w));
+        // `do script` and `write text` are how Terminal and iTerm are told to run something.
+        let runs = ["do script", "doscript", "write text"].iter().any(|w| has_word(lower, w)) || (lower.contains(".write(") && named(&is_terminal).is_some());
+        if !runs && !presses {
+            return None;
+        }
+        // The app a script names may come to the front before its keys do.
+        let place = named(&runs_commands).or_else(|| front.filter(|f| runs_commands(f)).map(str::to_owned));
+        if runs || place.is_some() {
+            for t in &texts {
+                if let Verdict::Deny(why) = self.shell(t) {
+                    return Some(Verdict::Deny(why));
+                }
+            }
+            let place = place.unwrap_or_else(|| "a terminal".into());
+            let what = texts.iter().filter(|t| !runs_commands(t) && !t.eq_ignore_ascii_case("system events")).max_by_key(|t| t.len());
+            return Some(self.settle(Verdict::Ask(match what {
+                Some(what) => format!("type `{}` in {place}", short(what)),
+                None => format!("press keys in {place}"),
+            })));
+        }
+        if front.is_none() {
+            return Some(self.settle(Verdict::Ask("press keys in the app in front".into())));
+        }
+        let enter = ["keystroke return", "keystroke enter", "key code 36", "key code 76", "keycode(36", "keycode(76"].iter().any(|k| lower.contains(k));
+        let talk = |a: &str| TALK.iter().any(|t| plain_app(a).split(|c: char| !c.is_alphanumeric()).any(|w| w == *t));
+        let place = named(&|t: &str| t.split_whitespace().count() <= 3 && talk(t)).or_else(|| front.filter(|f| talk(f)).map(str::to_owned));
+        match place {
+            Some(place) if enter => Some(self.settle(Verdict::Ask(format!("press return in {place} (it may send)")))),
+            _ => None,
+        }
+    }
+
+    /// Typing text into an app. In a terminal the text is a command: what `shell` never runs is
+    /// never typed either, and the rest is shown first. The same goes for code editors.
+    pub fn ui_text(&self, app: &str, text: &str) -> Verdict {
+        let base = self.ui_step(app, "type", "", "");
+        if matches!(base, Verdict::Deny(_)) || !runs_commands(app) {
+            return base;
+        }
+        // Prose and code in an editor would trip rules made for command lines.
+        if is_terminal(app) {
+            if let Verdict::Deny(why) = self.shell(text) {
+                return Verdict::Deny(why);
+            }
+        }
+        self.settle(Verdict::Ask(format!("type `{}` in {app}", short(text))))
+    }
+
     /// Pressing, typing into, or setting a control in an app.
     pub fn ui_step(&self, app: &str, action: &str, role: &str, label: &str) -> Verdict {
         let app_l = app.to_lowercase();
@@ -262,10 +361,28 @@ impl Policy {
             const RISKY: &[&str] = &[
                 "send", "delete", "remove", "pay", "buy", "purchase", "place order", "submit", "erase", "format",
                 "sign out", "log out", "empty trash", "post", "publish", "merge", "transfer", "confirm", "discard",
-                "uninstall", "reset", "allow", "approve", "authorize", "install",
+                "uninstall", "reset", "allow", "approve", "authorize", "install", "deploy", "roll back", "rollback", "revoke",
+                "terminate", "deactivate", "cancel subscription", "cancel my subscription", "cancel plan", "cancel membership",
+                "end subscription", "close account", "close my account",
+            ];
+            // Risky only as the whole name: "Check out our blog" and "Restart video" are not.
+            const WHOLE: &[&str] = &[
+                "check out", "checkout", "proceed to checkout", "continue to checkout", "order now", "book now", "complete order",
+                "complete purchase", "shut down", "shut down now", "restart", "restart now",
             ];
             let name = label_l.trim_end_matches(['…', '.']).trim_end();
-            let word = RISKY.iter().find(|w| name == **w || name.starts_with(&format!("{w} "))).copied().or(name.contains("trash").then_some("trash"));
+            // "Yes, delete it" is a delete.
+            let name = name.strip_prefix("yes").map(|r| r.trim_start_matches([',', ' '])).filter(|r| !r.is_empty()).unwrap_or(name);
+            let word = RISKY
+                .iter()
+                .find(|w| name == **w || name.starts_with(&format!("{w} ")))
+                .or_else(|| WHOLE.iter().find(|w| name == **w))
+                .copied()
+                .or(name.contains("trash").then_some("trash"))
+                .or(["move to bin", "move to the bin", "empty bin", "empty the bin"].contains(&name).then_some("bin"))
+                // In an editor these start a program or take over an assistant's command.
+                .or((runs_commands(app) && ["run", "accept"].iter().any(|w| name == *w || name.starts_with(&format!("{w} ")))).then_some("it may run a command"))
+                .or((is_terminal(app) && name.starts_with("paste")).then_some("it may run a command"));
             if let Some(word) = word {
                 let verb = if action == "menu" { "choose" } else { "press" };
                 return self.settle(Verdict::Ask(format!("{verb} \"{}\" in {app} ({word})", label.trim())));
@@ -295,8 +412,13 @@ impl Policy {
         let cmd = parts.iter().any(|m| matches!(*m, "cmd" | "command" | "meta" | "super"));
         let bare = parts.is_empty();
         let app_l = app.to_lowercase();
-        const TALK: &[&str] = &["outlook", "mail", "teams", "slack", "messages", "whatsapp", "discord", "telegram", "signal", "spark", "airmail", "zoom", "webex"];
+        let ctrl = parts.iter().any(|m| matches!(*m, "ctrl" | "control"));
         let why = match key {
+            // Ctrl+M and Ctrl+J are Return to a terminal, and pasted text can end in one.
+            "return" | "enter" if is_terminal(app) => Some("it runs what is typed there"),
+            "m" | "j" if ctrl && is_terminal(app) => Some("it runs what is typed there"),
+            "v" if (cmd || ctrl) && is_terminal(app) => Some("it may run a command"),
+            "return" | "enter" if runs_commands(app) && !in_search => Some("it may run a command"),
             "return" | "enter" if cmd => Some("it may send"),
             "return" | "enter" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
             "delete" | "backspace" | "forwarddelete" if cmd => Some("it may delete"),
@@ -307,6 +429,36 @@ impl Policy {
             None => Verdict::Allow,
         }
     }
+}
+
+/// The texts between quotes in a script, escapes undone. JavaScript has more kinds of quotes; in
+/// AppleScript a single one is only an apostrophe.
+fn literals(source: &str) -> Vec<String> {
+    let quotes: &[char] = if source.contains("Application(") { &['"', '\'', '`'] } else { &['"'] };
+    let mut out = Vec::new();
+    let mut chars = source.chars();
+    while let Some(c) = chars.next() {
+        if !quotes.contains(&c) {
+            continue;
+        }
+        let mut text = String::new();
+        while let Some(d) = chars.next() {
+            match d {
+                '\\' => match chars.next() {
+                    Some('n' | 'r') => text.push('\n'),
+                    Some('t') => text.push(' '),
+                    Some(e) => text.push(e),
+                    None => {}
+                },
+                d if d == c => break,
+                d => text.push(d),
+            }
+        }
+        if !text.trim().is_empty() {
+            out.push(text);
+        }
+    }
+    out
 }
 
 fn normalize(p: &Path) -> PathBuf {
@@ -521,6 +673,9 @@ fn risky_subcommand(name: &str, args: &[String]) -> Option<&'static str> {
             ["send", "delete", "empty trash", "shut down", "restart", "administrator privileges", "system settings"].iter().any(|w| has_word(&script, w)).then_some("run a script that sends or deletes")
         }
         "make" => matches!(first, "deploy" | "release" | "publish" | "install" | "clean" | "destroy").then_some("run a deploy or clean target"),
+        // Typing into a terminal that is already open.
+        "tmux" => has(args, &["send-keys", "send", "paste-buffer", "pasteb"]).then_some("type in a terminal"),
+        "screen" => has(args, &["-X"]).then_some("type in a terminal"),
         "open" => None,
         "mv" => None,
         _ => None,
@@ -761,17 +916,17 @@ mod tests {
     fn applescript_drafts_run_but_sending_asks() {
         let p = policy(Mode::Risky);
         let draft = "tell application \"Microsoft Outlook\"\n set m to make new outgoing message with properties {subject:\"Hi\"}\n open m\n activate\nend tell";
-        assert_eq!(p.applescript(draft), Verdict::Allow);
-        assert_eq!(p.applescript("tell application \"Notes\" to make new note with properties {body:\"PR 63 due tomorrow\"}"), Verdict::Allow);
-        assert!(ask(p.applescript("tell application \"Mail\" to send m")));
-        assert!(ask(p.applescript("tell application \"Finder\" to delete file \"x\"")));
-        assert!(deny(p.applescript("do shell script \"ls\" with administrator privileges")));
-        assert!(deny(p.applescript("do shell script \"cat ~/.aws/credentials\"")));
-        assert!(deny(p.applescript("tell application \"Keychain Access\" to activate")));
-        assert_eq!(p.applescript("tell application \"Music\" to set sender_name to name of current track"), Verdict::Allow, "'sender' is not 'send'");
+        assert_eq!(p.applescript(draft, Some("Finder")), Verdict::Allow);
+        assert_eq!(p.applescript("tell application \"Notes\" to make new note with properties {body:\"PR 63 due tomorrow\"}", Some("Finder")), Verdict::Allow);
+        assert!(ask(p.applescript("tell application \"Mail\" to send m", Some("Finder"))));
+        assert!(ask(p.applescript("tell application \"Finder\" to delete file \"x\"", Some("Finder"))));
+        assert!(deny(p.applescript("do shell script \"ls\" with administrator privileges", Some("Finder"))));
+        assert!(deny(p.applescript("do shell script \"cat ~/.aws/credentials\"", Some("Finder"))));
+        assert!(deny(p.applescript("tell application \"Keychain Access\" to activate", Some("Finder"))));
+        assert_eq!(p.applescript("tell application \"Music\" to set sender_name to name of current track", Some("Finder")), Verdict::Allow, "'sender' is not 'send'");
         let all = policy(Mode::All);
-        assert_eq!(all.applescript("tell application \"Music\" to get name of current track"), Verdict::Allow);
-        assert!(ask(all.applescript("tell application \"Music\" to play")));
+        assert_eq!(all.applescript("tell application \"Music\" to get name of current track", Some("Finder")), Verdict::Allow);
+        assert!(ask(all.applescript("tell application \"Music\" to play", Some("Finder"))));
     }
 
     #[test]
@@ -785,6 +940,76 @@ mod tests {
         assert!(deny(p.ui_step("Keychain Access", "press", "AXButton", "Show")));
         assert!(ask(p.ui_step("System Settings", "press", "AXCheckBox", "Wi-Fi")));
         assert_eq!(p.ui_step("Outlook", "press", "AXButton", "Sender details"), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_terminal_window_is_no_way_round_the_command_rules() {
+        let p = policy(Mode::Risky);
+        for app in ["Terminal", "Warp", "iTerm2", "Ghostty"] {
+            assert!(ask(p.ui_text(app, "npm run dev")), "{app}");
+            assert!(deny(p.ui_text(app, "sudo rm -rf /")), "{app}");
+            assert!(ask(p.ui_keys(app, "return", false)), "{app}");
+            assert!(ask(p.ui_keys(app, "return", true)), "{app}: its search box runs history");
+            assert!(ask(p.ui_keys(app, "ctrl+m", false)), "{app}");
+            assert!(ask(p.ui_keys(app, "cmd+v", false)), "{app}");
+            assert_eq!(p.ui_keys(app, "cmd+t", false), Verdict::Allow, "{app}");
+            assert_eq!(p.ui_keys(app, "ctrl+c", false), Verdict::Allow, "{app}");
+        }
+        for app in ["Cursor", "Code", "Visual Studio Code", "Xcode"] {
+            assert!(ask(p.ui_text(app, "let x = 1;")), "{app}");
+            assert!(ask(p.ui_keys(app, "return", false)), "{app}");
+            assert!(ask(p.ui_step(app, "press", "Button", "Run")), "{app}");
+            assert_eq!(p.ui_keys(app, "return", true), Verdict::Allow, "{app}: find in the file");
+            assert_eq!(p.ui_keys(app, "cmd+s", false), Verdict::Allow, "{app}");
+        }
+        // The question names what would be typed.
+        assert_eq!(p.ui_text("Warp", "git pull"), Verdict::Ask("type `git pull` in Warp".into()));
+        // Everywhere else typing is as before.
+        assert_eq!(p.ui_text("Notes", "sudo make me a sandwich"), Verdict::Allow);
+        assert_eq!(p.ui_text("Code Notes", "hello"), Verdict::Allow);
+        let never = policy(Mode::Never);
+        assert_eq!(never.ui_text("Terminal", "ls"), Verdict::Allow);
+        assert!(deny(never.ui_text("Terminal", "sudo ls")), "the never-list holds in every mode");
+    }
+
+    #[test]
+    fn a_script_cannot_type_past_the_rules_either() {
+        let p = policy(Mode::Risky);
+        let front = Some("Finder");
+        assert!(deny(p.applescript("tell application \"Terminal\" to do script \"sudo rm -rf ~\"", front)));
+        assert!(ask(p.applescript("tell application \"Terminal\" to do script \"npm run dev\"", front)));
+        assert!(ask(p.applescript("tell application \"iTerm\" to tell current session of current window to write text \"ls\"", front)));
+        assert!(ask(p.applescript("tell application id \"com.apple.Terminal\" to do script \"ls\"", front)));
+        assert!(deny(p.applescript("Application('Terminal').doScript('sudo ls')", front)));
+        // Keys go to the app in front, or to the one the script brings there.
+        let keys = "tell application \"System Events\" to keystroke \"ls\" & return";
+        assert!(ask(p.applescript(keys, Some("Warp"))));
+        assert!(ask(p.applescript(&format!("tell application \"Warp\" to activate\n{keys}"), front)));
+        assert_eq!(p.applescript("tell application \"System Events\" to keystroke \"n\" using command down", Some("Notes")), Verdict::Allow);
+        assert!(ask(p.applescript("tell application \"System Events\" to keystroke return", Some("Microsoft Teams"))));
+        assert_eq!(p.applescript("tell application \"System Events\" to keystroke return", Some("Notes")), Verdict::Allow);
+        // Reading a terminal is no typing.
+        assert_eq!(p.applescript("tell application \"Terminal\" to get contents of selected tab of front window", front), Verdict::Allow);
+        // And the same scripts through the command line.
+        assert!(deny(p.shell("osascript -e 'tell application \"Terminal\" to do script \"sudo ls\"'")));
+        assert!(ask(p.shell("osascript -e 'tell application \"Terminal\" to do script \"ls\"'")));
+        assert!(ask(p.shell("osascript -e 'tell application \"System Events\" to keystroke \"ls\"'")));
+        assert_eq!(p.shell("osascript -e 'tell application \"Music\" to play'"), Verdict::Allow);
+        assert!(ask(p.shell("tmux send-keys -t main 'make deploy' Enter")));
+        assert_eq!(p.shell("tmux ls"), Verdict::Allow);
+        assert_eq!(policy(Mode::Never).applescript("tell application \"Terminal\" to do script \"ls\"", front), Verdict::Allow);
+        assert!(deny(policy(Mode::Never).applescript("tell application \"Terminal\" to do script \"sudo ls\"", front)));
+    }
+
+    #[test]
+    fn buttons_that_buy_ship_or_shut_down_are_asked_about() {
+        let p = policy(Mode::Risky);
+        for name in ["Check out", "Checkout", "Deploy", "Deploy to production", "Cancel subscription", "Close account", "Book now", "Shut Down…", "Restart", "Move to Bin", "Yes, delete", "Yes, cancel subscription", "Revoke access"] {
+            assert!(ask(p.ui_step("Google Chrome", "press", "Button", name)), "{name}");
+        }
+        for name in ["Check out our blog", "Deployments", "Restart video", "Cancel", "Yes", "Yesterday", "Bin 4", "Run", "Paste", "Bookmarks"] {
+            assert_eq!(p.ui_step("Google Chrome", "press", "Button", name), Verdict::Allow, "{name}");
+        }
     }
 
     #[test]
