@@ -18,9 +18,10 @@ const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// Steps kept for "carry on".
 const STEPS_KEPT: usize = 20;
 
-/// The running task, as far as words from outside reach it.
+/// The running task, as far as words from outside reach it, and until when its next step waits
+/// for somebody who goes on with what they asked (whichever task works on it by then).
 #[derive(Default)]
-pub struct Meanwhile(Mutex<Task>);
+pub struct Meanwhile(Mutex<Task>, Mutex<Option<Instant>>);
 
 #[derive(Default)]
 struct Task {
@@ -62,6 +63,11 @@ impl Meanwhile {
     /// The same for what was said after "Hey Wisp, wait" or "no", when it can't tell by whom.
     pub fn add_rest(&self, text: &str) -> bool {
         self.tell(rest(text))
+    }
+
+    /// All of the request the task works on: they had only paused in it.
+    pub fn add_whole(&self, text: &str) -> bool {
+        self.tell(whole(text))
     }
 
     fn tell(&self, note: String) -> bool {
@@ -107,9 +113,19 @@ impl Meanwhile {
         self.task().waits_until = None;
     }
 
+    /// No step starts while they go on with what they asked.
+    pub fn listen_on(&self, on: bool) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = on.then(|| Instant::now() + LONGEST_WAIT);
+    }
+
+    fn waits(&self) -> bool {
+        let on = |until: Option<Instant>| until.is_some_and(|until| Instant::now() < until);
+        on(self.task().waits_until) || on(*self.1.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Called before a step. `Some`: it must not run, and this is what the model gets instead.
     pub fn before_step(&self, cancel: &AtomicBool) -> Option<String> {
-        while self.task().waits_until.is_some_and(|until| Instant::now() < until) && !cancel.load(Ordering::Relaxed) {
+        while self.waits() && !cancel.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(30));
         }
         let mut task = self.task();
@@ -165,6 +181,13 @@ fn rest(text: &str) -> String {
         "The user told you to hold on, and then this was said near the Mac: \"{text}\". Most likely it is the rest of what they \
          want: change course accordingly. But others talk in this room. If it makes no sense for this task it was for one of \
          them: go on as if you had not heard it, and don't mention it."
+    )
+}
+
+fn whole(text: &str) -> String {
+    format!(
+        "The user had only paused, and went on. This is all of the request you are working on: \"{text}\". Do all it asks, in \
+         place of what you had heard of it. What is done stays done: don't do it again."
     )
 }
 

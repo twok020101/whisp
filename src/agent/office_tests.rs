@@ -646,3 +646,312 @@ fn a_colleague_who_takes_over_and_stops_again_leaves_the_task_to_carry_on() {
         o.d.s.on_escape();
     }
 }
+
+/// "Send Anita a message ... saying I'll be ten minutes late."
+const HALF: &str = "Send Anita a message.";
+const WHOLE: &str = "Send Anita a message. Saying I'll be ten minutes late.";
+
+impl Office {
+    /// The asker has asked for this much, and paused.
+    fn half(name: &str, voice: bool) -> Self {
+        let mut o = Self::new(name, voice);
+        o.asks(Kind::Key, OWNER, HALF);
+        assert!(o.d.told().contains(HALF));
+        o
+    }
+
+    /// Everything the other threads told the session.
+    fn catches_up(&mut self) {
+        while let Ok(event) = self.d.rx.try_recv() {
+            self.takes(event);
+        }
+    }
+
+    /// The microphone that stayed open after the request hears this. `each` sees the session after every 100 ms.
+    /// Gives for how long it was open, in tenths of a second, and whether it still is.
+    fn hears_on(&mut self, sound: &[f32], each: &mut dyn FnMut(&mut Self)) -> (usize, bool) {
+        let Some(mut ear) = goes_on::tests::ear_of(&self.d.s.stt) else { return (0, false) };
+        for (i, fresh) in sound.chunks(RATE / 10).enumerate() {
+            ear.mic.hear().push(fresh);
+            let open = ear.step();
+            ear.listen.lock().unwrap().settle();
+            if !open {
+                drop(ear);
+                self.catches_up();
+                each(self);
+                return (i + 1, false);
+            }
+            self.catches_up();
+            each(self);
+        }
+        goes_on::tests::keep(ear);
+        (sound.len() / (RATE / 10), true)
+    }
+
+    /// The task and the voice wait for somebody who may be going on.
+    fn waits(&self) -> bool {
+        self.d.s.speaker.held(Hold::GoingOn)
+    }
+
+    /// The rest of it, after a pause: the asker says `whole` in all.
+    fn goes_on_to(&mut self, whole: &str, each: &mut dyn FnMut(&mut Self)) {
+        self.line(OWNER, whole);
+        let mut sound = room(3.3);
+        talk(&mut sound, OWNER, -20.0, 0.5, 1.9);
+        self.hears_on(&sound, each);
+    }
+}
+
+fn no_look(_: &mut Office) {}
+
+#[test]
+fn an_asker_who_goes_on_after_a_pause_gets_the_whole_request_done() {
+    let mut o = Office::half("goes-on", true);
+    let id = o.d.id();
+    let mut stepped = false;
+    o.goes_on_to(WHOLE, &mut |o| {
+        // The model has made up its mind on half of it.
+        if o.waits() && !std::mem::replace(&mut stepped, true) {
+            o.d.order(Order::Step("echo half"));
+            o.d.told_nothing();
+            assert!(o.d.s.recording.is_none() && !o.d.s.busy.load(Ordering::Relaxed), "the name and the key work as ever");
+        }
+    });
+    assert!(stepped && !o.waits());
+    let told = o.d.told();
+    assert!(told.starts_with("step: ") && told.contains(WHOLE) && told.contains("This step was not run"), "{told}");
+    // It is one task, and all of it is what "carry on" would bring back. Nothing of the half is kept.
+    assert_eq!(o.d.s.working.as_ref().and_then(|w| w.asked.clone()), Some((Kind::Key, WHOLE.to_owned())));
+    assert!(o.goes_on(id) && o.d.s.queue.is_empty());
+    o.d.order(Order::Step("echo whole"));
+    let told = o.d.told();
+    assert!(told.contains("whole") && !told.contains("<meanwhile>"), "it was told once: {told}");
+    // And once more, after another pause.
+    o.goes_on_to("Send Anita a message. Saying I'll be ten minutes late. And that I'm sorry.", &mut no_look);
+    o.d.order(Order::Step("echo"));
+    assert!(o.d.told().contains("And that I'm sorry."));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_colleague_who_talks_right_after_a_request_changes_nothing_and_holds_it_up_for_a_moment_at_most() {
+    for (db, from_s) in [(-20.0, 0.2), (-20.0, 1.0), (-28.0, 0.0), (-34.0, 1.5)] {
+        let mut o = Office::half("colleague-after", true);
+        let id = o.d.id();
+        o.line(ANA, "Saying what? No, stop, the other one.");
+        let mut sound = room(12.0);
+        talk(&mut sound, ANA, db, from_s, 12.0);
+        let mut waited = 0;
+        let (_, open) = o.hears_on(&sound, &mut |o| waited += usize::from(o.waits()));
+        assert!(!open && waited <= 15, "{db} dB from {from_s} s: waited {waited}");
+        assert!(o.goes_on(id) && !o.waits());
+        o.d.order(Order::Step("echo done"));
+        let told = o.d.told();
+        assert!(told.contains("done") && !told.contains("meanwhile"), "{told}");
+        assert_eq!(o.d.s.working.as_ref().and_then(|w| w.asked.clone()), Some((Kind::Key, HALF.to_owned())));
+        assert_eq!(o.asker(), Some(OWNER));
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn when_that_was_all_nobody_notices_that_it_listened() {
+    let mut o = Office::half("that-was-all", true);
+    let id = o.d.id();
+    let mut waited = false;
+    assert_eq!(o.hears_on(&room(6.0), &mut |o| waited |= o.waits()), (25, false));
+    assert!(!waited && o.goes_on(id) && o.d.s.goes_on.is_none());
+    o.d.order(Order::Step("echo done"));
+    assert!(!o.d.told().contains("meanwhile"));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn it_listens_on_only_after_a_request_that_ended_by_itself_and_with_a_voice_model() {
+    let closed = |o: &mut Office| o.d.s.goes_on.is_none() && goes_on::tests::ear_of(&o.d.s.stt).is_none_or(|mut ear| !ear.step());
+    let mut o = Office::half("no-model", false);
+    assert!(closed(&mut o), "nobody is surely the asker here");
+    o.d.s.on_escape();
+    let mut o = Office::new("in-a-call", true);
+    o.d.s.call = Call::Muted;
+    o.asks(Kind::Key, OWNER, HALF);
+    assert!(closed(&mut o), "what they say next is for the call");
+    o.d.s.on_escape();
+    // Not a request: there is nothing to go on with.
+    for said in ["", "Hey Wisp.", "Never mind.", "Hey Wisp, be quiet."] {
+        let mut o = Office::new("no-request", true);
+        o.asks(Kind::Wake, OWNER, said);
+        assert!(closed(&mut o), "{said:?}");
+    }
+    // A colleague after an answer, who may not even mean whisp.
+    let mut o = Office::at_work("maybe-not-for-whisp", true);
+    o.answers("Sent. Anything else?");
+    o.asks(Kind::FollowUp, ANA, "Can you send me the file, please?");
+    assert!(closed(&mut o));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_half_that_was_done_or_answered_already_is_asked_again_as_a_whole() {
+    // Done without a word, as an app that is opened.
+    let mut o = Office::half("half-done", true);
+    o.d.order(Order::Finish);
+    let id = o.d.id().unwrap();
+    let listen = o.d.ends();
+    o.takes(Event::Done(id, listen));
+    assert!(!listen && o.d.s.working.is_none() && o.d.s.goes_on.is_some());
+    o.goes_on_to(WHOLE, &mut no_look);
+    let told = o.d.told();
+    assert!(told.contains("<went_on>") && told.contains(&format!("<heard>{WHOLE}</heard>")), "{told}");
+    assert!(o.d.s.stopped.is_none() && !o.waits(), "nothing of the half is kept for \"carry on\"");
+    o.d.s.on_escape();
+    // It asks back while they go on: they never hear it.
+    let mut o = Office::half("asks-back", true);
+    let mut asked = false;
+    o.goes_on_to(WHOLE, &mut |o| {
+        if o.waits() && !std::mem::replace(&mut asked, true) {
+            o.d.s.speaker.release(Hold::Checking);
+            o.d.answers("What should I tell Anita?");
+            assert!(!o.d.s.speaker.aloud(), "it waits");
+        }
+    });
+    assert!(asked && o.d.told().contains("<went_on>"));
+    assert!(o.d.s.stopped.is_none() && o.d.left().is_empty());
+    o.d.s.on_escape();
+}
+
+#[test]
+fn whisps_own_voice_and_its_question_close_the_microphone() {
+    let mut o = Office::half("answers-aloud", true);
+    assert_eq!(o.hears_on(&room(0.1), &mut no_look), (1, true));
+    o.d.s.speaker.pretends();
+    assert_eq!(o.hears_on(&room(0.1), &mut no_look), (1, false), "its own voice would be all it hears");
+    assert!(o.d.s.goes_on.is_none());
+    o.d.s.on_escape();
+    // "Send it?" stands on the card: a question of its own microphone.
+    let mut o = Office::half("asks-first", true);
+    let core = o.d.s.core.clone();
+    let _standing = core.tools.question.put(SEND);
+    assert_eq!(o.hears_on(&room(0.1), &mut no_look), (1, false));
+    assert!(o.d.s.goes_on.is_none() && !o.waits());
+    o.d.s.on_escape();
+}
+
+#[test]
+fn esc_the_key_and_the_name_end_the_wait_at_once() {
+    type Does = fn(&mut Office);
+    let ways: [(&str, bool, Does); 6] = [
+        ("esc", false, |o| o.takes(Event::Escape)),
+        ("discard", true, |o| o.takes(Event::Discard)),
+        ("key", true, |o| o.takes(Event::Key(KeyEvent::Down, Instant::now()))),
+        ("name", true, |o| o.takes(Event::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE))))),
+        ("window", true, |o| o.takes(Event::Listen)),
+        ("off", false, |o| o.takes(Event::Stop)),
+    ];
+    for (way, at_work, does) in ways {
+        let mut o = Office::half(way, true);
+        let id = o.d.id();
+        o.line(OWNER, WHOLE);
+        let mut sound = room(1.5);
+        talk(&mut sound, OWNER, -20.0, 0.2, 1.5);
+        assert_eq!(o.hears_on(&sound, &mut no_look), (15, true));
+        assert!(o.waits(), "{way}");
+        does(&mut o);
+        assert!(!o.waits() && o.d.s.goes_on.is_none(), "{way}");
+        assert_eq!(o.hears_on(&room(3.0), &mut no_look), (1, false), "{way}: the microphone is closed");
+        if at_work {
+            // The task goes on with what it had.
+            assert!(o.goes_on(id), "{way}");
+            o.d.order(Order::Step("echo done"));
+            assert!(!o.d.told().contains(WHOLE), "{way}");
+        } else {
+            assert_ne!(o.d.s.current.load(Ordering::Relaxed), id.unwrap(), "{way}");
+        }
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn a_held_key_that_is_let_go_of_ends_the_request_for_good() {
+    let mut o = Office::new("held", true);
+    o.line(OWNER, HALF);
+    let s = &mut o.d.s;
+    let mic = SharedBuffer::new(audio::WHISPER_RATE);
+    let hearing = Hearing { cfg: s.cfg.clone(), stt: s.stt.clone(), around: s.around.clone(), kind: Kind::Key, voice: Is::Unsure, answer: false };
+    let source = Source::Wake(wake::Capture::of(mic.clone()));
+    let meter = MeterStop(Default::default());
+    let listen = s.listen(&hearing, &source, &meter.0);
+    let (free, spoke) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(true)));
+    s.recording = Some(Recording { id: 7, kind: Kind::Key, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen: listen.clone() });
+    mic.push(&says(OWNER, -20.0, 1.5));
+    listen.lock().unwrap().step(&mic, false);
+    s.send_now(None, true);
+    let words = o.d.rx.recv_timeout(SOON).unwrap();
+    o.takes(words);
+    assert!(o.d.told().contains(HALF));
+    assert!(o.d.s.goes_on.is_none() && goes_on::tests::ear_of(&o.d.s.stt).is_none());
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_request_that_waits_its_turn_is_made_whole_where_it_waits() {
+    let mut o = Office::at_work("whole-in-the-queue", true);
+    let id = o.d.id();
+    goes_on::tests::ear_of(&o.d.s.stt);
+    o.asks(Kind::Key, OWNER, HALF);
+    o.goes_on_to(WHOLE, &mut no_look);
+    assert_eq!(o.d.s.queue.iter().map(|q| q.1.as_str()).collect::<Vec<_>>(), [WHOLE]);
+    assert!(o.goes_on(id), "the task before it is not told");
+    o.d.order(Order::Step("echo done"));
+    assert!(!o.d.told().contains("meanwhile"));
+    o.answers("Sent.");
+    let told = o.d.told();
+    assert!(told.contains(WHOLE) && !told.contains("<went_on>"), "{told}");
+    assert_eq!(o.asker(), Some(OWNER));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_stop_or_a_wait_after_the_pause_is_one_and_not_the_rest_of_the_request() {
+    let mut o = Office::half("stop-after", true);
+    o.goes_on_to("Send Anita a message. Stop, stop it.", &mut no_look);
+    assert_eq!(o.d.s.current.load(Ordering::Relaxed), 0, "stopped");
+    assert!(o.d.s.stopped.is_some() && !o.waits());
+    let mut o = Office::half("wait-after", true);
+    let id = o.d.id();
+    o.goes_on_to("Send Anita a message. Wait, wait a second.", &mut no_look);
+    assert!(o.goes_on(id) && o.d.s.pausing.is_some() && !o.waits(), "it holds still for what comes next");
+    o.d.s.on_escape();
+}
+
+#[test]
+fn where_nothing_asks_first_no_step_runs_before_the_microphone_is_closed() {
+    let mut o = Office::half("never-asks", true);
+    o.d.order(Order::Step("echo done"));
+    let mut ran = false;
+    let (tenths, open) = o.hears_on(&room(2.4), &mut |o| ran |= !o.d.s.core.tools.meanwhile.steps().is_empty());
+    assert!(open && tenths == 24);
+    o.d.told_nothing();
+    assert!(!ran && !o.waits(), "only the step waits: its voice doesn't");
+    assert!(!o.hears_on(&room(0.3), &mut no_look).1);
+    assert!(o.d.told().contains("done"));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_reply_that_was_due_while_they_went_on_is_listened_for_afterwards() {
+    let mut o = Office::half("reply-later", true);
+    let id = o.d.id().unwrap();
+    let mut sound = room(1.5);
+    talk(&mut sound, OWNER, -20.0, 0.2, 1.5);
+    o.hears_on(&sound, &mut no_look);
+    assert!(o.d.s.goes_on.as_ref().is_some_and(|on| on.sure));
+    // Shown, not said: it is over before they are.
+    o.d.order(Order::Finish);
+    o.d.ends();
+    o.takes(Event::Done(id, true));
+    assert!(o.d.s.goes_on.as_ref().is_some_and(|on| on.reply), "their words are not cut off by a new microphone");
+    o.goes_on_to(WHOLE, &mut no_look);
+    assert!(o.d.told().contains("<went_on>"));
+    o.d.s.on_escape();
+}

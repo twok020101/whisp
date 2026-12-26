@@ -151,6 +151,8 @@ pub enum Hold {
     Listening = 2,
     /// They said "wait", or something that may have been "stop": what comes next decides.
     Waiting = 4,
+    /// They may be going on with what they asked.
+    GoingOn = 8,
 }
 
 /// Says sentences in order on a background thread. `stop` cuts it off mid-word.
@@ -258,6 +260,18 @@ impl Speaker {
     /// True while something is being said or waiting to be.
     pub fn speaking(&self) -> bool {
         self.inner.speaking.load(Ordering::SeqCst)
+    }
+
+    /// It is being heard, or about to be: it has something to say and nobody holds it.
+    pub fn aloud(&self) -> bool {
+        self.speaking() && self.inner.holds.load(Ordering::SeqCst) == 0
+    }
+
+    /// As if it were being heard: there is no sound in a test.
+    #[cfg(test)]
+    pub fn pretends(&self) {
+        self.inner.holds.store(0, Ordering::SeqCst);
+        self.inner.speaking.store(true, Ordering::SeqCst);
     }
 
     /// For how long it has been silent. None when it never spoke.

@@ -141,6 +141,25 @@ pub struct Capture {
     pub before: Vec<f32>,
     /// The name itself, from its first sound to its end (16 kHz): a sample of the caller's voice.
     pub name: Vec<f32>,
+    /// All that microphone hears, and where in it `buffer` begins.
+    all: Option<(Arc<Mutex<Ring>>, usize)>,
+}
+
+/// The same microphone after the request. The name counts there again, unlike while it was asked.
+pub struct Along {
+    buffer: SharedBuffer,
+    all: Option<(Arc<Mutex<Ring>>, usize)>,
+}
+
+impl Along {
+    /// The capture's sound as it goes on, up to now.
+    pub fn hear(&self) -> SharedBuffer {
+        if let Some((ring, from)) = &self.all {
+            let ring = ring.lock().unwrap_or_else(|e| e.into_inner());
+            self.buffer.push(&ring.between(from + self.buffer.len(), ring.end));
+        }
+        self.buffer.clone()
+    }
 }
 
 impl Capture {
@@ -148,11 +167,18 @@ impl Capture {
     #[cfg(test)]
     #[allow(dead_code)]
     pub fn of(buffer: SharedBuffer) -> Self {
-        Capture { buffer, on: Arc::default(), before: Vec::new(), name: Vec::new() }
+        Capture { buffer, on: Arc::default(), before: Vec::new(), name: Vec::new(), all: None }
     }
 
     pub fn buffer(&self) -> SharedBuffer {
         self.buffer.clone()
+    }
+
+    /// whisp has the request, and listens on: its sound so far (16 kHz), and what comes after it.
+    pub fn go_on(mut self) -> (Vec<f32>, Along) {
+        self.on.store(false, Ordering::Relaxed);
+        let heard = audio::resample(&self.buffer.copy_from(0), self.buffer.rate, WHISPER_RATE);
+        (heard, Along { buffer: self.buffer.clone(), all: self.all.take() })
     }
 
     /// Stops and returns the audio at 16 kHz.
@@ -429,6 +455,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 }
             };
             let rate = raw.rate.max(1);
+            let all = ring.clone();
             let ring = || ring.lock().unwrap_or_else(|e| e.into_inner());
             ring().rate = rate;
             let mut heads = Heads::new(rate);
@@ -551,7 +578,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     capture = Some(buffer.clone());
                     heads.reset();
                     pending.clear();
-                    if heard.send(Capture { buffer, on: capturing.clone(), before, name }).is_err() {
+                    if heard.send(Capture { buffer, on: capturing.clone(), before, name, all: Some((all.clone(), to)) }).is_err() {
                         break;
                     }
                 }
@@ -704,6 +731,22 @@ fn sentence_starts(text: &str) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_a_request_its_microphone_is_heard_on_and_looks_for_the_name_again() {
+        let ring = Arc::new(Mutex::new(Ring { rate: WHISPER_RATE, sound: VecDeque::new(), end: 0 }));
+        // The name ended at 0.1 s; the wake word's thread gives both the same sound for as long as it is `on`.
+        let sound: Vec<f32> = (0..4_800).map(|i| i as f32).collect();
+        ring.lock().unwrap().push(&sound[..3_200]);
+        let (buffer, on) = (SharedBuffer::new(WHISPER_RATE), Arc::new(AtomicBool::new(true)));
+        buffer.push(&sound[1_600..3_200]);
+        let capture = Capture { buffer, on: on.clone(), before: vec![], name: vec![], all: Some((ring.clone(), 1_600)) };
+        let (heard, along) = capture.go_on();
+        assert_eq!((heard.as_slice(), on.load(Ordering::Relaxed)), (&sound[1_600..3_200], false));
+        assert_eq!(along.hear().len(), 1_600, "nothing twice");
+        ring.lock().unwrap().push(&sound[3_200..]);
+        assert_eq!(along.hear().copy_from(0), sound[1_600..], "and nothing left out");
+    }
 
     #[test]
     fn each_sentence_start_is_handed_over_once() {

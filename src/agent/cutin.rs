@@ -74,7 +74,7 @@ pub fn watch(speaker: &Speaker, mic: &str, around: &Around, read: &Reader, askin
     let nap = || std::thread::sleep(Duration::from_millis(30));
     // Talking, not waiting for a yes or no (which has its own microphone), and not already
     // listening to the user.
-    let on = || speaker.speaking() && !speaker.held(Hold::Listening) && !asking.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed);
+    let on = || speaker.speaking() && !speaker.held(Hold::Listening) && !speaker.held(Hold::GoingOn) && !asking.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed);
     // Kept from one answer to the next: they know the room by then.
     let mut kept: Option<Ears> = None;
     let mut guard = Guard::default();

@@ -118,6 +118,9 @@ pub fn group(entries: Vec<Entry>) -> Vec<Request> {
             r.asked = e.text.clone();
             r.source = e.source.clone();
             r.at = e.at.clone();
+        } else if e.kind == Kind::Request {
+            // They had paused, and went on: this is all of it.
+            r.asked = e.text.clone();
         }
         r.entries.push(e);
     }
