@@ -36,6 +36,8 @@ const WINDOWS: usize = 12;
 /// A window needs this many 20 ms frames of speech at your level, this share of them voiced.
 const SPEECH_FRAMES: usize = 45;
 const VOICED_SHARE: f32 = 0.3;
+/// Less speech than this says too little about a voice.
+const SAMPLE_MIN_S: f32 = 1.5;
 /// Voices this much quieter than the loudest one aren't looked at when learning.
 const BEHIND_DB: f32 = 12.0;
 
@@ -214,7 +216,7 @@ impl MyVoice {
             anyhow::bail!("too little speech was heard ({:.0} s, {TEACH_MIN_S:.0} s needed): read the lines aloud at your usual volume", speech_s.first().copied().unwrap_or(0.0));
         };
         let at = chrono::Local::now().timestamp();
-        let read = |voice: Vec<f32>, speech_s: f32| Sample { at, how: How::Read, speech_s, voice };
+        let read = |voice: Vec<f32>, speech_s: f32| Sample { at, how: How::Read, mic: String::new(), speech_s, voice };
         let more: Vec<Vec<f32>> = prints.flatten().collect();
         let alike = more.first().map(|m| cosine(&main, m));
         let mut samples = Samples { model: self.models.speaker_embedding.clone(), ..Default::default() };
@@ -248,11 +250,12 @@ impl MyVoice {
     }
 
     /// Drops the stretches of `samples` that clearly aren't you. `keep` comes from
-    /// `focus::Focus::find`.
-    pub fn check(&self, samples: &[f32], keep: Vec<Range<usize>>) -> Checked {
+    /// `focus::Focus::find`; an empty `mic` is any microphone.
+    pub fn check(&self, samples: &[f32], keep: Vec<Range<usize>>, mic: &str) -> Checked {
         let known = known();
+        let state = known.on(mic);
         // Before whisp is sure nothing would be dropped: spare the work.
-        if known.state != State::Sure {
+        if state != State::Sure {
             return Checked { keep, dropped_s: 0.0 };
         }
         let prints: Vec<Vec<f32>> = known.prints.into_iter().map(|p| p.voice).collect();
@@ -261,7 +264,7 @@ impl MyVoice {
                 .iter()
                 .map(|r| (r.len() as f32 >= CHECK_MIN_S * WHISPER_RATE as f32).then(|| likeness_to(emb, &prints, &samples[r.clone()]))?)
                 .collect();
-            let verdict = judge(known.state, &scores);
+            let verdict = judge(state, &scores);
             let mut checked = Checked::default();
             for ((r, ok), score) in keep.iter().zip(&verdict).zip(&scores) {
                 if *ok {
@@ -278,21 +281,31 @@ impl MyVoice {
 
     /// Learns from a finished recording, once: from all of it when the key was held down, else
     /// from the opening words. `at` is when it was made, in seconds since 1970.
-    pub fn learn(&self, audio: &[f32], how: How, at: i64) {
+    pub fn learn(&self, audio: &[f32], how: How, mic: &str, at: i64) {
         if !load().wants(at) {
             return;
         }
         let said = if how == How::Held { audio } else { opening(audio) };
         let Some(Some(print)) = self.with(|emb| one_voice(said, &mut |w| emb.embed(w, 0.3))) else { return };
-        let _one_at_a_time = LEARNING.lock();
-        let mut samples = load();
-        samples.add(Sample { at, how, speech_s: print.speech_s, voice: print.voice });
-        if let Err(e) = save(&mut samples) {
-            log::warn!("could not save your voiceprint: {e:#}");
-        }
-        let known = samples.known();
-        log::info!("your voice: {:?}, {} of {} recordings agree", known.state, known.agree, known.heard);
+        learn_print(&print, how, mic, at);
     }
+}
+
+/// Learns from a voice already worked out: a finished recording's, or the one the agent took for
+/// its owner's all through a request (`Owner::them[0]`, for `How::Tapped` or `How::Called`).
+/// Call it once per request, and only when that voice really was one person's.
+pub fn learn_print(print: &Print, how: How, mic: &str, at: i64) {
+    let _one_at_a_time = LEARNING.lock();
+    let mut samples = load();
+    if print.speech_s < SAMPLE_MIN_S || !samples.wants(at) {
+        return;
+    }
+    samples.add(Sample { at, how, mic: mic.to_owned(), speech_s: print.speech_s, voice: print.voice.clone() });
+    if let Err(e) = save(&mut samples) {
+        log::warn!("could not save your voiceprint: {e:#}");
+    }
+    let known = samples.known();
+    log::info!("your voice: {:?}, {} of {} recordings agree", known.state, known.agree, known.heard);
 }
 
 /// Held while the samples are read, added to and written: a dictation and a request can finish

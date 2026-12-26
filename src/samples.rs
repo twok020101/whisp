@@ -9,6 +9,7 @@
 //! The samples are kept in my-voice.json; the print is worked out from them each time, so there
 //! is no old verdict to undo. Plain arithmetic, tested without the voice model.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -41,6 +42,11 @@ const PLENTY_S: f32 = 30.0;
 const OLDER_TRUSTS: u32 = 3;
 const GIVEN_SAMPLES: u32 = 10;
 
+/// A microphone that hears you at least this much like the others do needs no print of its own.
+/// A headset on a line of telephone quality does: it changes a voice so much (0.6 against the
+/// Mac's own microphone, where a good headset has 0.9) that a print from elsewhere misses it.
+const SAME_MIC: f32 = 0.85;
+
 /// How sure whisp is of your voice.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub enum State {
@@ -64,6 +70,17 @@ pub struct Known {
     /// Recordings that agree, of all that were heard.
     pub agree: usize,
     pub heard: usize,
+    /// The microphones they were heard on.
+    pub mics: Vec<String>,
+}
+
+impl Known {
+    /// How sure whisp is on one microphone: on one that never heard you, likely at best. An
+    /// empty name is any microphone.
+    pub fn on(&self, mic: &str) -> State {
+        let heard_here = mic.is_empty() || self.mics.iter().any(|m| m.is_empty() || m == mic);
+        if heard_here { self.state } else { self.state.min(State::Likely) }
+    }
 }
 
 /// How a sample was spoken.
@@ -88,6 +105,9 @@ pub struct Sample {
     /// When, in seconds since 1970.
     pub at: i64,
     pub how: How,
+    /// The microphone's name, empty when it isn't known.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mic: String,
     /// Seconds of speech behind it.
     pub speech_s: f32,
     pub voice: Vec<f32>,
@@ -112,16 +132,17 @@ pub fn path() -> PathBuf {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shared {
     pub print: Print,
-    /// Samples that agree, how many of them after a key press, and on how many occasions.
+    /// Samples that agree, how many of them with the key held, and on how many occasions.
     pub agree: usize,
     pub by_hand: usize,
     pub occasions: usize,
     /// All the samples there were to choose from.
     pub heard: usize,
+    pub mics: Vec<String>,
 }
 
 impl Shared {
-    /// Whether this is you: most of what was heard, on two occasions or more. A key press says
+    /// Whether this is you: most of what was heard, on two occasions or more. A held key says
     /// more than the wake phrase, which a neighbour can say too.
     pub fn state(&self) -> State {
         let most = self.agree >= 3 && self.occasions >= 2 && 2 * self.agree > self.heard && self.print.speech_s >= ENOUGH_S;
@@ -161,7 +182,7 @@ impl Samples {
                 self.samples.retain(|s| s.how != How::Older);
                 let size = v.embedding.len();
                 for v in std::iter::once(v).chain(voices.me_more.iter().filter(|m| m.embedding.len() == size)) {
-                    self.add(Sample { at: 0, how: How::Older, speech_s: PLENTY_S, voice: v.embedding.clone() });
+                    self.add(Sample { at: 0, how: How::Older, mic: String::new(), speech_s: PLENTY_S, voice: v.embedding.clone() });
                 }
                 self.given = Some(v.embedding.clone());
             }
@@ -188,21 +209,32 @@ impl Samples {
     /// What all of it says.
     pub fn known(&self) -> Known {
         let (read, heard): (Vec<&Sample>, Vec<&Sample>) = self.samples.iter().partition(|s| s.how == How::Read);
-        let shared = shared(&heard);
-        let state = shared.as_ref().map_or(State::None, Shared::state);
-        let mut prints: Vec<Print> = read.iter().map(|s| Print { voice: s.voice.clone(), speech_s: s.speech_s }).collect();
-        if let Some(s) = shared.as_ref().filter(|_| state >= State::Likely) {
-            // Dictating sounds a little different from reading: both are you.
-            if prints.first().is_none_or(|p| likeness(&s.print.voice, s.print.speech_s, p) >= NOT_THEM) {
-                prints.push(s.print.clone());
+        // One vote over every microphone, and one for each, in case it hears you differently.
+        let mut votes: Vec<Shared> = shared(&heard).into_iter().collect();
+        let mics: BTreeSet<&str> = heard.iter().map(|s| s.mic.as_str()).collect();
+        if mics.len() > 1 {
+            votes.extend(mics.iter().filter_map(|m| shared(&heard.iter().copied().filter(|s| s.mic == **m).collect::<Vec<_>>())));
+        }
+        votes.sort_by_key(|v| std::cmp::Reverse((v.state(), v.agree)));
+
+        let mut known = Known { state: votes.first().map_or(State::None, Shared::state), heard: heard.len(), ..Default::default() };
+        known.agree = votes.first().map_or(0, |v| v.agree);
+        for s in read {
+            known.state = State::Sure;
+            known.prints.push(Print { voice: s.voice.clone(), speech_s: s.speech_s });
+            known.mics.push(s.mic.clone());
+        }
+        for v in votes.into_iter().filter(|v| v.state() >= State::Likely) {
+            let alike = known.prints.iter().map(|p| likeness(&v.print.voice, v.print.speech_s, p)).max_by(f32::total_cmp);
+            if alike.is_some_and(|a| a < NOT_THEM) {
+                continue; // somebody else, at another microphone
+            }
+            known.mics.extend(v.mics);
+            if alike.is_none_or(|a| a < SAME_MIC) {
+                known.prints.push(v.print);
             }
         }
-        Known {
-            state: if read.is_empty() { state } else { State::Sure },
-            prints,
-            agree: shared.map_or(0, |s| s.agree),
-            heard: heard.len(),
-        }
+        known
     }
 
     /// Whether another sample at this moment would add anything.
@@ -270,6 +302,7 @@ fn shared(all: &[&Sample]) -> Option<Shared> {
         by_hand: group.iter().filter(|s| s.how == How::Held).count(),
         occasions: occasions(&group),
         heard: all.len(),
+        mics: group.iter().filter(|s| s.how != How::Older).map(|s| s.mic.clone()).collect::<BTreeSet<_>>().into_iter().collect(),
     })
 }
 
@@ -282,7 +315,7 @@ mod tests {
     /// A voice at some angle: two people are 90 degrees apart, one person's samples a few.
     fn said(at: i64, how: How, degrees: f32) -> Sample {
         let (a, b) = (degrees.to_radians().cos(), degrees.to_radians().sin());
-        Sample { at, how, speech_s: 4.0, voice: vec![a, b] }
+        Sample { at, how, mic: "Mac".into(), speech_s: 4.0, voice: vec![a, b] }
     }
 
     fn heard(samples: &[(i64, f32)]) -> Samples {
@@ -391,9 +424,31 @@ mod tests {
         s.add(said(0, How::Read, 0.0));
         assert_eq!((s.known().state, s.known().prints.len()), (State::Sure, 1));
         for i in 1..30 {
-            s.add(said(i * DAY, How::Held, 15.0));
+            s.add(said(i * DAY, How::Held, 60.0));
         }
-        assert_eq!((s.known().state, s.known().prints.len(), s.samples[0].how), (State::Sure, 2, How::Read));
+        assert_eq!((s.known().state, s.known().prints.len(), s.samples[0].how), (State::Sure, 2, How::Read), "both ways of speaking are you");
+    }
+
+    #[test]
+    fn a_microphone_that_hears_you_differently_gets_its_own_print() {
+        let headset = |at: i64, degrees: f32| Sample { mic: "Headset".into(), ..said(at, How::Held, degrees) };
+        let mut s = heard(&[(0, 0.0), (DAY, 0.0), (2 * DAY, 0.0), (3 * DAY, 0.0)]);
+        assert_eq!((s.known().on("Mac"), s.known().on("Headset"), s.known().on("")), (State::Sure, State::Likely, State::Sure));
+        for i in 4..8 {
+            s.add(headset(i * DAY, 65.0));
+        }
+        // Half and half: neither has most of all recordings, each has most of its microphone's.
+        let known = s.known();
+        assert_eq!((known.on("Mac"), known.on("Headset"), known.prints.len()), (State::Sure, State::Sure, 2));
+        // One as good as the Mac's own needs none, and somebody else's headset gets none.
+        let mut same = heard(&[(0, 0.0), (DAY, 0.0), (2 * DAY, 0.0), (3 * DAY, 0.0), (4 * DAY, 0.0)]);
+        let mut other = same.clone();
+        for i in 5..9 {
+            same.add(headset(i * DAY, 10.0));
+            other.add(headset(i * DAY, 90.0));
+        }
+        assert_eq!((same.known().on("Headset"), same.known().prints.len()), (State::Sure, 1));
+        assert_eq!((other.known().on("Headset"), other.known().prints.len()), (State::Likely, 1));
     }
 
     #[test]

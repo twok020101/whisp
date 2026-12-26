@@ -108,7 +108,7 @@ enum Msg {
 
 pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys: Receiver<KeyEvent>) -> Result<()> {
     let mut gesture = Gesture::default();
-    let mut recorder: Option<(MicRecorder, Session)> = None;
+    let mut recorder: Option<(MicRecorder, Session, String)> = None; // and the microphone's name
     let sounds = cfg.dictation.sounds;
     crate::mac_words::get(&cfg); // found by the time of the first dictation
     // Key events and the end of a pause arrive on one channel, in order.
@@ -140,7 +140,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             Msg::Pause(AutoStop(id)) if id == recording_id => gesture.pause_ended(),
             Msg::Pause(_) => None,
         };
-        if let Some((_, session)) = &recorder {
+        if let Some((_, session, _)) = &recorder {
             let free = gesture.hands_free();
             if session.hands_free.swap(free, Ordering::Relaxed) != free {
                 status::set_hands_free(free);
@@ -156,7 +156,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                     recording_id += 1;
                     let live_cfg = crate::config::live_or(&cfg);
                     let session = Session::start(&live_cfg, r.buffer.clone(), stt.clone(), recording_id, pause_tx.clone());
-                    recorder = Some((r, session));
+                    recorder = Some((r, session, crate::audio::input_name(None).unwrap_or_default()));
                     status::set_dictating(true);
                     if sounds {
                         platform::play_sound("Tink");
@@ -178,7 +178,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 overlay::hide();
             }
             Some(Action::Finish) => {
-                let Some((r, session)) = recorder.take() else { continue };
+                let Some((r, session, mic)) = recorder.take() else { continue };
                 let partial = session.partial();
                 drop(session);
                 status::set_dictating(false);
@@ -195,12 +195,12 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 let llm = llm.clone();
                 // Transcribe off the key thread so the next press is never missed.
                 std::thread::spawn(move || {
-                    if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio) {
+                    if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio, &mic) {
                         log::error!("dictation: {e:#}");
                     }
                     // Afterwards, so it never holds up the words.
                     if let Some(me) = myvoice::get().filter(|_| cfg.dictation.only_my_voice) {
-                        me.learn(&audio, if tapped { How::Tapped } else { How::Held }, chrono::Local::now().timestamp());
+                        me.learn(&audio, if tapped { How::Tapped } else { How::Held }, &mic, chrono::Local::now().timestamp());
                     }
                 });
             }
@@ -219,15 +219,20 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
 }
 
 /// Your voice from the recording: voices well below yours and noise left out, and, once whisp
-/// knows your voice, loud stretches that aren't you. The whole recording with `only_my_voice` off.
+/// is sure of your voice, loud stretches that aren't you. The whole recording with
+/// `only_my_voice` off.
 pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
+    my_voice_on(cfg, audio, "")
+}
+
+fn my_voice_on(cfg: &Config, audio: &[f32], mic: &str) -> Vec<f32> {
     if !cfg.dictation.only_my_voice {
         return audio.to_vec();
     }
     let keep = Focus::new(cfg.dictation.background_db).find(audio);
     let loud_s = focus::seconds(&keep);
     let checked = match myvoice::get() {
-        Some(me) if !keep.is_empty() => me.check(audio, keep),
+        Some(me) if !keep.is_empty() => me.check(audio, keep, mic),
         _ => Checked { keep, dropped_s: 0.0 },
     };
     let total_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
@@ -240,13 +245,13 @@ pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
     focus::join(audio, &checked.keep)
 }
 
-fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
+fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32], mic: &str) -> Result<()> {
     let started = Instant::now();
     let dict = &dictionary::dictation_replacements(cfg);
     let words = dictionary::spoken_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
     status::set_phase(status::Phase::Transcribing);
-    let heard = my_voice(cfg, audio);
+    let heard = my_voice_on(cfg, audio, mic);
     if heard.is_empty() {
         status::set_phase(status::Phase::Idle);
         overlay_result(cfg, overlay::Phase::Failed, "Only voices behind you: nothing pasted");
