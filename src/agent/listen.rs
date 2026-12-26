@@ -26,7 +26,7 @@ const PIECE: usize = RATE / 10;
 const ALONE_S: f32 = 1.0;
 /// Two sets of words this close (seconds of sound) are the same to read, or to act on.
 const SAME_TO_READ_S: f32 = 0.05;
-const SAME_TO_ACT_S: f32 = 0.3;
+const SAME_TO_ACT_S: f32 = 0.1;
 /// After so many steps (100 ms each) without any sound the microphone is gone; a Bluetooth headset
 /// takes a while to give its first.
 const GONE: usize = 30;
@@ -109,13 +109,15 @@ pub struct Listen {
     /// Where in `sound` the key went down that is held now.
     held: Option<usize>,
     pass: Option<Pass>,
+    /// A reading had the name in it, so it needn't be read by itself (again).
+    named: bool,
     last: Option<(Vec<Range<usize>>, String)>,
 }
 
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, last: None }
+        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -166,6 +168,9 @@ impl Listen {
             Now::Read => self.start_reading(self.yours()),
             Now::Done if self.only_a_noise(heard_s) => {}
             Now::Done => return Step::Done,
+            // They have paused, and what counts as theirs is no longer what was read (somebody else's last syllable
+            // has gone from it): it is read again now, not once they have finished.
+            Now::Talking if self.paused() => self.start_reading(self.yours()),
             Now::Talking => {}
             now => {
                 let alone = self.last.as_ref().filter(|(of, _)| of.is_empty());
@@ -176,7 +181,7 @@ impl Listen {
                 if self.begin.patience_s.map_or(now == Now::Nobody, |p| heard_s > p) {
                     return Step::Nobody;
                 }
-                if !self.begin.lead.is_empty() && heard_s >= ALONE_S {
+                if !self.begin.lead.is_empty() && heard_s >= ALONE_S && (!self.named || self.begin.opened == Opened::CutIn) {
                     self.start_reading(vec![]);
                 }
             }
@@ -189,11 +194,12 @@ impl Listen {
     /// would have. Its reading may still be under way: the end of the recording waits for it too.
     fn only_a_noise(&mut self, heard_s: f32) -> bool {
         const SHORT_S: f32 = 1.0;
+        const SAME_NOISE_S: f32 = 0.3;
         let of = self.yours();
         if heard_s > self.begin.patience_s.unwrap_or(PATIENCE_S) || focus::seconds(&of) > SHORT_S {
             return false;
         }
-        let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
+        let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_NOISE_S;
         if let Some(pass) = self.pass.as_ref().filter(|p| same(&p.of)) {
             return self.sound.len() - pass.upto < READ_WAIT.as_secs() as usize * RATE;
         }
@@ -215,6 +221,12 @@ impl Listen {
         of.into_iter().map(|r| r.start + self.anew..r.end + self.anew).collect()
     }
 
+    /// Read once, and nothing of theirs for half a second.
+    fn paused(&self) -> bool {
+        let quiet = |r: &Range<usize>| r.end + RATE / 2 <= self.sound.len();
+        self.last.as_ref().is_some_and(|(of, _)| !of.is_empty()) && self.yours().last().is_some_and(quiet)
+    }
+
     fn wait_after(&self, text: &str) -> f32 {
         turn::wait_after(if self.begin.by_words { text } else { "" }, self.begin.wait_s)
     }
@@ -233,12 +245,22 @@ impl Listen {
         }
     }
 
+    /// Waits for what is being read. A test's sound comes in faster than the thread that reads gets a turn.
+    #[cfg(test)]
+    pub fn settle(&self) {
+        while Arc::strong_count(&self.read) > 1 {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
     fn has_read(&mut self, text: String) -> Step {
         let Some(pass) = self.pass.take() else { return Step::Nothing };
         let asked = (self.request)(&text);
-        if let Some(floor) = &mut self.floor {
+        // The name read by itself says nothing about the request: it may have begun, and even ended, meanwhile.
+        if let Some(floor) = self.floor.as_mut().filter(|_| !pass.of.is_empty()) {
             floor.words(pass.upto.saturating_sub(self.anew), if self.begin.by_words { asked.as_deref().unwrap_or("") } else { "" });
         }
+        self.named |= asked.is_some();
         self.last = Some((pass.of, text));
         Step::Read(asked)
     }
@@ -331,7 +353,9 @@ impl Listen {
 /// How much two sets of stretches differ, in seconds.
 fn differ_s(a: &[Range<usize>], b: &[Range<usize>]) -> f32 {
     let both: usize = a.iter().flat_map(|p| b.iter().map(move |q| p.end.min(q.end).saturating_sub(p.start.max(q.start)))).sum();
-    focus::seconds(a) + focus::seconds(b) - 2.0 * both as f32 / RATE as f32
+    // In whole samples: the stretches are in tenths of a second, and 0.3 s must not come out as a little more.
+    let samples = |r: &[Range<usize>]| r.iter().map(|r| r.len()).sum::<usize>();
+    (samples(a) + samples(b) - 2 * both) as f32 / RATE as f32
 }
 
 #[cfg(test)]
@@ -403,10 +427,7 @@ pub(super) mod tests {
             if matches!(over, Step::Done | Step::Nobody) {
                 break;
             }
-            while listen.pass.is_some() && read.lock().unwrap().is_empty() {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(1));
+            listen.settle();
         }
         let (heard_s, read) = (listen.sound.len() as f32 / RATE as f32, read.lock().unwrap().clone());
         (listen, over, heard_s, read)
@@ -487,6 +508,25 @@ pub(super) mod tests {
         let (_, over, heard_s, _) = hears(Begin { patience_s: Some(3.0), ..begin(Opened::FollowUp) }, "", &sound, 0.0, true);
         assert_eq!(over, Step::Nobody);
         assert!((3.0..3.3).contains(&heard_s), "{heard_s}");
+    }
+
+    #[test]
+    fn a_request_said_while_the_name_is_read_by_itself_is_read_when_it_ends() {
+        let mut sound = room(6.0);
+        talk(&mut sound, OWNER, -20.0, 1.0, 1.2);
+        let (mut listen, over, _, read) = hears(Begin { lead: name(), ..begin(Opened::Wake) }, "Hey Wisp, stop.", &sound, 0.0, true);
+        assert_eq!(over, Step::Done);
+        assert!(listen.end(&sound, Ended::Itself).1.is_some(), "only read by the time it was over: {read:?}");
+    }
+
+    #[test]
+    fn what_changed_since_it_was_read_is_read_again_in_the_pause_and_not_at_the_end() {
+        let mut sound = room(8.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        talk(&mut sound, ANA, -23.0, 2.2, 2.4);
+        let (mut listen, over, _, read) = hears(begin(Opened::Key), "Open the notes from the last meeting and", &sound, 0.0, true);
+        assert!(over == Step::Done && read.len() > 1, "{over:?} {read:?}");
+        assert!(listen.end(&sound, Ended::Itself).1.is_some(), "its words were not known yet: {read:?}");
     }
 
     #[test]
