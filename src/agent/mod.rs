@@ -83,7 +83,7 @@ const ANSWER_S: f32 = 10.0;
 
 /// The agent's own folder: memory, background tasks, the app map, Claude Code's settings.
 pub fn dir() -> PathBuf {
-    config::data_dir().join("agent")
+    config::user_dir().join("agent")
 }
 
 /// Everything a request needs, shared by the voice session and `whisp ask`.

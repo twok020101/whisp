@@ -125,7 +125,7 @@ pub struct Samples {
 }
 
 pub fn path() -> PathBuf {
-    crate::config::data_dir().join("my-voice.json")
+    crate::config::user_dir().join("my-voice.json")
 }
 
 /// The voice most samples share.

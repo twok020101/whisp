@@ -423,6 +423,13 @@ pub fn data_dir() -> PathBuf {
     dirs::data_dir().unwrap_or_else(home).join("whisp")
 }
 
+/// Where whisp keeps what it knows of its user: their voice, their last requests, its memory. Tests
+/// get a folder of their own, or running them would teach whisp made-up voices and push out what
+/// the user said last.
+pub fn user_dir() -> PathBuf {
+    if cfg!(test) { std::env::temp_dir().join(format!("whisp-tests-{}", std::process::id())) } else { data_dir() }
+}
+
 pub fn config_path() -> PathBuf {
     home().join(".config").join("whisp").join("config.toml")
 }

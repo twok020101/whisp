@@ -110,11 +110,12 @@ impl Office {
         let mut over = Step::Nothing;
         for fresh in sound.chunks(RATE / 10) {
             mic.push(fresh);
-            over = listen.lock().unwrap().step(&mic, true);
+            let mut listen = listen.lock().unwrap();
+            over = listen.step(&mic, true);
             if matches!(over, Step::Done | Step::Nobody) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(2)); // what is being read is read quickly here
+            listen.settle();
         }
         self.takes(if over == Step::Nobody { Event::Silent(7) } else { Event::Finished(7) });
         if self.d.s.hearing > 0 {

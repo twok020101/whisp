@@ -14,6 +14,8 @@ struct Office {
     mic: SharedBuffer,
     /// Everything Whisper was given.
     read: Arc<Mutex<Vec<Vec<f32>>>>,
+    /// Whisper has read what it is given before more is heard.
+    quick: bool,
 }
 
 impl Office {
@@ -32,7 +34,7 @@ impl Office {
             let (words, sure) = says(sound);
             (words.to_owned(), sure)
         }));
-        Self { s, rx, mic: SharedBuffer::new(audio::WHISPER_RATE), read }
+        Self { s, rx, mic: SharedBuffer::new(audio::WHISPER_RATE), read, quick: true }
     }
 
     fn source(&self) -> Source {
@@ -53,9 +55,13 @@ impl Office {
     fn hears(&mut self, sound: &[f32]) -> Step {
         for fresh in sound.chunks(audio::WHISPER_RATE as usize / 10) {
             self.mic.push(fresh);
-            let step = self.s.recording.as_ref().unwrap().listen.lock().unwrap().step(&self.mic, true);
+            let mut listen = self.s.recording.as_ref().unwrap().listen.lock().unwrap();
+            let step = listen.step(&self.mic, true);
             if matches!(step, Step::Done | Step::Nobody) {
                 return step;
+            }
+            if self.quick {
+                listen.settle();
             }
         }
         Step::Nothing
@@ -145,6 +151,7 @@ fn nothing_is_opened_for_a_request_that_was_thrown_away() {
             let _ = wait.lock().unwrap().recv_timeout(SOON);
             ("open the browser and", 0.9)
         });
+        o.quick = false;
         o.open(Kind::Key);
         assert_eq!(o.hears(&sound), Step::Nothing);
         reading.recv_timeout(SOON).expect("it is read at the pause");
@@ -243,7 +250,6 @@ fn a_chime_or_a_cough_is_not_the_request() {
                 over = (step, (i + 1) as f32 / 10.0);
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10)); // for the readings
         }
         assert_eq!(over.0, if asks { Step::Done } else { Step::Nobody }, "{kind:?}");
         assert!((over.1 - ends_s).abs() < 0.8, "{kind:?}: over after {} s", over.1);

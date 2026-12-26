@@ -32,7 +32,7 @@ pub struct Voices {
 }
 
 pub fn path() -> PathBuf {
-    crate::config::data_dir().join("voices.json")
+    crate::config::user_dir().join("voices.json")
 }
 
 /// Writes beside the file and renames, so a sync client or another whisp never sees half of it.

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::meant::{self, Doing, How, Meant, Now};
-use super::owner::{Is, Owner};
+use super::owner::{Is, Owner, Print};
 use crate::audio::{self, WHISPER_RATE};
 use crate::{focus, samples, whose};
 
@@ -60,6 +60,8 @@ pub struct Around {
     pub voice: VoiceModel,
     /// Whether this Mac has it.
     pub hears_voices: fn() -> bool,
+    /// Learns the user's voice from a request's.
+    pub learn: fn(&Print, samples::How, &str),
     /// The room as it was before the last request (16 kHz), without whisp's own voice.
     pub room: Mutex<Vec<f32>>,
     /// Whose request is being worked on.
@@ -130,7 +132,8 @@ impl Around {
         if let Some(known) = by {
             // Once per request, and only what this one brought: `by` is there when its own sample is.
             if let (Some((how, mic)), Some(print)) = (known.by.clone(), known.owner.them.first().cloned()) {
-                std::thread::spawn(move || crate::myvoice::learn_print(&print, how, &mic, chrono::Local::now().timestamp()));
+                let learn = self.learn;
+                std::thread::spawn(move || learn(&print, how, &mic));
             }
             *self.known.lock().unwrap_or_else(|e| e.into_inner()) = known;
         }
@@ -183,7 +186,9 @@ impl Default for Around {
     fn default() -> Self {
         let voice = |sound: &[f32]| crate::myvoice::get()?.voice(sound);
         let hears_voices = || crate::myvoice::get().is_some_and(|m| m.available());
-        Self { voice, hears_voices, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
+        // Tests share one process: a voice made up for one would be the user's in the next.
+        let learn: fn(&Print, samples::How, &str) = if cfg!(test) { |_, _, _| {} } else { |print, how, mic| crate::myvoice::learn_print(print, how, mic, chrono::Local::now().timestamp()) };
+        Self { voice, hears_voices, learn, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
     }
 }
 
@@ -369,7 +374,6 @@ fn has_pitch(sound: &[f32]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::owner::Print;
     use super::*;
     use crate::whose::tests::talk;
 
@@ -491,6 +495,25 @@ mod tests {
         assert_eq!(owner(), 2.0);
         around.belongs_to(before);
         assert_eq!(owner(), 1.0);
+    }
+
+    #[test]
+    fn a_request_teaches_the_voice_it_was_asked_in_once() {
+        static LEARNT: Mutex<Vec<(f32, String)>> = Mutex::new(Vec::new());
+        let mut around = Around::default();
+        around.learn = |print, _, mic| LEARNT.lock().unwrap().push((print.voice[0], mic.to_owned()));
+        let asker = |x: f32, by| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by });
+        // Without a sample of its own (a yes, a tap in the middle) it teaches nothing.
+        around.taken_up(asker(1.0, None));
+        around.taken_up(asker(2.0, Some((samples::How::Called, "desk".to_owned()))));
+        // The same request goes on after a stop.
+        around.taken_up(None);
+        around.belongs_to(around.whose());
+        let soon = Instant::now() + Duration::from_secs(5);
+        while LEARNT.lock().unwrap().is_empty() && Instant::now() < soon {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*LEARNT.lock().unwrap(), [(2.0, "desk".to_owned())]);
     }
 
     #[test]
