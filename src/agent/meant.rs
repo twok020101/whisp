@@ -60,6 +60,8 @@ pub struct Now {
     pub how: How,
     /// Something like it was said moments ago, and was not sure enough to count.
     pub again: bool,
+    /// Whisp was told to wait, or a lone "no", and this is what came next.
+    pub more: bool,
 }
 
 /// What the words may do. `sure: false`: they may have been meant for somebody else, and the
@@ -74,8 +76,9 @@ pub enum Meant {
     /// Maybe a stop, but people say this to each other too: whisp pauses for a moment, and it
     /// counts when it is said again.
     Perhaps,
-    /// They don't want to hear it. The work goes on.
-    Quiet,
+    /// They don't want to hear it; the work goes on. `all`: nothing more of this task either ("Be
+    /// quiet"), not only what is being said now ("Got it").
+    Quiet { all: bool },
     /// End what whisp is doing, now.
     Stop,
     /// End it and do this instead ("Stop and open Slack").
@@ -121,7 +124,11 @@ const MAX_YES_WORDS: usize = 5;
 
 /// What these words may do now.
 pub fn meant(text: &str, now: Now) -> Meant {
-    let said = said(text, now.how.called());
+    let mut said = said(text, now.how.called());
+    // "Wait." Then, a moment later: "The March one."
+    if now.more && said == Said::Other && (now.how.called() || count(text) <= MAX_CHANGE_WORDS) {
+        said = Said::Change;
+    }
     match now.how {
         How::Key | How::Name => surely(said, now, true),
         How::Unasked(Is::Them) => match said {
@@ -154,7 +161,7 @@ fn surely(said: Said, now: Now, called: bool) -> Meant {
         Said::Stop { .. } => Meant::Stop,
         Said::StopThen | Said::Instead if open => Meant::Request { sure: true },
         Said::StopThen | Said::Instead => Meant::Instead,
-        Said::Quiet { .. } => Meant::Quiet,
+        Said::Quiet { plain } => Meant::Quiet { all: plain },
         Said::Wait if now.doing != Doing::Idle => Meant::Wait,
         // An answer to its question, or to nothing in particular: the model knows.
         Said::No if open => Meant::Request { sure: true },
@@ -164,7 +171,7 @@ fn surely(said: Said, now: Now, called: bool) -> Meant {
         Said::GoOn if asked => Meant::Request { sure: true },
         Said::GoOn => Meant::GoOn,
         // They have heard enough of the answer.
-        Said::Thanks if now.doing == Doing::Answering => Meant::Quiet,
+        Said::Thanks if now.doing == Doing::Answering => Meant::Quiet { all: false },
         Said::Thanks | Said::Nod if asked || (called && open) => Meant::Request { sure: true },
         Said::Thanks | Said::Nod => Meant::Nothing,
         Said::Other if busy && !called => Meant::NeedsName,
@@ -194,8 +201,8 @@ fn perhaps(said: Said, text: &str, now: Now) -> Meant {
         Said::Stop { plain: true } if !to_somebody(text) => Meant::Stop,
         Said::StopThen => Meant::Stop,
         Said::Stop { .. } => twice(Meant::Stop),
-        Said::Quiet { plain: true } => Meant::Quiet,
-        Said::Quiet { .. } => twice(Meant::Quiet),
+        Said::Quiet { plain: true } => Meant::Quiet { all: true },
+        Said::Quiet { .. } => twice(Meant::Quiet { all: false }),
         Said::Wait => twice(Meant::Wait),
         Said::No => twice(Meant::No),
         // Only a voice whisp knows may throw work away for other work.
@@ -781,7 +788,7 @@ mod tests {
     const SEND: &str = "press \"Send\" in Mail (send)";
 
     fn now(doing: Doing, how: How) -> Now {
-        Now { doing, how, again: false }
+        Now { doing, how, again: false, more: false }
     }
 
     fn working(text: &str, how: How) -> Meant {
@@ -825,7 +832,7 @@ mod tests {
                 counts[match working(way, how) {
                     Meant::Stop => 0,
                     Meant::Wait => 1,
-                    Meant::Quiet => 2,
+                    Meant::Quiet { .. } => 2,
                     Meant::Change { .. } => 3,
                     Meant::No => 4,
                     other => panic!("{way:?} said by the user came to {other:?}"),
@@ -841,10 +848,10 @@ mod tests {
         let mut at_once = 0;
         for way in lines(WAYS_TO_STOP) {
             match working(way, UNSURE) {
-                Meant::Stop | Meant::Quiet => at_once += 1,
+                Meant::Stop | Meant::Quiet { .. } => at_once += 1,
                 Meant::Perhaps => {
                     let again = meant(way, Now { again: true, ..now(Doing::Working, UNSURE) });
-                    assert!(matches!(again, Meant::Stop | Meant::Quiet | Meant::Wait | Meant::No), "{way:?} said again came to {again:?}");
+                    assert!(matches!(again, Meant::Stop | Meant::Quiet { .. } | Meant::Wait | Meant::No), "{way:?} said again came to {again:?}");
                 }
                 Meant::Change { sure: false } => {}
                 other => panic!("{way:?} came to {other:?}"),
@@ -852,7 +859,7 @@ mod tests {
         }
         assert_eq!(at_once, 31);
         for way in ["Stop.", "Stop, stop, stop.", "Please stop.", "Cancel that.", "Don't do that.", "Ruk jao.", "Band karo.", "मत करो।", "Stop करो।", "चुप।"] {
-            assert!(matches!(working(way, UNSURE), Meant::Stop | Meant::Quiet), "{way:?}");
+            assert!(matches!(working(way, UNSURE), Meant::Stop | Meant::Quiet { .. }), "{way:?}");
         }
     }
 
@@ -962,6 +969,19 @@ mod tests {
     }
 
     #[test]
+    fn what_follows_wait_is_the_change() {
+        let more = |text, how| meant(text, Now { more: true, ..now(Doing::Working, how) });
+        assert_eq!(more("The March budget.", How::Name), Meant::Change { sure: true });
+        assert_eq!(more("The March budget.", UNSURE), Meant::Change { sure: false });
+        assert_eq!(more("The March budget.", ANOTHER), Meant::Nothing);
+        assert_eq!(more("Hmm.", UNSURE), Meant::Nothing);
+        assert_eq!(more("Stop.", UNSURE), Meant::Stop);
+        assert_eq!(more("Carry on.", UNSURE), Meant::GoOn);
+        let talk = "So I told him we would send the whole thing over by the end of the week";
+        assert_eq!(more(talk, UNSURE), Meant::Nothing);
+    }
+
+    #[test]
     fn new_work_needs_the_name_or_the_key() {
         assert_eq!(working("Open Slack.", THEM), Meant::NeedsName);
         assert_eq!(working("Open Slack.", UNSURE), Meant::Nothing);
@@ -987,10 +1007,10 @@ mod tests {
                 assert_eq!(meant(said, now(doing, UNSURE)), Meant::Nothing, "{said:?} while {doing:?}");
             }
         }
-        assert_eq!(meant("Okay, thanks.", now(Doing::Answering, THEM)), Meant::Quiet, "they have heard enough");
+        assert_eq!(meant("Okay, thanks.", now(Doing::Answering, THEM)), Meant::Quiet { all: false }, "they have heard enough");
         assert_eq!(meant("Okay, thanks.", now(Doing::Working, THEM)), Meant::Nothing);
-        assert_eq!(working("Got it.", THEM), Meant::Quiet, "the voice ends, the work does not");
-        assert_eq!(working("Be quiet.", UNSURE), Meant::Quiet);
+        assert_eq!(working("Got it.", THEM), Meant::Quiet { all: false }, "the voice ends, the work does not");
+        assert_eq!(working("Be quiet.", UNSURE), Meant::Quiet { all: true });
         assert_eq!(working("Got it.", UNSURE), Meant::Perhaps);
     }
 

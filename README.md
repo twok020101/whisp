@@ -316,12 +316,16 @@ fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda"
 
 **How it talks.** It speaks only when it has something to tell you: an answer, an address, a
 failure, or a question, and keeps it short; ask for more if you want it. "Play Zara Zara" just plays it.
-Talk over it, as you would with a person: it goes quiet at once, listens until you finish, and takes what
-you said as a correction or the next thing you want. No key or wake word needed, on the Mac's speakers or on
-headphones. A cough, an "mm-hmm" or (once whisp has learnt your voice from a few dictations) a colleague
-only makes it pause for a moment. It keeps listening while it works: a new request waits its
-turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. The first time it
-is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
+Talk over its answer, as you would with a person: it goes quiet at once, listens until you finish, and takes
+what you said as a correction or the next thing you want. No key or wake word needed, on the Mac's speakers or on
+headphones. A cough, an "mm-hmm" or other people talking only makes it pause for a moment.
+
+**While it works,** nothing said in the room takes the task away from you. "Stop" or "ruk jao" ends it, and
+"carry on" picks it up again for ten minutes. "No, the other file" or "wait, on Thursday" changes it: the
+task hears that with its next step. New work needs "wisp" or the key, and waits its turn ("stop and open
+Slack" goes first). Everything else is taken as meant for somebody else. Words that people also say to each
+other ("leave it", "bas") only make it pause until whisp knows your voice; say them again and they count.
+The first time it is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
 together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 

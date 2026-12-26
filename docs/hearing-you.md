@@ -67,8 +67,10 @@ The slips are between voices that sound alike (same sex, age and language).
 While whisp talks it listens on the Mac's own microphone, takes its own voice out of what it hears
 (WebRTC's echo canceller, `src/agent/ears.rs`), and falls silent as soon as someone talks. Then it
 finds out who: your voice, and it listens; anything else, and it goes on from where it stopped.
-Before it has learnt your voice, anyone can stop it, except in the first five seconds on speakers and the
-first second of each later answer.
+Before it has learnt your voice, anyone can make it pause, except in the first five seconds on speakers and the
+first second of each later answer. What the words may do after that is a rule of its own
+(`src/agent/meant.rs`): "stop" always counts, "no, …" goes to the task as something that may not have been
+meant for it, and the rest of an office's talk changes nothing.
 
 The speaker and the microphone open afresh for each answer, a different few hundredths of a second
 apart, so it first finds where its own voice is in the microphone. A scrap under a second that is

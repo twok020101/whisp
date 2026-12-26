@@ -15,6 +15,7 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::appmap::AppMap;
+use super::meanwhile::Meanwhile;
 use super::memory::Memory;
 use super::policy::{Policy, Verdict};
 use super::tasks::{Asked, Tasks, Until};
@@ -81,6 +82,8 @@ pub struct Toolbox {
     pub front: Arc<dyn Front>,
     /// Set when the user interrupts: running tools stop.
     pub cancel: Arc<AtomicBool>,
+    /// What is said to the running task: its steps carry it to the model.
+    pub meanwhile: Meanwhile,
 }
 
 impl Toolbox {
@@ -201,17 +204,26 @@ impl Toolbox {
     /// Runs one tool. Never panics and never returns an error type: what went wrong is text for
     /// the model to deal with.
     pub fn call(&self, name: &str, input: &Value) -> ToolOutput {
+        let said = self.meanwhile.before_step(&self.cancel);
         if self.cancel.load(Ordering::Relaxed) {
             return ToolOutput::err("stopped by the user");
         }
+        if let Some(said) = said {
+            return ToolOutput::err(said);
+        }
         let name = name.rsplit("__").next().unwrap_or(name);
-        let out = self.call_tool(name, input);
+        let mut out = self.call_tool(name, input);
+        let what = super::activity::describe_call(name, input);
+        let said = self.meanwhile.after_step(if out.error { "" } else { &what });
         let mut detail = serde_json::to_string(input).unwrap_or_default();
         if !out.text.is_empty() {
             detail.push_str("\n→ ");
             detail.push_str(&out.text);
         }
-        super::activity::log().add(super::activity::Kind::Step, &super::activity::describe_call(name, input), &detail, out.error);
+        super::activity::log().add(super::activity::Kind::Step, &what, &detail, out.error);
+        if let Some(said) = said {
+            out.text = format!("{}\n{said}", out.text);
+        }
         out
     }
 
@@ -998,6 +1010,7 @@ pub mod testing {
             screenshots: false,
             front: front.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
+            meanwhile: Meanwhile::default(),
         });
         Bench { tools, front, _notes: notes, dir }
     }
