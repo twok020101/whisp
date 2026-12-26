@@ -35,13 +35,16 @@ pub fn path() -> PathBuf {
     crate::config::data_dir().join("voices.json")
 }
 
-/// Writes a file beside the old one and moves it over, so nobody ever reads half of it.
+/// Writes beside the file and renames, so a sync client or another whisp never sees half of it.
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let new = path.with_extension("json.new");
-    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path)).with_context(|| format!("writing {}", path.display()))
+    let part = path.with_extension(format!("part{}", std::process::id()));
+    std::fs::write(&part, text).with_context(|| format!("writing {}", path.display()))?;
+    // A config file kept as a link (dotfiles) stays a link.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    std::fs::rename(&part, &target).or_else(|_| std::fs::copy(&part, &target).map(|_| ()).inspect(|_| drop(std::fs::remove_file(&part)))).with_context(|| format!("writing {}", path.display()))
 }
 
 impl Voices {
