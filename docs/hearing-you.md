@@ -73,6 +73,11 @@ first second of each later answer. What the words may do after that is a rule of
 (`src/agent/meant.rs`): "stop" always counts, "no, …" goes to the task as something that may not have been
 meant for it, and the rest of an office's talk changes nothing.
 
+In the seconds after an answer the same rule holds: your voice gets in with anything, one whisp can't tell
+only with a correction ("no, I meant tomorrow") or, when whisp had asked something, a short answer. The
+model hears that it may not have been meant for it, and says nothing when it wasn't. Other talk closes
+the ear without a word.
+
 The speaker and the microphone open afresh for each answer, a different few hundredths of a second
 apart, so it first finds where its own voice is in the microphone. A scrap under a second that is
 hardly like your voice counts only when it says stop, wait or whisp's name.

@@ -2,11 +2,12 @@
 //!
 //! "No, the other file" used to cancel the task and start a new one from those four words. The
 //! model at work knows best what they change, so now they go to it. Both brains do everything
-//! through `Toolbox::call`, and what a step returns is the one thing a model reads halfway
-//! through its turn (a message sent to Claude Code then waits until the turn is over). So a
-//! step carries the words: the one under way brings them back with its result, or the next one
-//! comes back un-run, with the words instead. That costs no extra question to a model, and
-//! nothing that was done is lost.
+//! through `Toolbox::call`, and what a step returns is what a model reads halfway through its
+//! turn. So a step carries the words: the one under way brings them back with its result, or
+//! the next one comes back un-run, with the words instead. That costs no extra question to a
+//! model, and nothing that was done is lost. (Claude Code also takes a message during a turn,
+//! but reads it only after the steps it has already decided on: "no, not that one" would come
+//! after the send.)
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;

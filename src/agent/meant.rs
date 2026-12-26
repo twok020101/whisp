@@ -190,7 +190,8 @@ fn perhaps(said: Said, text: &str, now: Now) -> Meant {
             return match said {
                 Said::Stop { plain: true } if !to_somebody(text) => Meant::Stop,
                 Said::Change | Said::Instead | Said::StopThen => Meant::Request { sure: false },
-                _ if asked && count(text) <= MAX_REPLY_WORDS => Meant::Request { sure: false },
+                // An answer is short, asks nothing back and names nobody.
+                _ if asked && count(text) <= MAX_REPLY_WORDS && !to_somebody(text) && !sentences(text).iter().any(|s| s.asks) => Meant::Request { sure: false },
                 _ => Meant::Nothing,
             };
         }
@@ -255,7 +256,7 @@ fn said(text: &str, called: bool) -> Said {
             let behind = |n: usize| s.core.len() > n || spoken.len() > i + 1;
             let instead_of = s.core.len() > 1 && s.core[0] == "instead" && s.core[1] == "of";
             points(&s.core)
-                || (!instead_of && opens(CHANGE, &s.core))
+                || (!instead_of && opens(CHANGE, &s.core) && !opens(NOT_A_NO, &s.core))
                 || (1..=2).any(|n| s.core.len() >= n && whole(BEFORE_MORE, &s.core[..n]) && behind(n))
                 || (called && s.core.last().is_some_and(|w| w == "instead"))
         });
@@ -610,6 +611,9 @@ const CHANGE: &[&str] = &[
     "uski jagah", "iski bajay", "balki", "mat", "asal mein",
 ];
 
+/// These start with "no" and turn nothing down.
+const NOT_A_NO: &[&str] = &["no problem", "no worries", "no idea", "no doubt", "no one"];
+
 /// The same, but only with more words behind it: "wait, the other file".
 const BEFORE_MORE: &[&str] = &[
     "wait", "hold on", "hang on", "stop", "cancel", "leave it", "never mind", "forget it", "enough", "ruko", "ruk jao", "ek minute", "bas",
@@ -876,7 +880,8 @@ mod tests {
                 other => panic!("{said:?} came to {other:?}"),
             }
         }
-        assert_eq!((nothing, pauses, handed), (205, 25, 23));
+        assert_eq!((nothing, pauses, handed), (206, 25, 22));
+        let (mut corrections, mut replies) = (0, 0);
         for said in &talk {
             let over = meant(said, now(Doing::Answering, UNSURE));
             assert!(matches!(over, Meant::Nothing | Meant::Perhaps | Meant::Request { sure: false }), "{said:?} over the answer came to {over:?}");
@@ -885,7 +890,11 @@ mod tests {
             let asked = meant(said, now(Doing::After { asked: true }, UNSURE));
             assert!(matches!(asked, Meant::Nothing | Meant::Request { sure: false }), "{said:?} after a question came to {asked:?}");
             assert_eq!(meant(said, now(Doing::Idle, UNSURE)), Meant::Nothing, "{said:?}");
+            corrections += usize::from(after != Meant::Nothing);
+            replies += usize::from(asked != Meant::Nothing);
         }
+        // To the model as a maybe, which says nothing when it wasn't for it.
+        assert_eq!((corrections, replies), (22, 150));
     }
 
     #[test]

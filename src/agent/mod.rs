@@ -3558,6 +3558,78 @@ mod tests {
         d.s.on_escape();
     }
 
+    impl Desk {
+        /// It answered, and the ear is open for a moment. `asked`: with a question.
+        fn after(name: &str, asked: bool) -> Self {
+            let mut d = Self::new(name, "what is on today?");
+            d.order(Order::Say(if asked { "Two match. March or April?" } else { "One meeting, at five." }));
+            d.order(Order::Finish);
+            // The voice is held in these tests: it was said, as far as they go.
+            let started = Instant::now();
+            while !d.s.speaker.speaking() {
+                assert!(started.elapsed() < SOON);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            while d.s.core.tools.meanwhile.is_open() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            d.s.speaker.stop();
+            assert!(d.ends(), "it listens for a reply");
+            d.s.working = None;
+            d
+        }
+        /// What was started by these words, if anything was. Nothing comes of it.
+        fn starts(&mut self, said: &str, whose: Is) -> Option<String> {
+            self.hears(Kind::FollowUp, said, whose);
+            self.s.working.as_ref()?;
+            let told = self.told();
+            if told.contains("<maybe>") {
+                self.order(Order::Finish);
+            } else {
+                self.s.on_escape();
+            }
+            assert!(!self.ends(), "nothing came of {said:?}: no reply is waited for");
+            self.s.working = None;
+            Some(told)
+        }
+    }
+
+    #[test]
+    fn talk_between_colleagues_closes_the_ear_quietly() {
+        let mut d = Desk::after("after-talk", false);
+        let mut in_doubt = Vec::new();
+        for said in meant::testing::lines(meant::testing::OFFICE_TALK) {
+            assert_eq!(d.starts(said, Is::Another), None, "{said}");
+            if let Some(told) = d.starts(said, Is::Unsure) {
+                assert!(told.contains("<maybe>"), "{told}");
+                in_doubt.push(said);
+            }
+            assert!(d.s.queue.is_empty() && d.s.recording.is_none() && d.s.pausing.is_none());
+        }
+        // These sound like a correction ("Actually, the other vendor quoted less."): the model is
+        // told that it may not be one, and says nothing when it isn't.
+        assert_eq!(in_doubt.len(), 22, "{in_doubt:#?}");
+    }
+
+    #[test]
+    fn a_follow_up_gets_in_as_a_reply_a_correction_or_in_the_users_voice() {
+        let mut d = Desk::after("follow-up", false);
+        // Their own voice: as before.
+        let told = d.starts("And what about tomorrow?", Is::Them).unwrap();
+        assert!(told.contains("And what about tomorrow?") && !told.contains("<maybe>"), "{told}");
+        // Nobody knows whose: only a correction, and the name.
+        assert_eq!(d.starts("And what about tomorrow?", Is::Unsure), None);
+        assert_eq!(d.starts("The March one.", Is::Unsure), None, "nothing was asked");
+        assert!(d.starts("No, I meant tomorrow.", Is::Unsure).unwrap().contains("<maybe>"));
+        assert!(!d.starts("Hey Wisp, and what about tomorrow?", Is::Unsure).unwrap().contains("<maybe>"));
+        // It asked: a short reply gets in too.
+        let mut d = Desk::after("reply", true);
+        let told = d.starts("The March one.", Is::Unsure).unwrap();
+        assert!(told.contains("The March one.") && told.contains("<maybe>"), "{told}");
+        let mut d = Desk::after("long-reply", true);
+        assert_eq!(d.starts("Did you see the match last night, it was unbelievable", Is::Unsure), None);
+    }
+
     #[test]
     fn a_question_leaves_the_ear_open_for_a_short_reply() {
         assert!(ends_in_question("Which one?") && ends_in_question("Two match. March or April? ") && ends_in_question("Send it to \"Asha\"?"));
