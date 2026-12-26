@@ -15,6 +15,7 @@
 //! small wake word model, if that is on).
 
 pub mod activity;
+mod after;
 pub mod appmap;
 pub mod brain;
 pub mod called;
