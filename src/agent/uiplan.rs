@@ -12,7 +12,7 @@ use anyhow::{anyhow, bail, Result};
 use serde::Deserialize;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::policy::{Policy, Verdict};
+use super::policy::{runs_commands, Policy, Verdict};
 
 /// One element of an app's window, menu bar or status-bar item.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -183,12 +183,15 @@ pub fn run(screen: &dyn Screen, policy: &Policy, app: &str, steps: &[Step], conf
     let mut lines = Vec::new();
     // The control this plan last pressed, focused or typed into: where its keys go.
     let mut field: Option<Node> = None;
+    // The terminal or editor the user just said yes to typing in: the Return that follows there
+    // is the same question.
+    let mut agreed: Option<String> = None;
     for (i, step) in steps.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             lines.push(format!("{}. stopped by the user", i + 1));
             return Report { done: false, text: lines.join("\n") };
         }
-        match run_step(screen, policy, app, step, confirm, cancel, &mut field) {
+        match run_step(screen, policy, app, step, confirm, cancel, &mut field, &mut agreed) {
             Ok(said) => lines.push(format!("{}. {} — {said}", i + 1, step.action)),
             Err(e) => {
                 lines.push(format!("{}. {} — FAILED: {e:#}", i + 1, step.action));
@@ -243,7 +246,7 @@ fn wait_for(screen: &dyn Screen, app: &str, step: &Step, cancel: &AtomicBool, go
     }
 }
 
-fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confirm: Confirm, cancel: &AtomicBool, field: &mut Option<Node>) -> Result<String> {
+fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confirm: Confirm, cancel: &AtomicBool, field: &mut Option<Node>, agreed: &mut Option<String>) -> Result<String> {
     let action = step.action.trim().to_lowercase();
     let settle = |verdict: Verdict| -> Result<()> {
         match verdict {
@@ -259,6 +262,14 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
         }
     };
     let guard = |role: &str, label: &str| settle(policy.ui_step(app, &action, role, label));
+    // Typed text and keys go to the app in front, whatever the plan calls it: the stricter
+    // answer of the two counts.
+    let front = || screen.frontmost().unwrap_or_else(|_| app.to_owned());
+    let typed = |front: &str, judge: &dyn Fn(&str) -> Verdict| -> Verdict {
+        let named = judge(app);
+        if front.eq_ignore_ascii_case(app) { named } else { stricter(named, judge(front)) }
+    };
+    let said_yes = std::mem::take(agreed);
     match action.as_str() {
         "activate" | "open" => {
             screen.activate(app)?;
@@ -269,7 +280,8 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
                 bail!("{action} needs a `find`");
             }
             let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
-            guard(&node.role, &label(&node))?;
+            let verdict = policy.ui_step(app, &action, &node.role, &label(&node));
+            settle(if action == "set" { stricter(policy.ui_text(app, &step.value), verdict) } else { verdict })?;
             let act = match action.as_str() {
                 "press" => Act::Press,
                 "click" => Act::Click,
@@ -283,16 +295,24 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
         }
         "type" => {
             // With a `find`, the element is focused first; without, the text goes to the caret.
-            if !step.find.is_empty() {
-                let node = wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?;
-                guard(&node.role, &label(&node))?;
+            let node = match step.find.is_empty() {
+                true => None,
+                false => Some(wait_for(screen, app, step, cancel, false)?.ok_or_else(|| anyhow!("not found"))?),
+            };
+            let front = front();
+            let mut verdict = typed(&front, &|a| policy.ui_text(a, &step.value));
+            if let Some(n) = &node {
+                verdict = stricter(verdict, policy.ui_step(app, &action, &n.role, &label(n)));
+            }
+            let asked = matches!(verdict, Verdict::Ask(_));
+            settle(verdict)?;
+            if let Some(node) = node {
                 screen.perform(app, node.id, &Act::Focus)?;
                 *field = Some(node);
                 std::thread::sleep(Duration::from_millis(40));
-            } else {
-                guard("", "")?;
             }
             screen.type_text(&step.value)?;
+            *agreed = (asked && runs_commands(&front)).then_some(front);
             Ok(format!("typed {} characters", step.value.chars().count()))
         }
         "keys" | "key" => {
@@ -300,7 +320,11 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
                 let name = format!("{} {} {}", n.role, label(n), n.ident).to_lowercase();
                 ["search", "find", "filter", "address", "url"].iter().any(|w| name.contains(w))
             });
-            settle(policy.ui_keys(app, &step.value, in_search))?;
+            let enter = matches!(step.value.trim().to_lowercase().as_str(), "return" | "enter");
+            let front = front();
+            if !(enter && said_yes.as_ref() == Some(&front)) {
+                settle(typed(&front, &|a| policy.ui_keys(a, &step.value, in_search)))?;
+            }
             screen.keys(&step.value)?;
             Ok(step.value.clone())
         }
@@ -335,6 +359,15 @@ fn run_step(screen: &dyn Screen, policy: &Policy, app: &str, step: &Step, confir
             Ok(format!("\n{}", render(&nodes, &step.find, 120)))
         }
         other => bail!("unknown step \"{other}\" (use activate, press, click, focus, set, type, keys, wait, wait_gone, menu, read)"),
+    }
+}
+
+fn stricter(a: Verdict, b: Verdict) -> Verdict {
+    match (&a, &b) {
+        (Verdict::Deny(_), _) => a,
+        (_, Verdict::Deny(_)) => b,
+        (Verdict::Ask(_), _) => a,
+        _ => b,
     }
 }
 
@@ -637,6 +670,8 @@ pub mod fake {
         /// Snapshots each frame is shown for before the next one appears.
         pub frame_for: usize,
         pub log: Mutex<Vec<String>>,
+        /// The app in front; Finder when empty.
+        pub front: Mutex<String>,
     }
 
     pub fn node(depth: usize, role: &str, title: &str) -> Node {
@@ -666,7 +701,8 @@ pub mod fake {
 
     impl Screen for FakeScreen {
         fn frontmost(&self) -> Result<String> {
-            Ok("Finder".into())
+            let front = self.front.lock().unwrap().clone();
+            Ok(if front.is_empty() { "Finder".into() } else { front })
         }
         fn activate(&self, app: &str) -> Result<()> {
             self.log.lock().unwrap().push(format!("activate {app}"));
@@ -767,6 +803,54 @@ mod tests {
         let send = steps(r#"[{"do":"menu","value":"Message > Send"}]"#);
         assert!(!run(&menus, &policy(), "Microsoft Outlook", &send, &no, &never).done);
         assert!(menus.log().is_empty());
+    }
+
+    #[test]
+    fn a_command_typed_into_a_terminal_is_asked_about_once() {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let answer = |what: &str| {
+            asked.lock().unwrap().push(what.to_owned());
+            true
+        };
+        let never = AtomicBool::new(false);
+        let in_front = |app: &str| {
+            let screen = FakeScreen::new(vec![vec![node(0, "TextArea", "shell")]], 1);
+            *screen.front.lock().unwrap() = app.into();
+            screen
+        };
+        let plan = steps(r#"[{"do":"type","value":"git pull"},{"do":"keys","value":"return"},{"do":"keys","value":"return"}]"#);
+        let screen = in_front("Warp");
+        assert!(run(&screen, &policy(), "Warp", &plan, &answer, &never).done);
+        assert_eq!(*asked.lock().unwrap(), ["type `git pull` in Warp", "press return in Warp (it runs what is typed there)"], "once for the command, again for a Return of its own");
+        assert_eq!(screen.log(), ["type git pull", "keys return", "keys return"]);
+
+        // The plan says Notes, but the terminal is in front and gets the text.
+        asked.lock().unwrap().clear();
+        let screen = in_front("Terminal");
+        let no = |what: &str| {
+            asked.lock().unwrap().push(what.to_owned());
+            false
+        };
+        assert!(!run(&screen, &policy(), "Notes", &plan, &no, &never).done);
+        assert_eq!(*asked.lock().unwrap(), ["type `git pull` in Terminal"]);
+        assert!(screen.log().is_empty());
+
+        // What the shell tool never runs is not typed, whatever the answer.
+        let screen = in_front("Terminal");
+        for act in ["type", "set"] {
+            let sudo = steps(&format!(r#"[{{"do":"{act}","find":{{"title":"shell"}},"value":"sudo ls"}}]"#));
+            let report = run(&screen, &policy(), "Terminal", &sudo, &answer, &never);
+            assert!(!report.done && report.text.contains("never-list"), "{}", report.text);
+        }
+        assert!(screen.log().is_empty());
+
+        // Asking before every change still asks once per step, and a yes to typing in a chat is
+        // no yes to sending.
+        asked.lock().unwrap().clear();
+        let all = Policy::new(Mode::All, Vec::new(), "/Users/me".into());
+        let chat = steps(r#"[{"do":"type","find":{"title":"shell"},"value":"hi"},{"do":"keys","value":"return"}]"#);
+        assert!(run(&in_front("Microsoft Teams"), &all, "Microsoft Teams", &chat, &answer, &never).done);
+        assert_eq!(asked.lock().unwrap().len(), 2);
     }
 
     #[test]
