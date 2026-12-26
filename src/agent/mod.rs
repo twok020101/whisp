@@ -69,7 +69,7 @@ use gesture::Do;
 use listen::{Begin, Ended, Listen, Step};
 use meant::{Answer, Doing, How, Meant, Now};
 use memory::Memory;
-use overhear::{Around, Said};
+use overhear::{Around, Known, Said};
 use owner::{Is, Print};
 use policy::{Mode, Policy};
 use question::{Question, Reply, Told};
@@ -1519,10 +1519,15 @@ struct Stopped {
     steps: Vec<String>,
     /// What it had not said yet.
     unsaid: Vec<String>,
-    queue: std::collections::VecDeque<(Kind, String)>,
+    queue: Queue,
+    /// Whose it was.
+    by: Known,
     /// The card that offers it.
     card: u64,
 }
+
+/// Requests that wait their turn, and who asked for each.
+type Queue = std::collections::VecDeque<(Kind, String, Option<Known>)>;
 
 /// Holding still, voice and next step: they said "wait", or what may have been "stop".
 struct Pausing {
@@ -1564,11 +1569,13 @@ struct Request {
     doubt: Option<Is>,
     /// It goes on with this.
     resumes: Option<Stopped>,
+    /// Who called whisp for it. None: whoever asked before goes on.
+    by: Option<Known>,
 }
 
 impl Request {
     fn new(kind: Kind, text: String, call: Option<&'static str>) -> Self {
-        Self { kind, text, call, over: None, doubt: None, resumes: None }
+        Self { kind, text, call, over: None, doubt: None, resumes: None, by: None }
     }
 }
 
@@ -1596,7 +1603,7 @@ struct Session {
     busy: Arc<AtomicBool>,
     _wake: Option<wake::Listener>,
     /// Requests heard while another ran, in the order they came.
-    queue: std::collections::VecDeque<(Kind, String)>,
+    queue: Queue,
     /// Ends the thread that listens for the user talking over whisp.
     cut_in_stop: Arc<AtomicBool>,
     call: Call,
@@ -1839,7 +1846,6 @@ impl Session {
                     if self.recording.is_none() && self.speaker.speaking() {
                         log::info!("agent: you started talking, so it stopped");
                         // Held, not stopped: words that aren't for it let it go on.
-                        self.around.unasked();
                         self.cut_off = Some(self.speaker.saying());
                         self.speaker.hold(Hold::Listening);
                         match cut.words {
@@ -1884,8 +1890,8 @@ impl Session {
                     if self.working.as_ref().is_some_and(|w| w.id == id) {
                         self.working = None;
                         self.last_active = Instant::now();
-                        if let Some((kind, text)) = self.queue.pop_front() {
-                            self.begin(Input::Heard(Request::new(kind, text, self.call.note(kind))));
+                        if let Some((kind, text, by)) = self.queue.pop_front() {
+                            self.begin(Input::Heard(Request { by, ..Request::new(kind, text, self.call.note(kind)) }));
                         } else if listen && self.hearing == 0 && self.cfg.agent.follow_up_seconds > 0.0 && self.recording.is_none() && !self.quiet.load(Ordering::Relaxed) && self.call == Call::None {
                             self.start_recording(Kind::FollowUp, None);
                         }
@@ -1911,7 +1917,7 @@ impl Session {
             if self.working.is_none() && self.recording.is_none() && self.hearing == 0 {
                 overlay::work(None);
             }
-            overlay::next(pill::next(self.queue.iter().map(|(_, text)| text.as_str())));
+            overlay::next(pill::next(self.queue.iter().map(|(_, text, _)| text.as_str())));
             // The wake word stays on while whisp works and talks, and in calls: only a recording
             // turns it off.
             let busy = self.recording.is_some();
@@ -1938,7 +1944,6 @@ impl Session {
             return;
         }
         log::info!("agent: \"{text}\" while it worked ({voice:?})");
-        self.around.unasked();
         self.on_heard(Words { kind: Kind::CutIn, text: Some(text), whose: voice, stops: self.stops });
     }
 
@@ -2130,7 +2135,7 @@ impl Session {
         if asked.is_none() && unsaid.is_empty() {
             return false;
         }
-        self.stopped = Some(Stopped { at: Instant::now(), asked, steps: self.core.tools.meanwhile.steps(), unsaid, queue: Default::default(), card: 0 });
+        self.stopped = Some(Stopped { at: Instant::now(), asked, steps: self.core.tools.meanwhile.steps(), unsaid, queue: Default::default(), by: self.around.whose(), card: 0 });
         true
     }
 
@@ -2139,6 +2144,8 @@ impl Session {
         let Some(mut stopped) = self.stopped.take().filter(|s| s.at.elapsed() < STOPPED_KEPT) else { return false };
         overlay::take_down(stopped.card);
         self.queue.append(&mut stopped.queue);
+        // Whoever says it, or presses the button: it is the asker's as before.
+        let whose = std::mem::take(&mut stopped.by);
         if stopped.asked.is_some() {
             let mut request = Request::new(kind, text.to_owned(), self.call.note(kind));
             request.resumes = Some(stopped);
@@ -2146,6 +2153,7 @@ impl Session {
         } else {
             self.begin(Input::Rest(stopped.unsaid));
         }
+        self.around.belongs_to(whose);
         true
     }
 
@@ -2192,8 +2200,9 @@ impl Session {
     /// here it is done.
     fn on_heard(&mut self, words: Words) {
         let Words { kind, text, whose, .. } = words;
+        // Taken here, whatever comes of the words: it goes with the request they are, or is forgotten.
+        let by = self.around.who_asked().filter(|_| kind.asks() || kind == Kind::Called);
         let Some(text) = text else {
-            self.around.unasked();
             self.go_on();
             return;
         };
@@ -2232,6 +2241,7 @@ impl Session {
                     platform::play_sound("Tink");
                 }
                 self.take_floor();
+                self.around.still_asks(by);
                 self.start_recording(Kind::Called, None);
             } else {
                 self.go_on();
@@ -2275,7 +2285,7 @@ impl Session {
                 self.go_on();
             }
             Meant::Stop => self.stop_work(&text),
-            Meant::Instead => self.ask(kind, text, None),
+            Meant::Instead => self.ask(kind, text, None, by),
             Meant::Wait | Meant::No => {
                 let how_long = if meant == Meant::Wait { WAIT } else { AFTER_NO };
                 self.pause(how_long, how.called());
@@ -2283,13 +2293,13 @@ impl Session {
                 self.aside("Waiting for the rest");
                 self.listen_for_more();
             }
-            Meant::Change { sure } => self.change(kind, text, sure, whose),
+            Meant::Change { sure } => self.change(kind, text, sure, whose, by),
             Meant::GoOn if self.pausing.is_some() => {
                 self.end_pause();
                 self.go_on();
             }
             Meant::GoOn if doing != Doing::Working && self.carry_on(kind, &text) => {}
-            Meant::GoOn if how.called() && doing != Doing::Working => self.ask(kind, text, None),
+            Meant::GoOn if how.called() && doing != Doing::Working => self.ask(kind, text, None, by),
             Meant::GoOn => self.go_on(),
             // New work never pushes the work under way aside: it waits its turn.
             Meant::Request { .. } if doing == Doing::Working => {
@@ -2297,10 +2307,10 @@ impl Session {
                 if self.queue.len() >= MAX_QUEUE {
                     self.aside(&format!("{MAX_QUEUE} things are waiting already. Not taken: {text}"));
                 } else {
-                    self.queue.push_back((kind, text)); // its card says so
+                    self.queue.push_back((kind, text, by)); // its card says so
                 }
             }
-            Meant::Request { sure } => self.ask(kind, text, (!sure).then_some(whose)),
+            Meant::Request { sure } => self.ask(kind, text, (!sure).then_some(whose), by),
         }
     }
 
@@ -2327,7 +2337,6 @@ impl Session {
 
     /// Words for somebody else.
     fn nothing_meant(&mut self, kind: Kind) {
-        self.around.unasked();
         self.others.heard();
         self.go_on();
         // Somebody talked while whisp waits for the user to go on.
@@ -2337,8 +2346,10 @@ impl Session {
     }
 
     /// Starts on what was asked. `doubt`: it may have been said to somebody else, in this voice.
-    fn ask(&mut self, kind: Kind, text: String, doubt: Option<Is>) {
+    /// `by`: who called whisp for it.
+    fn ask(&mut self, kind: Kind, text: String, doubt: Option<Is>, by: Option<Known>) {
         let mut request = Request::new(kind, text, self.call.note(kind));
+        request.by = by;
         request.over = self.cut_off.take();
         request.doubt = doubt;
         self.begin(Input::Heard(request));
@@ -2346,7 +2357,7 @@ impl Session {
 
     /// "No, the other file": the running task hears it with its next step. It is never lost: a
     /// task that has just finished makes it a request of its own.
-    fn change(&mut self, kind: Kind, text: String, sure: bool, whose: Is) {
+    fn change(&mut self, kind: Kind, text: String, sure: bool, whose: Is, by: Option<Known>) {
         let Some(w) = self.working.as_mut() else { return };
         if !sure {
             if w.doubts >= MAX_DOUBTS {
@@ -2357,7 +2368,7 @@ impl Session {
             w.doubts += 1;
         }
         if !self.core.tools.meanwhile.add(&text, sure) {
-            self.ask(kind, text, (!sure).then_some(whose));
+            self.ask(kind, text, (!sure).then_some(whose), by);
             return;
         }
         activity::log().add(activity::Kind::Step, &format!("Heard \"{text}\""), "handed to the task with its next step", false);
@@ -2524,7 +2535,7 @@ impl Session {
 
     /// Starts a request on a worker thread. What was going on is put aside for "carry on"; only
     /// "stop and …" does that to a task whose model is still at work.
-    fn begin(&mut self, input: Input) {
+    fn begin(&mut self, mut input: Input) {
         self.end_pause();
         let (doubt, asked, steps) = match &input {
             Input::Heard(Request { kind, text, doubt, resumes, .. }) => match resumes {
@@ -2549,7 +2560,7 @@ impl Session {
             self.remember();
             self.speaker.stop();
         }
-        self.around.taken_up();
+        self.around.taken_up(if let Input::Heard(request) = &mut input { request.by.take() } else { None });
         self.last_active = Instant::now();
         self.fresh = false;
         let id = self.next_id();
@@ -2816,7 +2827,7 @@ impl Worker {
         // A plain command ("open Chrome", "next tab") is done by rule, with no wait for the
         // model. Not in a meeting, not when it was said over an answer or may not be for whisp,
         // and not when it goes on with something: those need thought.
-        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None }) = &input {
+        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, .. }) = &input {
             let started = Instant::now();
             if let Some(done) = (self.cfg.agent.instant && !asked).then(|| instant::run(text, &self.core.tools)).flatten() {
                 let took = started.elapsed().as_millis();
@@ -3107,6 +3118,8 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 }
 
 #[cfg(test)]
+mod office_tests;
+#[cfg(test)]
 mod wiring_tests;
 
 #[cfg(test)]
@@ -3156,6 +3169,10 @@ mod tests {
     }
 
     fn session_of(name: &str, speak: bool, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
+        session_in(name, speak, Around::default(), brain)
+    }
+
+    fn session_in(name: &str, speak: bool, around: Around, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
         let mut cfg = Config::default();
         cfg.agent.speak = speak;
         cfg.dictation.sounds = false;
@@ -3164,7 +3181,7 @@ mod tests {
         let (stt, speaker) = (Arc::new(Transcriber::new(PathBuf::new(), PathBuf::new(), 0)), Arc::new(Speaker::new("", 200)));
         let (quiet, asking, others) = <(Arc<AtomicBool>, Arc<AtomicBool>, Arc<Others>)>::default();
         let cancel = tools.cancel.clone();
-        let around = Arc::new(Around::default());
+        let around = Arc::new(around);
         // It asks as it does for real, only without a microphone.
         Arc::get_mut(&mut tools).unwrap().front = Arc::new(VoiceFront {
             cfg: cfg.clone(),
@@ -3221,7 +3238,7 @@ mod tests {
     }
 
     /// What the test tells its brain to do next.
-    enum Order {
+    pub(super) enum Order {
         /// Take a step: this shell command.
         Step(&'static str),
         Say(&'static str),
@@ -3268,40 +3285,44 @@ mod tests {
 
     /// A session with that brain, at work on a request. Its voice is held mid-sentence as long
     /// as the test runs, so nothing it says is ever over.
-    struct Desk {
-        s: Session,
-        rx: Receiver<Event>,
+    pub(super) struct Desk {
+        pub s: Session,
+        pub rx: Receiver<Event>,
         orders: Sender<Order>,
         told: Receiver<String>,
     }
 
     impl Desk {
         fn new(name: &str, asks: &str) -> Self {
-            let (orders, orders_rx) = mpsc::channel();
-            let (told_tx, told) = mpsc::channel();
-            let (mut s, rx) = session_of(name, true, |tools| Box::new(Puppet { tools, orders: orders_rx, told: told_tx }));
-            s.speaker.hold(Hold::Checking);
-            s.begin(request(asks));
-            let desk = Self { s, rx, orders, told };
+            let mut desk = Self::idle(name, Around::default());
+            desk.s.begin(request(asks));
             assert!(desk.told().contains(asks));
             desk
         }
-        fn order(&self, order: Order) {
+        /// Nothing was asked yet.
+        pub fn idle(name: &str, around: Around) -> Self {
+            let (orders, orders_rx) = mpsc::channel();
+            let (told_tx, told) = mpsc::channel();
+            let (s, rx) = session_in(name, true, around, |tools| Box::new(Puppet { tools, orders: orders_rx, told: told_tx }));
+            s.speaker.hold(Hold::Checking);
+            Self { s, rx, orders, told }
+        }
+        pub fn order(&self, order: Order) {
             self.orders.send(order).unwrap();
         }
-        fn told(&self) -> String {
+        pub fn told(&self) -> String {
             self.told.recv_timeout(SOON).unwrap()
         }
         /// Nothing more was asked, and no step came back.
-        fn told_nothing(&self) {
+        pub fn told_nothing(&self) {
             assert!(self.told.recv_timeout(Duration::from_millis(150)).is_err());
         }
-        fn hears(&mut self, kind: Kind, text: &str, whose: Is) {
+        pub fn hears(&mut self, kind: Kind, text: &str, whose: Is) {
             let stops = self.s.stops;
             self.s.on_heard(Words { kind, text: Some(text.into()), whose, stops });
         }
         /// The moment whisp holds still is over.
-        fn time_passes(&mut self) {
+        pub fn time_passes(&mut self) {
             if let Some(p) = self.s.pausing.as_mut() {
                 p.until = Instant::now();
             }
@@ -3309,7 +3330,7 @@ mod tests {
             assert!(self.s.pausing.is_none());
         }
         /// The model says this and finishes; the voice is still at it.
-        fn answers(&mut self, text: &'static str) {
+        pub fn answers(&mut self, text: &'static str) {
             self.order(Order::Say(text));
             self.order(Order::Finish);
             let started = Instant::now();
@@ -3318,14 +3339,14 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        fn id(&self) -> Option<u64> {
+        pub fn id(&self) -> Option<u64> {
             self.s.working.as_ref().map(|w| w.id)
         }
-        fn left(&self) -> String {
+        pub fn left(&self) -> String {
             self.s.speaker.left().join(" ")
         }
         /// The session goes on after the request's end.
-        fn ends(&mut self) -> bool {
+        pub fn ends(&mut self) -> bool {
             let id = self.id().unwrap();
             loop {
                 if let Event::Done(done, listen) = self.rx.recv_timeout(SOON).unwrap() {
@@ -3427,7 +3448,7 @@ mod tests {
         let mut d = Desk::new("carry-on", "mail the March budget to Asha");
         d.order(Order::Step("echo opened Mail"));
         d.told();
-        d.s.queue.push_back((Kind::Key, "open Slack".into()));
+        d.s.queue.push_back((Kind::Key, "open Slack".into(), None));
         d.hears(Kind::CutIn, "Stop, stop, stop!", Is::Unsure);
         assert!(!d.ends(), "it doesn't listen for more");
         d.s.working = None;
@@ -3491,7 +3512,7 @@ mod tests {
             d.hears(Kind::Wake, said, Is::Them);
         }
         assert_eq!(d.id(), id);
-        assert_eq!(d.s.queue.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["Open Slack.", "Play some music.", "What's the time?"]);
+        assert_eq!(d.s.queue.iter().map(|(_, t, _)| t.as_str()).collect::<Vec<_>>(), ["Open Slack.", "Play some music.", "What's the time?"]);
         assert_eq!(d.left(), "Looking for the file.", "and its voice goes on");
         assert!(!d.s.speaker.held(Hold::Listening));
         // Without the name or the key it was for somebody else.
@@ -3648,7 +3669,7 @@ mod tests {
         let (mut s, rx, asked) = silent_session("stop-work");
         s.begin(request("how many mails do I have?"));
         asked.recv_timeout(SOON).unwrap();
-        s.queue.push_back((Kind::Key, "and then this".into()));
+        s.queue.push_back((Kind::Key, "and then this".into(), None));
         s.on_escape();
         assert!(s.queue.is_empty());
         assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
@@ -3685,7 +3706,7 @@ mod tests {
         let (mut s, _rx, asked) = silent_session("pill-buttons");
         s.begin(request("how many mails do I have?"));
         asked.recv_timeout(SOON).unwrap();
-        s.queue.push_back((Kind::Key, "and then this".into()));
+        s.queue.push_back((Kind::Key, "and then this".into(), None));
         listening(&mut s, Kind::Wake);
         s.discard();
         assert!(s.recording.is_none());
@@ -3704,7 +3725,7 @@ mod tests {
         let (mut s, rx, asked) = silent_session("carry-on");
         s.begin(request("send Anna the report"));
         asked.recv_timeout(SOON).unwrap();
-        s.queue.push_back((Kind::Key, "and then this".into()));
+        s.queue.push_back((Kind::Key, "and then this".into(), None));
         s.on_escape();
         s.on_escape(); // pressed twice, as people do
         assert!(s.queue.is_empty());
@@ -3828,7 +3849,7 @@ mod tests {
         assert_eq!(whose, Is::Them, "nobody is known yet, and whoever pressed the key asks");
         around.asks(owner, &words, None);
         assert!(around.owner(false).is_none() && around.owner(true).is_some(), "not taken up yet");
-        around.taken_up();
+        around.taken_up(around.who_asked());
         assert_eq!(of(Kind::FollowUp, Opened::FollowUp, OWNER).0, Is::Them);
         // As loud and as close, right after whisp's answer.
         assert_eq!(of(Kind::FollowUp, Opened::FollowUp, ANA).0, Is::Another);
