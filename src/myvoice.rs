@@ -294,7 +294,7 @@ impl MyVoice {
 }
 
 /// Learns from a voice already worked out: a finished recording's, or the one the agent took for
-/// its owner's all through a request (`Owner::them[0]`, for `How::Tapped` or `How::Called`).
+/// its owner's all through a request (`Owner::them[0]`, with `how` the request was started).
 /// Call it once per request, and only when that voice really was one person's.
 pub fn learn_print(print: &Print, how: How, mic: &str, at: i64) {
     let _one_at_a_time = LEARNING.lock();
