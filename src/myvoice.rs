@@ -22,8 +22,6 @@ use crate::whose::{self, WINDOW};
 pub const NOT_YOU: f32 = 0.30;
 /// A stretch scoring at least this is surely you.
 const SURELY_YOU: f32 = 0.45;
-/// Samples from here on (`Voice::samples` in voices.json) mean an older whisp trusted the print.
-pub const TRUSTED_AFTER: u32 = 3;
 /// Shorter stretches are kept: too short to tell voices apart.
 const CHECK_MIN_S: f32 = 1.0;
 /// After a tap or the wake phrase the first words are yours; later a colleague may be the one

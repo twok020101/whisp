@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::meant::{self, Doing, How, Meant, Now};
 use super::owner::{Is, Owner, Print};
 use crate::audio::{self, WHISPER_RATE};
-use crate::{focus, whose};
+use crate::{focus, samples, whose};
 
 /// Words nobody called whisp for, and whose voice they are in as far as it can be told.
 #[derive(Debug, Clone, PartialEq)]
@@ -46,6 +46,8 @@ pub type Reader = Arc<dyn Fn(&Said) -> Option<String> + Send + Sync>;
 struct Known {
     owner: Owner,
     level: Option<f32>,
+    /// How they asked and on which microphone: what whisp learns of the user's voice by.
+    by: Option<(samples::How, String)>,
 }
 
 /// What the session and its listeners tell each other.
@@ -73,15 +75,15 @@ const NEAR: f32 = 0.5;
 impl Around {
     /// Someone called whisp: `words` are the first ones they said (16 kHz), `prints` what is
     /// known of the user's voice from before.
-    pub fn asks(&self, words: &[f32], prints: Option<Vec<Vec<f32>>>) {
+    pub fn asks(&self, words: &[f32], prints: Vec<Print>, by: Option<(samples::How, String)>) {
         let mut known = Known::default();
         let words = opening(words);
         if let Some(voice) = crate::myvoice::get().and_then(|m| m.voice(words)) {
             known.owner.them.push(Print { voice, speech_s: speech_s(words) });
             known.level = Some(loudness(words));
+            known.by = by;
         }
-        // Learnt over many recordings: as good as half a minute of speech.
-        known.owner.them.extend(prints.into_iter().flatten().map(|voice| Print { voice, speech_s: 30.0 }));
+        known.owner.them.extend(prints);
         *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(known);
     }
 
@@ -102,6 +104,10 @@ impl Around {
     /// What they said was a request, and is taken up now: from here on it is theirs.
     pub fn taken_up(&self) {
         if let Some(known) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            // Once per request, and only what this one brought: `by` is there when its own sample is.
+            if let (Some((how, mic)), Some(print)) = (known.by.clone(), known.owner.them.first().cloned()) {
+                std::thread::spawn(move || crate::myvoice::learn_print(&print, how, &mic, chrono::Local::now().timestamp()));
+            }
             *self.known.lock().unwrap_or_else(|e| e.into_inner()) = known;
         }
     }
@@ -428,7 +434,7 @@ mod tests {
     #[test]
     fn a_likely_owner_from_far_away_is_unsure() {
         let voice = vec![1.0, 0.0];
-        let known = Known { owner: Owner { them: vec![Print { voice: voice.clone(), speech_s: 1.5 }], room: vec![] }, level: Some(0.04) };
+        let known = Known { owner: Owner { them: vec![Print { voice: voice.clone(), speech_s: 1.5 }], room: vec![] }, level: Some(0.04), by: None };
         let near = talk(1.0, 0.08, 120.0);
         let far: Vec<f32> = near.iter().map(|x| x * 0.1).collect();
         let look = |voice: Option<&[f32]>, sound: &[f32]| known.compare(voice, sound).map(|l| (l.is, l.near));
@@ -442,7 +448,7 @@ mod tests {
     #[test]
     fn the_owner_changes_only_when_a_request_is_taken_up() {
         let around = Around::default();
-        let print = |x: f32| Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None };
+        let print = |x: f32| Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by: None };
         *around.asked.lock().unwrap() = Some(print(1.0));
         around.taken_up();
         // A false "hey wisp" from across the room, which came to nothing.

@@ -56,14 +56,14 @@ use crate::live::{display_level, Heard, Pause};
 use crate::platform::{self, KeyEvent};
 use crate::shortcut::{self as keys, Shortcuts};
 use crate::stt::{self, Options, Transcriber};
-use crate::{dictionary, overlay};
+use crate::{dictionary, overlay, samples};
 
 use brain::{Brain, BedrockModel, Conversation};
 use claude_code::{ClaudeCode, NotSignedIn};
 use meant::{Answer, Doing, How, Meant, Now};
 use memory::Memory;
 use overhear::{Around, Said};
-use owner::Is;
+use owner::{Is, Print};
 use policy::{Mode, Policy};
 use question::{Question, Reply};
 use speech::{Hold, Speaker, Splitter};
@@ -1594,8 +1594,13 @@ struct Session {
 }
 
 /// The user's voice as learnt over days, when they asked whisp to go by it.
-fn prints(cfg: &Config) -> Option<Vec<Vec<f32>>> {
-    cfg.dictation.only_my_voice.then(crate::myvoice::trusted_prints).flatten()
+fn prints(cfg: &Config) -> Vec<Print> {
+    if cfg.dictation.only_my_voice { crate::myvoice::known().prints } else { Vec::new() }
+}
+
+/// What a request started this way may teach of the user's voice.
+fn teaches(cfg: &Config, how: samples::How, mic: Option<&str>) -> Option<(samples::How, String)> {
+    cfg.dictation.only_my_voice.then(|| (how, crate::audio::input_name(mic).unwrap_or_default()))
 }
 
 /// Starts the voice agent on its own threads.
@@ -1799,7 +1804,9 @@ impl Session {
                     if self.recording.is_none() && !own_voice {
                         // Whoever says the name is the one to listen to from here on.
                         let (around, cfg, name) = (self.around.clone(), self.cfg.clone(), std::mem::take(&mut capture.name));
-                        std::thread::spawn(move || around.asks(&name, prints(&cfg)));
+                        std::thread::spawn(move || {
+                            around.asks(&name, prints(&cfg), teaches(&cfg, samples::How::Called, Some(&cfg.agent.wake_mic)))
+                        });
                         self.take_floor();
                         self.start_recording(Kind::Wake, Some(capture));
                     }
@@ -2450,7 +2457,8 @@ impl Session {
     /// it was long enough to find out already.
     fn finish(&mut self, rec: Recording, read: Option<String>) {
         let kind = rec.kind;
-        let Recording { source, _meter, began, whose, .. } = rec;
+        let Recording { source, _meter, began, whose, free, .. } = rec;
+        let how = if free.load(Ordering::Relaxed) { samples::How::Tapped } else { samples::How::Held };
         let whose = *whose.lock().unwrap_or_else(|e| e.into_inner());
         drop(_meter);
         note_spoken_to_agent(began, Instant::now());
@@ -2494,7 +2502,7 @@ impl Session {
                 // The key: the one who pressed it speaks first. The name is a sample already, and a
                 // short one: the request makes it a better one.
                 match kind {
-                    Kind::Key | Kind::App => around.asks(&audio, prints(&cfg)),
+                    Kind::Key | Kind::App => around.asks(&audio, prints(&cfg), teaches(&cfg, how, None)),
                     Kind::Wake => around.more(&audio),
                     _ => {}
                 }
@@ -3189,10 +3197,11 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
             println!("remembers  {}", dir().join("agent-memory.json").display());
             println!(
                 "your voice {}",
-                match (cfg.dictation.only_my_voice, crate::voices::Voices::load().me) {
+                match (cfg.dictation.only_my_voice, crate::myvoice::known().state) {
                     (false, _) => "not checked: \"Only my voice\" is off, so it acts on whatever it hears".to_owned(),
-                    (true, Some(v)) if v.samples >= crate::myvoice::TRUSTED_AFTER => "known: it acts on your voice and whispers, and ignores other people (`whisp agent voice` teaches it afresh)".to_owned(),
-                    (true, _) => "not known yet: until it is, anyone near the Mac can talk to it. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
+                    (true, samples::State::Sure) => "known: it acts on your voice and whispers, and ignores other people (`whisp agent voice` teaches it afresh)".to_owned(),
+                    (true, samples::State::Likely) => "nearly known: it goes by it, but isn't sure enough yet to leave other voices out. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
+                    (true, _) => "not known yet: it goes by the voice of whoever asks. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
                 }
             );
             Ok(())
