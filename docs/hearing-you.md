@@ -52,6 +52,24 @@ Other changes for quiet speech: sound is brought up to a normal level before it 
 down, the end-of-speech detector for the agent accepts a whisper, the wake listener accepts a
 quieter "hey wisp", and other people talking no longer hold a recording open.
 
+## What the pill and the card tell you
+
+- **While it listens**, the pill shows your words as they are read. When others are talking, a pause
+  is hard to tell, so it adds one line: "Others are talking. Tap right ⌘ to send." A tap on the key
+  or **Send** sends what you said; the small × forgets it and leaves the running work alone. While
+  you hold the key, letting go sends.
+- **After an answer** it listens for a few seconds. Hold the key in that time and only what you say
+  from the press on counts, not what the room said before.
+- **When it heard nothing** after you asked it to listen, it says so.
+- **While it works**, the card shows the request as it was heard, each step, and "Next: …" for what
+  waits. Only when it went quiet for a voice that wasn't yours does it add "Heard someone else,
+  carrying on".
+- **A yes or no** can be said, pressed on the card, or said with the key held. Said after its name, it
+  must be all you say: "wisp, please open Slack" is the next request, not a yes. If the room is too
+  loud to hear you, the question stays on the card for up to ten minutes. Silence is never a yes.
+- **After a stop**, the card offers **Carry on** for ten seconds. It then takes the request up where it
+  was, and asks again for anything that needs a yes.
+
 ## Measured
 
 Seven sets of real voices (public test recordings), the real voiceprint model, the code in

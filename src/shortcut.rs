@@ -159,6 +159,49 @@ impl Shortcut {
         matches!(self, Shortcut::Hold(_))
     }
 
+    /// `⌃⌥M`, `Right ⌥`, `F5`: a shortcut the way macOS writes it.
+    pub fn label(&self) -> String {
+        match self {
+            Shortcut::Hold(m) => match m.name() {
+                "right_option" => "Right ⌥".into(),
+                "right_command" => "Right ⌘".into(),
+                "right_control" => "Right ⌃".into(),
+                "right_shift" => "Right ⇧".into(),
+                "fn" => "fn".into(),
+                other => other.into(),
+            },
+            Shortcut::Combo { .. } => {
+                let text = self.to_string();
+                let mut out = String::new();
+                let parts: Vec<&str> = text.split('+').collect();
+                for (i, p) in parts.iter().enumerate() {
+                    if i + 1 == parts.len() {
+                        let mut c = p.chars();
+                        match (c.next(), c.next()) {
+                            (Some(ch), None) => out.push(ch.to_ascii_uppercase()),
+                            _ => {
+                                let mut k = p.to_string();
+                                if let Some(first) = k.get_mut(0..1) {
+                                    first.make_ascii_uppercase();
+                                }
+                                out.push_str(&k);
+                            }
+                        }
+                    } else {
+                        out.push_str(match *p {
+                            "ctrl" => "⌃",
+                            "option" => "⌥",
+                            "shift" => "⇧",
+                            "cmd" => "⌘",
+                            other => other,
+                        });
+                    }
+                }
+                out
+            }
+        }
+    }
+
     /// How the user presses it, for the UI: "hold right option", "press ctrl+option+m".
     pub fn describe(&self) -> String {
         match self {

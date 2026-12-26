@@ -256,35 +256,18 @@ impl Toolbox {
     }
 
     /// Asks the user yes or no, and keeps the question and the answer in the activity. Only a
-    /// clear yes goes ahead. Without a clear answer the question stays open for a later one.
+    /// clear yes goes ahead.
     fn confirm(&self, what: &str) -> Answer {
-        let reply = match self.question.take(what) {
-            Some(yes) => Reply::given(yes),
-            None => {
-                self.question.ask(what);
-                self.front.confirm(what, &self.question)
-            }
-        };
+        let reply = self.front.confirm(what, &self.question);
         let kept = match reply.answer {
             Answer::Yes => "yes",
             Answer::No => "no",
             Answer::Unclear => "no clear answer",
         };
         super::activity::log().add(super::activity::Kind::Asked, what, kept, false);
-        match reply.answer {
-            _ if self.cancel.load(Ordering::Relaxed) => self.question.forget(),
-            Answer::Yes => self.question.close(what, true),
-            Answer::No => {
-                // Somebody else's no costs nothing but time: the user can still say yes.
-                if reply.whose == Is::Them {
-                    self.question.close(what, false);
-                }
-                // "No, make it Thursday": the model hears the rest too.
-                if reply.said.split_whitespace().count() > 2 {
-                    self.meanwhile.add(&reply.said, reply.whose == Is::Them);
-                }
-            }
-            Answer::Unclear => {}
+        // "No, make it Thursday": the model hears the rest too.
+        if reply.answer == Answer::No && reply.said.split_whitespace().count() > 2 && !self.cancel.load(Ordering::Relaxed) {
+            self.meanwhile.add(&reply.said, reply.whose == Is::Them);
         }
         reply.answer
     }
@@ -1103,27 +1086,19 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let delete = || b.tools.call("run", &json!({"command": format!("rm {}", file.display())}));
         let answers = |answer, said, whose| *b.front.answer.lock().unwrap() = (answer, said, whose);
-        let asked = || b.front.asked.lock().unwrap().len();
         b.tools.meanwhile.open(1, Vec::new());
-        // Nobody answered: not done, and the question waits.
         answers(Answer::Unclear, "", Is::Unsure);
         let out = delete();
-        assert!(out.error && out.text.starts_with("Not done: no clear answer") && file.exists(), "{out:?}");
-        let what = b.tools.question.open().unwrap();
-        // The yes that comes later saves asking again, once.
-        b.tools.question.give(true);
-        assert!(!delete().error && !file.exists());
-        assert_eq!(asked(), 1);
-        std::fs::write(&file, "").unwrap();
-        assert!(delete().error && file.exists());
-        assert_eq!((asked(), b.tools.question.open()), (2, Some(what)));
-        // Somebody's no: not done, though the user may still say yes. The user's ends it.
+        assert!(out.error && out.text.starts_with("Not done: nobody answered") && file.exists(), "{out:?}");
         answers(Answer::No, "No.", Is::Unsure);
-        assert!(delete().text.contains("did not say yes") && b.tools.question.open().is_some());
+        assert!(delete().text.contains("did not say yes"));
+        answers(Answer::Yes, "", Is::Them);
+        assert!(!delete().error && !file.exists());
+        std::fs::write(&file, "").unwrap();
         answers(Answer::No, "No, the other folder.", Is::Them);
         let out = delete();
         assert!(out.text.contains("did not say yes") && out.text.contains("The user just said: \"No, the other folder.\""), "{out:?}");
-        assert!(b.tools.question.open().is_none() && file.exists());
+        assert!(file.exists());
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 

@@ -94,7 +94,13 @@ pub fn watch(speaker: &Speaker, mic: &str, around: &Around, read: &Reader, askin
             }
         };
         let known = around.knows();
-        let mut who = |sound: &[f32]| -> Option<Look> { around.look(sound) };
+        // The last voice looked at was somebody else's.
+        let other = std::cell::Cell::new(false);
+        let mut who = |sound: &[f32]| -> Option<Look> {
+            let look = around.look(sound);
+            other.set(look.is_some_and(|l| l.is == Is::Another));
+            look
+        };
         let mut pairing = Pairing { queue: speaker.audio(), mic_at: 0, played_at: None };
         guard.fresh();
         let mut lead: Option<Said> = None;
@@ -125,10 +131,16 @@ pub fn watch(speaker: &Speaker, mic: &str, around: &Around, read: &Reader, askin
             }
             match guard.step(ears, frames, known.then_some(&mut who)) {
                 Act::Nothing => {}
-                Act::Hold => speaker.hold(Hold::Checking),
+                Act::Hold => {
+                    other.set(false);
+                    speaker.hold(Hold::Checking);
+                }
                 Act::GoOn => {
                     log::info!("agent: paused for a sound that wasn't you, and goes on");
                     speaker.release(Hold::Checking);
+                    if other.get() {
+                        crate::overlay::note("Heard someone else, carrying on");
+                    }
                 }
                 Act::Read(said) => {
                     let (tell, told) = mpsc::channel();

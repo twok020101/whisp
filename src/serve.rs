@@ -93,11 +93,20 @@ pub fn meetings_changed() {
 
 /// What the pill, captions and agent panel should show now.
 pub fn overlay(state: &overlay::State) {
+    broadcast(&state_event("overlay", state));
+}
+
+/// The captions' own window, while the pill shows something else.
+pub fn captions(state: &overlay::State) {
+    broadcast(&state_event("captions", state));
+}
+
+fn state_event(name: &str, state: &overlay::State) -> Value {
     let mut v = serde_json::to_value(state).unwrap_or(Value::Null);
     if let Value::Object(m) = &mut v {
-        m.insert("event".into(), json!("overlay"));
+        m.insert("event".into(), json!(name));
     }
-    broadcast(&v);
+    v
 }
 
 /// Log lines go to the app (and stderr, which the app keeps in its log file).
@@ -162,6 +171,8 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
                 "ready": ENGINE.get().is_some(),
             }));
             client.send(&status_event(&status::snapshot(), 0));
+            // An app started again in the middle of something shows it too.
+            client.send(&state_event("overlay", &overlay::now()));
             CLIENTS.lock().unwrap_or_else(|e| e.into_inner()).push(client.clone());
             let start = start.clone();
             let _ = std::thread::Builder::new().name("whisp-serve-client".into()).spawn(move || serve_client(stream, client, start));
@@ -417,9 +428,23 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             engine()?.agent.escape();
             json!(true)
         }
-        // The yes or no on the card. Without "yes": true it is a no.
+        // The pill's buttons while it listens.
+        "agent_send" => {
+            engine()?.agent.send();
+            json!(true)
+        }
+        "agent_discard" => {
+            engine()?.agent.discard();
+            json!(true)
+        }
+        // The card's buttons: a yes/no question, and what was stopped.
         "agent_answer" => {
-            engine()?.agent.answer(req.get("yes").and_then(Value::as_bool).unwrap_or(false));
+            let yes = req.get("yes").and_then(Value::as_bool).context("yes is true or false")?;
+            engine()?.agent.answer(yes);
+            json!(true)
+        }
+        "agent_carry_on" => {
+            engine()?.agent.carry_on();
             json!(true)
         }
         "agent_activity" => {

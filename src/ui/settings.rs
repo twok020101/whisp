@@ -137,47 +137,8 @@ impl Row {
     }
 }
 
-/// `⌃⌥M`, `Right ⌥`, `F5`: a shortcut the way macOS writes it.
 pub(crate) fn key_label(s: &Shortcut) -> String {
-    match s {
-        Shortcut::Hold(m) => match m.name() {
-            "right_option" => "Right ⌥".into(),
-            "right_command" => "Right ⌘".into(),
-            "right_control" => "Right ⌃".into(),
-            "right_shift" => "Right ⇧".into(),
-            "fn" => "fn".into(),
-            other => other.into(),
-        },
-        Shortcut::Combo { .. } => {
-            let text = s.to_string();
-            let mut out = String::new();
-            let parts: Vec<&str> = text.split('+').collect();
-            for (i, p) in parts.iter().enumerate() {
-                if i + 1 == parts.len() {
-                    let mut c = p.chars();
-                    match (c.next(), c.next()) {
-                        (Some(ch), None) => out.push(ch.to_ascii_uppercase()),
-                        _ => {
-                            let mut k = p.to_string();
-                            if let Some(first) = k.get_mut(0..1) {
-                                first.make_ascii_uppercase();
-                            }
-                            out.push_str(&k);
-                        }
-                    }
-                } else {
-                    out.push_str(match *p {
-                        "ctrl" => "⌃",
-                        "option" => "⌥",
-                        "shift" => "⇧",
-                        "cmd" => "⌘",
-                        other => other,
-                    });
-                }
-            }
-            out
-        }
-    }
+    s.label()
 }
 
 /// 1.5 → "1.5", 2.0 → "2".

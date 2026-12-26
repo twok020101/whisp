@@ -22,7 +22,7 @@ use crate::samples::How;
 use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
-const TAP: Duration = Duration::from_millis(300);
+pub(crate) const TAP: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -62,7 +62,7 @@ impl Gesture {
                 if std::mem::take(&mut self.swallow_release) {
                     return None;
                 }
-                let held = self.pressed_at.take().map(|t| now.duration_since(t)).unwrap_or_default();
+                let held = self.pressed_at.take().map(|t| now.saturating_duration_since(t)).unwrap_or_default();
                 if !self.recording {
                     return None;
                 }
@@ -107,7 +107,9 @@ impl Gesture {
 }
 
 enum Msg {
-    Key(KeyEvent),
+    /// A key, and when it moved: opening a headset's microphone keeps this thread for up to a
+    /// second and a half, and a tap must not count as a hold for that.
+    Key(KeyEvent, Instant),
     Pause(AutoStop),
 }
 
@@ -123,7 +125,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
         let key_tx = tx.clone();
         std::thread::spawn(move || {
             for k in keys {
-                if key_tx.send(Msg::Key(k)).is_err() {
+                if key_tx.send(Msg::Key(k, Instant::now())).is_err() {
                     break;
                 }
             }
@@ -140,7 +142,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     for msg in rx {
         let how = gesture.how();
         let action = match msg {
-            Msg::Key(event) => gesture.on(event, Instant::now()),
+            Msg::Key(event, at) => gesture.on(event, at),
             // Only the pause of the recording still running counts.
             Msg::Pause(AutoStop(id)) if id == recording_id => gesture.pause_ended(),
             Msg::Pause(_) => None,
@@ -174,7 +176,12 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                         }
                     });
                 }
-                Err(e) => log::error!("microphone: {e:#}"),
+                Err(e) => {
+                    log::error!("microphone: {e:#}");
+                    // Not recording after all: the next press starts afresh.
+                    gesture = Gesture::default();
+                    overlay_result(&crate::config::live_or(&cfg), overlay::Phase::Failed, "Could not open the microphone");
+                }
             },
             Some(Action::Cancel) => {
                 recorder = None;

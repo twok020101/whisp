@@ -138,6 +138,12 @@ pub struct Capture {
 }
 
 impl Capture {
+    /// Sound that comes from no microphone, for tests.
+    #[cfg(test)]
+    pub fn of(buffer: SharedBuffer) -> Self {
+        Capture { buffer, on: Arc::default(), name: Vec::new() }
+    }
+
     pub fn buffer(&self) -> SharedBuffer {
         self.buffer.clone()
     }
