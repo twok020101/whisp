@@ -44,6 +44,13 @@ pub struct Options<'a> {
     pub vad: bool,
 }
 
+/// The model for Hindi frees itself after this long without Hindi, when the main model stays
+/// loaded for good.
+const HINDI_IDLE_MINUTES: u32 = 10;
+
+/// This many seconds of Hindi in meetings, and the model for Hindi is worth having.
+const HINDI_WORTH_A_MODEL_S: usize = 30;
+
 /// Every model that may be loaded when whisp quits, so `unload_all` can free them first.
 static ALL: Mutex<Vec<std::sync::Weak<Transcriber>>> = Mutex::new(Vec::new());
 
@@ -71,6 +78,12 @@ pub struct Transcriber {
     closed: AtomicBool,
     /// The last language "auto" was sure of, for clips too short to tell.
     recent: Mutex<Option<(&'static str, Instant)>>,
+    /// A model that hears Hindi better, for the Hindi in a meeting (docs/speech-model.md).
+    hindi: Option<Box<Transcriber>>,
+    /// Told when meetings had enough Hindi in them and that model was not on this Mac yet.
+    hindi_missed: tokio::sync::Notify,
+    /// How much Hindi that was so far, in samples.
+    hindi_heard: std::sync::atomic::AtomicUsize,
 }
 
 struct Loaded {
@@ -84,7 +97,47 @@ impl Transcriber {
     pub fn new(model: PathBuf, vad_model: PathBuf, unload_after_minutes: u32) -> Self {
         let idle_unload = (unload_after_minutes > 0)
             .then(|| Duration::from_secs(u64::from(unload_after_minutes) * 60));
-        Self { model: Mutex::new(model), vad_model, idle_unload, state: Mutex::new(None), closed: Default::default(), recent: Mutex::new(None) }
+        Self {
+            model: Mutex::new(model),
+            vad_model,
+            idle_unload,
+            state: Mutex::new(None),
+            closed: Default::default(),
+            recent: Mutex::new(None),
+            hindi: None,
+            hindi_missed: Default::default(),
+            hindi_heard: Default::default(),
+        }
+    }
+
+    /// With a second model for the Hindi in a meeting, used from the moment its file is there.
+    /// It is only loaded while meetings have Hindi in them, so it always frees itself when idle.
+    pub fn with_hindi(mut self, model: Option<PathBuf>) -> Self {
+        let minutes = self.idle_unload.map_or(HINDI_IDLE_MINUTES, |d| (d.as_secs() / 60) as u32);
+        self.hindi = model.map(|m| Box::new(Transcriber::new(m, self.vad_model.clone(), minutes)));
+        self
+    }
+
+    /// The model for `samples` of Hindi: the second one when it is on this Mac.
+    fn for_hindi(&self, samples: usize) -> &Transcriber {
+        match &self.hindi {
+            Some(hindi) if hindi.model.lock().unwrap_or_else(|e| e.into_inner()).exists() => hindi,
+            Some(_) => {
+                // A phrase taken for Hindi by mistake is not worth a download of 570 MB.
+                let heard = self.hindi_heard.fetch_add(samples, Ordering::Relaxed) + samples;
+                if heard >= HINDI_WORTH_A_MODEL_S * WHISPER_RATE as usize {
+                    self.hindi_missed.notify_one();
+                }
+                self
+            }
+            None => self,
+        }
+    }
+
+    /// Returns once meetings had enough Hindi in them that the second model would have heard
+    /// better.
+    pub async fn hindi_missed(&self) {
+        self.hindi_missed.notified().await;
     }
 
     /// Loads the model now, so the first dictation does not wait for it.
@@ -110,6 +163,9 @@ impl Transcriber {
                 log::info!("speech model unloaded after {} idle minutes", limit.as_secs() / 60);
             }
         }
+        if let Some(hindi) = &self.hindi {
+            hindi.unload_if_idle();
+        }
     }
 
     /// Frees the model for good, before whisp exits. The Metal backend asserts at exit when a
@@ -119,6 +175,9 @@ impl Transcriber {
         self.closed.store(true, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+        if let Some(hindi) = &self.hindi {
+            hindi.unload();
+        }
     }
 
     fn ensure_loaded<'g>(&self, guard: &'g mut Option<Loaded>) -> Result<&'g mut Loaded> {
@@ -285,7 +344,10 @@ impl Transcriber {
         for (run, language) in runs {
             let part = audio.part(run);
             let back = |ms: u64| part.original(ms as usize * WHISPER_RATE as usize / 1000) as u64 * 1000 / u64::from(WHISPER_RATE);
-            let pieces = self.transcribe(&part.samples, &Options { language, ..*opts })?;
+            // whisp's own model is half a model tuned on many languages and half Whisper as it
+            // was, for the sake of English names. The tuned model alone gets more Hindi right.
+            let model = if language == "hi" { self.for_hindi(part.samples.len()) } else { self };
+            let pieces = model.transcribe(&part.samples, &Options { language, ..*opts })?;
             out.extend(pieces.into_iter().map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p }));
         }
         Ok(out)
@@ -750,6 +812,28 @@ mod tests {
         let yes = piece(9500, 9500, "हाँ");
         let is = piece(9500, 11000, "है ना, यही तो है।");
         assert_eq!(without_repeats(vec![yes.clone(), is.clone()]), [yes, is]);
+    }
+
+    #[test]
+    fn hindi_goes_to_the_second_model_once_it_is_on_this_mac() {
+        let second = std::env::temp_dir().join(format!("whisp-hindi-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&second);
+        let stt = Transcriber::new("main.bin".into(), "vad.bin".into(), 0).with_hindi(Some(second.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let missed = |stt: &Transcriber| rt.block_on(async { tokio::time::timeout(Duration::from_millis(20), stt.hindi_missed()).await.is_ok() });
+        let seconds = |s: usize| s * WHISPER_RATE as usize;
+        assert!(std::ptr::eq(stt.for_hindi(seconds(5)), &stt), "not here yet: the main model does it");
+        assert!(!missed(&stt), "a phrase that may not have been Hindi at all");
+        assert!(std::ptr::eq(stt.for_hindi(seconds(25)), &stt));
+        assert!(missed(&stt), "half a minute of it: worth downloading the model");
+        std::fs::write(&second, "a model").unwrap();
+        assert!(std::ptr::eq(stt.for_hindi(seconds(60)), &**stt.hindi.as_ref().unwrap()));
+        assert!(!missed(&stt));
+        // It frees itself when idle though the main model stays loaded for good.
+        assert_eq!(stt.hindi.as_ref().unwrap().idle_unload, Some(Duration::from_secs(600)));
+        let plain = Transcriber::new("main.bin".into(), "vad.bin".into(), 0);
+        assert!(std::ptr::eq(plain.for_hindi(seconds(60)), &plain) && !missed(&plain), "without one, nothing is asked for");
+        std::fs::remove_file(second).unwrap();
     }
 
     #[test]

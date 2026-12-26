@@ -19,7 +19,7 @@ const RATE: usize = WHISPER_RATE as usize;
 
 fn engine() -> Transcriber {
     let cfg = Config::load(None).unwrap_or_default();
-    Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), 5)
+    Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), 5).with_hindi(cfg.models.hindi_path())
 }
 
 fn say(stt: &Transcriber, audio: &[f32], opts: &Options) -> String {

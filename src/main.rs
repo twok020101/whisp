@@ -391,6 +391,10 @@ enum ModelsAction {
         /// Download again even if present.
         #[arg(long)]
         force: bool,
+        /// Also the model for the Hindi in meetings (about 570 MB), which otherwise comes down
+        /// the first time a meeting has Hindi in it.
+        #[arg(long)]
+        hindi: bool,
     },
     /// List the model files and their state.
     List,
@@ -491,8 +495,14 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{}", Config::write_default()?.display());
             Ok(())
         }
-        Command::Models { action: ModelsAction::Pull { from, force } } => runtime().block_on(async {
+        Command::Models { action: ModelsAction::Pull { from, force, hindi } } => runtime().block_on(async {
             models::pull(&cfg.models, from.as_deref(), force).await?;
+            if hindi {
+                let Some(file) = models::hindi(&cfg.models) else {
+                    anyhow::bail!("the model for Hindi goes with whisp's own speech model, and `[models] hindi` names it");
+                };
+                models::pull_files(&cfg.models, vec![file], from.as_deref(), force).await?;
+            }
             models::pull_files(&cfg.models, agent::wanted_models(&cfg), from.as_deref(), force).await?;
             // The agent's natural voice is one of the downloads too (Apple silicon, agent on).
             if voice::wanted(&cfg.agent) && !voice::ready() {
@@ -510,6 +520,13 @@ fn real_main(cli: Cli) -> Result<()> {
                     Err(_) => "missing".into(),
                 };
                 println!("{:<36} {state:>10}  {}", f.name, path.display());
+            }
+            if let Some(f) = models::hindi(&cfg.models) {
+                let path = cfg.models.dir.join(&f.name);
+                match std::fs::metadata(&path) {
+                    Ok(m) => println!("{:<36} {:>10}  {}", f.name, format!("{} MB", m.len() / 1_000_000), path.display()),
+                    Err(_) => println!("{:<36} {:>10}  comes down the first time a meeting has Hindi in it", f.name, "not yet"),
+                }
             }
             if voice::wanted(&cfg.agent) {
                 let state = if voice::ready() { "ready".to_owned() } else { voice::downloading().map_or("missing".into(), |_| "downloading".into()) };
@@ -711,11 +728,8 @@ fn real_main(cli: Cli) -> Result<()> {
 }
 
 fn engines(cfg: &Config) -> Result<(Arc<Transcriber>, Arc<dyn llm::Provider>)> {
-    let stt = Arc::new(Transcriber::new(
-        cfg.models.whisper_path(),
-        cfg.models.vad_path(),
-        cfg.models.unload_after_minutes,
-    ));
+    let stt = Transcriber::new(cfg.models.whisper_path(), cfg.models.vad_path(), cfg.models.unload_after_minutes);
+    let stt = Arc::new(stt.with_hindi(cfg.models.hindi_path()));
     stt::register(&stt);
     myvoice::init(&cfg.models);
     let llm: Arc<dyn llm::Provider> = Arc::from(llm::from_config(&cfg.llm, runtime())?);
@@ -756,6 +770,9 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     runtime().spawn(update::background(cfg.update.clone()));
     if config_file.is_none() && cfg.update.auto.trim() != "off" && config::waits_for_speech_model(&cfg.models) {
         runtime().spawn(models::change_over(cfg.models.clone(), stt.clone()));
+    }
+    if cfg.update.auto.trim() != "off" {
+        runtime().spawn(models::hindi_when_heard(cfg.models.clone(), stt.clone()));
     }
     setup::in_background(config_file);
     if cfg.update.auto.trim() != "off" {

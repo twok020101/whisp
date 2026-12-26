@@ -317,6 +317,12 @@ struct SettingsView: View {
                         ("ggml-base.bin", "Base (fastest)"),
                     ], width: 190)
                 }
+                Row("Hindi in meetings", "A second model that gets more of the Hindi right, beside whisp's own. About 570 MB, downloaded the first time a meeting has Hindi in it.") {
+                    ChoiceSetting(section: "models", key: "hindi", options: [
+                        ("ggml-large-v3-turbo-thewhisper-q5_0.bin", "Second model (best)"),
+                        ("", "Same model"),
+                    ], width: 190)
+                }
                 Row("Free it after", "Idle minutes before the speech model leaves memory. 0 keeps it.") {
                     NumberSetting(section: "models", key: "unload_after_minutes", range: 0...120, fallback: 10, unit: "min")
                 }

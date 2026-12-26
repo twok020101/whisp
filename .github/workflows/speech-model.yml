@@ -1,9 +1,10 @@
 name: Speech model
 
-# Makes whisp's speech model (docs/speech-model.md) from the two public models it is the average
-# of, checks that it is the very file src/models.rs expects, and publishes it as a release of its
-# own. Run it by hand, once for each new model and before the first whisp release that uses it.
-# With `publish` off it only makes and checks the file.
+# Makes whisp's speech models (docs/speech-model.md) from the two public models they come from,
+# checks that they are the very files src/models.rs expects, and publishes each as a release of
+# its own: whisp's own model, the average of the two, and the tuned one alone for the Hindi in
+# meetings. Run it by hand, once for each new model and before the first whisp release that uses
+# it. With `publish` off it only makes and checks the files.
 on:
   workflow_dispatch:
     inputs:
@@ -40,20 +41,33 @@ jobs:
           curl -fsSL --retry 5 -o stock.bin "$STOCK"
           curl -fsSL --retry 5 -o tuned.bin "$TUNED"
           printf '%s  %s\n' "$STOCK_SHA256" stock.bin "$TUNED_SHA256" tuned.bin | sha256sum -c
-          url="$(sed -n 's/^const SPEECH_MODEL_URL: &str = "\(.*\)";/\1/p' "$GITHUB_WORKSPACE/src/models.rs")"
-          sha="$(sed -n 's/^const SPEECH_MODEL_SHA256: &str = "\(.*\)";/\1/p' "$GITHUB_WORKSPACE/src/models.rs")"
-          file="${url##*/}"
-          tag="$(basename "$(dirname "$url")")"
-          python "$GITHUB_WORKSPACE/models/average.py" stock.bin tuned.bin 0.5 "$file"
-          echo "$sha  $file" | sha256sum -c
-          echo "FILE=$RUNNER_TEMP/model/$file" >> "$GITHUB_ENV"
-          echo "TAG=$tag" >> "$GITHUB_ENV"
+          # name in src/models.rs, how much of the tuned model, the release's notes and title
+          made=""
+          while read -r name share notes title; do
+            url="$(sed -n "s/^const ${name}_URL: &str = \"\(.*\)\";/\1/p" "$GITHUB_WORKSPACE/src/models.rs")"
+            sha="$(sed -n "s/^const ${name}_SHA256: &str = \"\(.*\)\";/\1/p" "$GITHUB_WORKSPACE/src/models.rs")"
+            file="${url##*/}"
+            python "$GITHUB_WORKSPACE/models/average.py" stock.bin tuned.bin "$share" "$file"
+            sha256sum "$file"
+            echo "$sha  $file" | sha256sum -c
+            made="$made$(basename "$(dirname "$url")")|$RUNNER_TEMP/model/$file|$notes|$title"$'\n'
+          done <<'MODELS'
+          SPEECH_MODEL 0.5 release-notes.md Speech model
+          HINDI_MODEL 1 hindi-release-notes.md Model for Hindi
+          MODELS
+          { echo "MADE<<END"; printf '%s' "$made"; echo "END"; } >> "$GITHUB_ENV"
       - name: Publish it
         if: inputs.publish && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         # A pre-release, so that whisp's own latest version stays the "latest" release.
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 ||
-            gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "Speech model ${TAG##*-}" --notes-file models/release-notes.md
-          gh release upload "$TAG" "$FILE"
+          set -euo pipefail
+          while IFS='|' read -r tag file notes title; do
+            [ -n "$tag" ] || continue
+            gh release view "$tag" >/dev/null 2>&1 ||
+              gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "$title ${tag##*-}" --notes-file "models/$notes"
+            # One that is already there stays as it is: Macs check the file against src/models.rs.
+            there="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+            grep -qxF "$(basename "$file")" <<< "$there" || gh release upload "$tag" "$file"
+          done <<< "$MADE"

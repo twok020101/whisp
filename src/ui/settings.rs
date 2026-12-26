@@ -519,6 +519,16 @@ impl App {
                     )
                     .group("On this Mac"),
                     Row::new(
+                        "Model for Hindi",
+                        match self.cfg.models.hindi_path() {
+                            Some(p) if p.exists() => vec![ok(true), theme::label(&self.cfg.models.hindi)],
+                            Some(_) => vec![theme::label("comes with the first Hindi in a meeting")],
+                            None => vec![theme::label("off")],
+                        },
+                        "A second Whisper that gets more of the Hindi in a meeting right, about 570 MB. whisp downloads it the first time a meeting has Hindi in it; whisp models pull --hindi downloads it now.",
+                        Act::Info,
+                    ),
+                    Row::new(
                         "Voice models",
                         vec![ok(voices_ready), theme::label(if voices_ready { "ready" } else { "not downloaded" })],
                         "Two small models that tell speakers apart and recognise voices. whisp models pull downloads them.",
