@@ -2220,6 +2220,9 @@ impl Session {
         };
         let mut text = text.trim().to_owned();
         let pause_called = self.pausing.as_ref().is_some_and(|p| p.called);
+        // The rest of what they called it to wait for, as far as whisp can tell: the next desk goes on
+        // talking too.
+        let mut guessed = kind == Kind::More && pause_called && whose == Is::Unsure;
         let mut how = match kind {
             Kind::Key | Kind::App => How::Key,
             Kind::Wake | Kind::Called => How::Name,
@@ -2240,7 +2243,7 @@ impl Session {
                 text = rest.trim().to_owned();
             }
             if called {
-                how = How::Name;
+                (how, guessed) = (How::Name, false);
             }
         }
         if text.is_empty() {
@@ -2265,10 +2268,15 @@ impl Session {
         }
         let doing = self.doing(kind);
         let again = self.around.again(&text);
-        let meant = meant::meant(&text, Now { doing, how, again, more: kind == Kind::More });
+        let mut meant = meant::meant(&text, Now { doing, how, again, more: kind == Kind::More });
+        if guessed && matches!(meant, Meant::Change { .. } | Meant::Instead) {
+            // The task hears of it, with the doubt. Only the asker throws it away for something else.
+            meant = Meant::Change { sure: false };
+        }
         log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}");
         let ends_it = matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. });
-        if how.called() && !ends_it && self.answers(&text, how) {
+        let answers_as = if guessed { How::Unasked(whose) } else { how };
+        if how.called() && !ends_it && self.answers(&text, answers_as) {
             self.go_on();
             return;
         }
@@ -2326,7 +2334,7 @@ impl Session {
         }
     }
 
-    /// Whether these words, said with the key or the name, were the yes or no whisp waits for.
+    /// Whether these words, said with the key or the name or after it, were the yes or no whisp waits for.
     fn answers(&mut self, text: &str, how: How) -> bool {
         let question = &self.core.tools.question;
         if let Some((what, yes)) = question.just_answered() {
@@ -2337,6 +2345,9 @@ impl Session {
         }
         let Some(what) = question.waits() else { return false };
         let answer = meant::answer(text, how, false, &what);
+        if !how.called() && !settles(answer, None, self.others.talk(), self.around.knows()) {
+            return false;
+        }
         // "No, make it Thursday": the task hears the rest too.
         if answer == Answer::No && text.split_whitespace().count() > 2 {
             self.core.tools.meanwhile.add(text, true);
@@ -2371,7 +2382,8 @@ impl Session {
     /// task that has just finished makes it a request of its own.
     fn change(&mut self, kind: Kind, text: String, sure: bool, whose: Is, by: Option<Known>) {
         let Some(w) = self.working.as_mut() else { return };
-        if !sure {
+        // (What follows a "Hey Wisp, wait" is most likely theirs, and is never too much.)
+        if !sure && kind != Kind::More {
             if w.doubts >= MAX_DOUBTS {
                 log::info!("agent: this task was handed enough that may not be for it");
                 self.nothing_meant(kind);
