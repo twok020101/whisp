@@ -615,3 +615,30 @@ fn office_sweep() {
     }
     counts.iter().for_each(|(what, n)| println!("{n:4} {what}"));
 }
+
+#[test]
+fn a_colleague_who_takes_over_and_stops_again_leaves_the_task_to_carry_on() {
+    for finished in [true, false] {
+        let mut o = Office::at_work("taken-over", true);
+        o.asks(Kind::Wake, ANA, "Hey Wisp, stop and open Chess.");
+        assert!(o.d.told().contains("open Chess"));
+        if finished {
+            // Two answers that were cut short don't push it out either.
+            o.d.answers("It is open. Have fun with it.");
+            o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+            o.asks(Kind::Wake, ANA, "Hey Wisp, what's the score?");
+            assert!(o.d.told().contains("the score"));
+            o.d.answers("Two nil. It was a good game.");
+        }
+        o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+        // First what was stopped last: Chess, or the rest of what whisp said about it.
+        o.takes(Event::CarryOn);
+        if !finished {
+            assert!(o.d.told().contains("open Chess"));
+        }
+        o.takes(Event::CarryOn);
+        assert!(o.d.told().contains(ASKED), "finished: {finished}");
+        assert_eq!(o.asker(), Some(OWNER));
+        o.d.s.on_escape();
+    }
+}

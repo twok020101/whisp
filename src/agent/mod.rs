@@ -1536,6 +1536,8 @@ struct Stopped {
     by: Known,
     /// The card that offers it.
     card: u64,
+    /// The task that was stopped before it, and never finished.
+    under: Option<Box<Stopped>>,
 }
 
 /// Requests that wait their turn, and who asked for each.
@@ -2147,14 +2149,20 @@ impl Session {
         if asked.is_none() && unsaid.is_empty() {
             return false;
         }
-        self.stopped = Some(Stopped { at: Instant::now(), asked, steps: self.core.tools.meanwhile.steps(), unsaid, queue: Default::default(), by: self.around.whose(), card: 0 });
+        // A task that was stopped before this one waits under it: a colleague's "stop and open
+        // Chess", and then their "stop", must not lose what the asker had begun.
+        let before = self.stopped.take().and_then(|s| if s.asked.is_some() { Some(Box::new(s)) } else { s.under });
+        let under = before.filter(|s| s.at.elapsed() < STOPPED_KEPT);
+        self.stopped = Some(Stopped { at: Instant::now(), asked, steps: self.core.tools.meanwhile.steps(), unsaid, queue: Default::default(), by: self.around.whose(), card: 0, under });
         true
     }
 
-    /// Goes on with what was stopped last. False when there is nothing to go on with.
+    /// Goes on with what was stopped last; said again, with the task stopped before it. False when
+    /// there is nothing to go on with.
     fn carry_on(&mut self, kind: Kind, text: &str) -> bool {
         let Some(mut stopped) = self.stopped.take().filter(|s| s.at.elapsed() < STOPPED_KEPT) else { return false };
         overlay::take_down(stopped.card);
+        self.stopped = stopped.under.take().map(|under| *under);
         self.queue.append(&mut stopped.queue);
         // Whoever says it, or presses the button: it is the asker's as before.
         let whose = std::mem::take(&mut stopped.by);
