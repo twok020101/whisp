@@ -281,7 +281,9 @@ pub enum Answer {
 /// The whole answer must be a yes, not have one in it: "Okay, please send me the deck" is for
 /// somebody else. In a quiet room, or with the key or the name, any yes will do. With others
 /// talking (`others`), or in a voice nobody vouched for, it takes the action's own word ("send
-/// it", "bhej do"): "yes", "okay" and "go ahead" are all over an office.
+/// it", "bhej do"): "yes", "okay" and "go ahead" are all over an office. And a voice nobody
+/// vouched for must say nothing else: "Yes, send it. I'll put the comments there only" and
+/// "Haan bhai, bhej do" are two colleagues about a mail.
 pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
     if how == How::Unasked(Is::Another) {
         return Answer::Unclear;
@@ -295,7 +297,10 @@ pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
     }
     let is_yes = |s: &Sentence, own_word: bool| !s.asks && yes(&s.words, &verbs, own_word);
     let named = all.iter().any(|s| is_yes(s, true));
-    if all.iter().all(|s| is_yes(s, false) || s.words.iter().all(|w| filler(w))) {
+    if !sure && to_somebody(text) {
+        return Answer::Unclear;
+    }
+    if all.iter().all(|s| is_yes(s, false) || s.words.iter().all(|w| filler(w)) || is(THANKS, s)) {
         let any_yes_will_do = how.called() || (sure && !others);
         let short = count(text) <= MAX_YES_WORDS && all.iter().any(|s| is_yes(s, false));
         return if named || (any_yes_will_do && short) { Answer::Yes } else { Answer::Unclear };
@@ -305,7 +310,7 @@ pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
         return Answer::No;
     }
     // Somebody else may have talked before or after it.
-    if named { Answer::Yes } else { Answer::Unclear }
+    if named && sure { Answer::Yes } else { Answer::Unclear }
 }
 
 /// What to say for a yes that always counts: "send it".
@@ -1111,7 +1116,7 @@ mod tests {
     #[test]
     fn among_others_a_yes_takes_the_actions_own_word() {
         for how in [THEM, UNSURE] {
-            for yes in ["Send it.", "Yes, send it.", "Okay, send it.", "Go ahead and send it.", "Send.", "Bhej do.", "Haan, bhej do.", "Send kar do.", "Send it, please.", "भेज दो।", "हाँ जी, भेज दो।", "Did you see the mail? Send it."] {
+            for yes in ["Send it.", "Yes, send it.", "Okay, send it.", "Go ahead and send it.", "Send.", "Bhej do.", "Haan, bhej do.", "Send kar do.", "Send it, please.", "भेज दो।", "हाँ जी, भेज दो।", "Yes. Send it. Thank you.", "Um. Haan. Bhej do."] {
                 assert_eq!(answer(yes, how, true, SEND), Answer::Yes, "{yes:?}");
             }
             for unclear in ["Yes.", "Okay.", "Haan haan, theek hai, kar do.", "Go ahead.", "Do it.", "Send it by six.", "Send it?", "Delete it."] {
@@ -1122,6 +1127,36 @@ mod tests {
         assert_eq!(answer("Yes.", UNSURE, false, SEND), Answer::Unclear);
         assert_eq!(answer("No.", UNSURE, true, SEND), Answer::No, "a no only means that nothing is done");
         assert_eq!(answer("No, he left around six yesterday.", UNSURE, true, SEND), Answer::Unclear);
+    }
+
+    #[test]
+    fn an_unknown_voices_yes_stands_alone() {
+        // Two colleagues about a mail, while whisp asks whether to send one.
+        for talk in [
+            "Yes, send it. I'll put the comments there only.",
+            "Did you see the mail? Send it.",
+            "Send it. And copy Priya.",
+            "Okay. Send it. Then we'll have lunch.",
+            "Send it? Send it.",
+            "Haan, bhej do. Main comments wahin daal dunga.",
+            "Mail dekha? Bhej do.",
+            "हाँ, भेज दो। मैं बाद में देख लूँगा।",
+            "Send it, yaar.",
+            "Haan bhai, bhej do.",
+            "हाँ यार, भेज दो।",
+        ] {
+            assert_eq!(answer(talk, UNSURE, true, SEND), Answer::Unclear, "{talk:?}");
+            assert_eq!(answer(talk, UNSURE, false, SEND), Answer::Unclear, "{talk:?}");
+        }
+        // The asker's own voice, or the name: somebody else may have talked before or after it.
+        for how in [THEM, How::Name] {
+            assert_eq!(answer("Did you see the mail? Send it.", how, true, SEND), Answer::Yes);
+            assert_eq!(answer("हाँ, भेज दो। मैं बाद में देख लूँगा।", how, true, SEND), Answer::Yes);
+        }
+        // A no is safe with anything around it.
+        for no in ["Don't send it. I'll put the comments there first.", "Mail dekha? Mat bhejo.", "नहीं। मत भेजो। अभी रुको।", "Leave it, yaar."] {
+            assert_eq!(answer(no, UNSURE, true, SEND), Answer::No, "{no:?}");
+        }
     }
 
     #[test]

@@ -363,7 +363,7 @@ fn a_task_that_is_carried_on_is_still_its_askers() {
 #[test]
 fn a_yes_for_something_that_cant_be_undone_is_the_askers() {
     use Answer::{No, Unclear, Yes};
-    let cases: [(&str, bool, &Spoken, Answer); 9] = [
+    let cases: [(&str, bool, &Spoken, Answer); 13] = [
         ("the asker", true, &[(OWNER, NEAR, "Send it.")], Yes),
         ("the asker, nobody else talking", true, &[(OWNER, NEAR, "Yes.")], Yes),
         ("a colleague", true, &[(ANA, NEAR, "Yes, send it."), (ANA, NEAR, "Send it.")], Unclear),
@@ -373,6 +373,10 @@ fn a_yes_for_something_that_cant_be_undone_is_the_askers() {
         ("a voice it can't tell, with a no", true, &[(OWNER, FAR, "No.")], No),
         ("no voice model, the action's own word", false, &[(ANA, NEAR, "Send it.")], Yes),
         ("no voice model, any other yes", false, &[(ANA, NEAR, "Yes, go ahead."), (ANA, NEAR, "Haan, okay.")], Unclear),
+        ("no voice model, in Hindi", false, &[(OWNER, NEAR, "हाँ, भेज दो।")], Yes),
+        ("no voice model, two colleagues about a mail", false, &[(ANA, NEAR, "Yes, send it. I'll put the comments there only."), (ANA, NEAR, "Haan bhai, bhej do.")], Unclear),
+        ("a voice it can't tell, about a mail and twice", true, &[(OWNER, FAR, "Mail dekha? Bhej do."), (OWNER, FAR, "Send it. And copy Priya.")], Unclear),
+        ("no voice model, a no among other words", false, &[(ANA, NEAR, "नहीं। मत भेजो। अभी रुको।")], No),
     ];
     for (who, voice, said, answer) in cases {
         let mut o = Office::at_work("whose-yes", voice);
