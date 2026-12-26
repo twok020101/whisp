@@ -123,6 +123,10 @@ pub struct Agent {
     /// second after a whole command, longer when you stop on "and" or "um". `pause_seconds`
     /// stays the longest wait after a finished request. `false`: always wait `pause_seconds`.
     pub flexible_pause: bool,
+    /// Also expect the people and channels named in the window in front, read on this Mac as you
+    /// start speaking. Off until it is measured: a name the speech model expects is sometimes
+    /// written when nobody said it.
+    pub screen_names: bool,
 }
 
 impl Default for Agent {
@@ -152,6 +156,7 @@ impl Default for Agent {
             instant: true,
             pause_seconds: 1.4,
             flexible_pause: true,
+            screen_names: false,
         }
     }
 }
