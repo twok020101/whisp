@@ -593,7 +593,7 @@ const TEACH_S: u64 = 30;
 
 /// `whisp agent voice`: the user reads a few lines and whisp learns their voice from them, as
 /// each microphone hears it: the one they talk into, and the Mac's own, which listens for the
-/// wake word. From then on the agent acts on that voice alone.
+/// wake word. From then on the agent knows that voice from the first word of a request.
 fn teach_voice(cfg: &Config) -> Result<()> {
     crate::myvoice::init(&cfg.models);
     let Some(me) = crate::myvoice::get() else {
@@ -653,7 +653,7 @@ fn teach_voice(cfg: &Config) -> Result<()> {
         "Only numbers describing your voice are kept ({}), never audio.",
         crate::voices::path().display()
     );
-    println!("The agent now acts on your voice alone: other people's talk, and the name said by someone else, are ignored. A whisper still counts.");
+    println!("The agent now knows your voice from the first word, and ignores its name in a clearly different voice. Whoever presses the key is still heard.");
     Ok(())
 }
 
@@ -3128,9 +3128,9 @@ pub fn command(cfg: &Config, config_file: Option<&Path>, what: &str) -> Result<(
             println!(
                 "your voice {}",
                 match (cfg.dictation.only_my_voice, crate::myvoice::known().state) {
-                    (false, _) => "not checked: \"Only my voice\" is off, so it acts on whatever it hears".to_owned(),
-                    (true, samples::State::Sure) => "known: it acts on your voice and whispers, and ignores other people (`whisp agent voice` teaches it afresh)".to_owned(),
-                    (true, samples::State::Likely) => "nearly known: it goes by it, but isn't sure enough yet to leave other voices out. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
+                    (false, _) => "not used: \"Only my voice\" is off, so it goes by the voice of whoever asks".to_owned(),
+                    (true, samples::State::Sure) => "known: it tells you from other people from the first word, and ignores its name in someone else's voice (`whisp agent voice` teaches it afresh)".to_owned(),
+                    (true, samples::State::Likely) => "nearly known: it helps to recognise you, but isn't sure enough yet to ignore its name in another voice. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
                     (true, _) => "not known yet: it goes by the voice of whoever asks. Teach it in 30 seconds: `whisp agent voice`".to_owned(),
                 }
             );

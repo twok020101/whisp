@@ -323,15 +323,15 @@ impl App {
                 let mine = match known.state {
                     State::Sure => vec![Span::styled("● ", theme::fg(OK)), theme::label("known")],
                     State::Likely => vec![theme::label(&format!("nearly known: {} of {} recordings agree", known.agree, known.heard))],
-                    State::Learning => vec![theme::dim("learning: a few more dictations, at different times")],
-                    State::None if d.only_my_voice => vec![theme::dim("learned from your next dictations")],
+                    State::Learning => vec![theme::dim("learning: a few more dictations or requests, at different times")],
+                    State::None if d.only_my_voice => vec![theme::dim("learned from your next dictations and requests")],
                     State::None => vec![theme::dim("not learned: Only my voice is off")],
                 };
                 rows.push(
                     Row::new(
                         "Your voice",
                         mine,
-                        "With Only my voice on, whisp learns your voice from what you dictate and drops other voices close to the microphone; the agent then acts on your voice alone (a whisper still counts). `whisp agent voice` teaches it in 30 seconds. Only numbers describing the voice are kept, never audio. x forgets it, and whisp learns it again.",
+                        "With Only my voice on, whisp learns your voice from what you dictate and ask the agent. Dictation then drops other voices close to the microphone, and the agent tells you from other people from the first word. `whisp agent voice` teaches it in 30 seconds. Only numbers describing the voice are kept, never audio. x forgets it, and whisp learns it again.",
                         Act::MyVoice,
                     )
                     .group("Voices whisp knows"),
