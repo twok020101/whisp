@@ -166,15 +166,8 @@ pub struct Taught {
 }
 
 impl MyVoice {
-    /// Sorts a recording into you, whispers and other people (`whose.rs`). None until your
-    /// voiceprint is trusted, or when the voice model is missing: the caller falls back on
-    /// loudness.
-    pub fn sort(&self, samples: &[f32]) -> Option<crate::whose::Sorted> {
-        let prints = trusted_prints()?;
-        self.with(|emb| crate::whose::sort(samples, &mut |w| likeness_to(emb, &prints, w)))
-    }
-
-    /// Who is speaking in the last moments of a recording still running. None as for `sort`.
+    /// Who is speaking in the last moments of a recording still running. None when the voice
+    /// model is missing.
     pub fn now(
         &self,
         prints: &[Vec<f32>],

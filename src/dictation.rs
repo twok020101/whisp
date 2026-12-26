@@ -233,11 +233,7 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
 /// Your voice from the recording: voices well below yours and noise left out, and, once whisp
 /// is sure of your voice, loud stretches that aren't you. The whole recording with
 /// `only_my_voice` off.
-pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
-    my_voice_on(cfg, audio, "")
-}
-
-fn my_voice_on(cfg: &Config, audio: &[f32], mic: &str) -> Vec<f32> {
+fn my_voice(cfg: &Config, audio: &[f32], mic: &str) -> Vec<f32> {
     if !cfg.dictation.only_my_voice {
         return audio.to_vec();
     }
@@ -263,7 +259,7 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32], mi
     let words = dictionary::spoken_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
     status::set_phase(status::Phase::Transcribing);
-    let heard = my_voice_on(cfg, audio, mic);
+    let heard = my_voice(cfg, audio, mic);
     if heard.is_empty() {
         status::set_phase(status::Phase::Idle);
         overlay_result(cfg, overlay::Phase::Failed, "Only voices behind you: nothing pasted");

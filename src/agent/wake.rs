@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -129,11 +129,12 @@ impl Heads {
     }
 }
 
-/// What the microphone hears from the wake word on, until whisp has the request.
+/// What the microphone hears from the end of the name on, until whisp has the request.
 pub struct Capture {
     buffer: SharedBuffer,
     on: Arc<AtomicBool>,
-    /// The start of the sentence with the name in it (16 kHz): a sample of the caller's voice.
+    /// The room before the name, and the name itself: a sample of the caller's voice (16 kHz).
+    pub before: Vec<f32>,
     pub name: Vec<f32>,
 }
 
@@ -141,7 +142,7 @@ impl Capture {
     /// Sound that comes from no microphone, for tests.
     #[cfg(test)]
     pub fn of(buffer: SharedBuffer) -> Self {
-        Capture { buffer, on: Arc::default(), name: Vec::new() }
+        Capture { buffer, on: Arc::default(), before: Vec::new(), name: Vec::new() }
     }
 
     pub fn buffer(&self) -> SharedBuffer {
@@ -161,9 +162,38 @@ impl Drop for Capture {
     }
 }
 
+/// The last seconds the microphone heard, at its own rate.
+struct Ring {
+    rate: u32,
+    sound: VecDeque<f32>,
+}
+
+impl Ring {
+    fn push(&mut self, fresh: &[f32]) {
+        self.sound.extend(fresh);
+        let keep = (self.rate as f32 * KEPT_S) as usize;
+        self.sound.drain(..self.sound.len().saturating_sub(keep));
+    }
+
+    /// Up to `BEFORE_S` that ended `ago` samples before now (16 kHz).
+    fn before(&self, ago: usize) -> Vec<f32> {
+        let end = self.sound.len().saturating_sub(ago);
+        let from = end.saturating_sub((self.rate as f32 * BEFORE_S) as usize);
+        audio::resample(&self.sound.range(from..end).copied().collect::<Vec<f32>>(), self.rate, WHISPER_RATE)
+    }
+}
+
 /// The running wake word. Dropping it closes the microphone.
 pub struct Listener {
     stop: Arc<AtomicBool>,
+    ring: Arc<Mutex<Ring>>,
+}
+
+impl Listener {
+    /// The last seconds its microphone heard (16 kHz): the room, for a request that starts with the key.
+    pub fn room(&self) -> Vec<f32> {
+        self.ring.lock().unwrap_or_else(|e| e.into_inner()).before(0)
+    }
 }
 
 /// Whether a wake word listener is running (for whisp's window).
@@ -180,8 +210,12 @@ impl Drop for Listener {
     }
 }
 
-/// Audio kept from before the name was recognised: the name itself and what came right after.
-const KEPT_BEFORE: f32 = 3.5;
+/// The room before a request, for telling its voices apart, and what is kept for it: also the
+/// name's sentence, and what came while it was being checked.
+const BEFORE_S: f32 = 12.0;
+const KEPT_S: f32 = 16.0;
+/// The name takes about this long from its first sound.
+const NAME_S: f32 = 0.7;
 /// Audio from before the gate opened that the check still gets, so a word's start is whole.
 const LEAD_IN: f32 = 0.3;
 /// How much of a sentence's start is checked for the name.
@@ -271,8 +305,9 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
     let stop = Arc::new(AtomicBool::new(false));
     let mic = mic.to_owned();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
+    let ring = Arc::new(Mutex::new(Ring { rate: WHISPER_RATE, sound: VecDeque::new() }));
     {
-        let stop = stop.clone();
+        let (stop, ring) = (stop.clone(), ring.clone());
         std::thread::Builder::new().name("whisp-wake".into()).spawn(move || {
             // The audio stream cannot move between threads, so it is opened here.
             let (_stream, raw) = match audio::open_input(Some(&mic)) {
@@ -286,8 +321,8 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 }
             };
             let rate = raw.rate.max(1);
-            let keep = (rate as f32 * KEPT_BEFORE) as usize;
-            let mut ring: VecDeque<f32> = VecDeque::with_capacity(keep + rate as usize);
+            let ring = || ring.lock().unwrap_or_else(|e| e.into_inner());
+            ring().rate = rate;
             let mut heads = Heads::new(rate);
             let capturing = Arc::new(AtomicBool::new(false));
             let mut capture: Option<SharedBuffer> = None;
@@ -300,6 +335,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 if fresh.is_empty() {
                     continue;
                 }
+                ring().push(&fresh);
                 if let Some(buffer) = &capture {
                     if capturing.load(Ordering::Relaxed) {
                         buffer.push(&fresh);
@@ -307,11 +343,9 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     }
                     // whisp has what it needs: start afresh.
                     capture = None;
-                    ring.clear();
                     pending.clear();
                     heads.reset();
                 }
-                ring.extend(fresh.iter().copied());
                 if busy.load(Ordering::Relaxed) {
                     heads.reset();
                     pending.clear();
@@ -326,45 +360,53 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 let mut said = None;
                 while pending.len() >= frame {
                     let f: Vec<f32> = pending.drain(..frame).collect();
-                    ready.extend(heads.push(&f));
+                    // With how much was heard since, to find it again.
+                    ready.extend(heads.push(&f).map(|h| (h, pending.len())));
                     if let Some(a) = aside {
                         said = overhear.push(&f, &mut |sound| a.around.look(sound)).or(said);
                     }
                 }
                 let mut called = None;
-                for h in ready {
+                for (h, since) in ready {
                     if called.is_none() {
-                        called = check(&stt, &phrases, &h, rate).map(|text| (text, h));
+                        called = check(&stt, &phrases, &h, rate).map(|text| (text, h, since));
                     }
                 }
                 // With the name in it, it goes the usual way.
                 if let (Some(a), Some(said), None) = (aside, said, &called) {
                     let _ = a.said.send(said);
                 }
-                if let Some((text, name)) = called {
+                if let Some((text, head, since)) = called {
                     log::info!("wake word heard ({})", text.trim());
                     let buffer = SharedBuffer::new(rate);
-                    // Whatever was said while the check ran is in `raw` still.
-                    ring.extend(raw.drain());
-                    buffer.push(&ring.iter().copied().collect::<Vec<f32>>());
+                    // The name starts where the gate opened, a frame earlier at most.
+                    let at = |s: f32| ((s * rate as f32) as usize).min(head.len());
+                    let (from, to) = (at(LEAD_IN - 0.1), at(LEAD_IN + NAME_S));
+                    let before = ring().before(head.len() - from + since);
+                    buffer.push(&head[to..]);
+                    // What was said after it, also while the check ran.
+                    let later = raw.drain();
+                    let mut ring = ring();
+                    let all = ring.sound.len();
+                    buffer.push(&ring.sound.range(all.saturating_sub(since)..).copied().collect::<Vec<f32>>());
+                    buffer.push(&later);
+                    ring.push(&later);
+                    drop(ring);
                     capturing.store(true, Ordering::Relaxed);
                     capture = Some(buffer.clone());
                     heads.reset();
                     pending.clear();
-                    let name = audio::resample(&name, rate, WHISPER_RATE);
-                    if heard.send(Capture { buffer, on: capturing.clone(), name }).is_err() {
+                    let name = audio::resample(&head[from..to], rate, WHISPER_RATE);
+                    if heard.send(Capture { buffer, on: capturing.clone(), before, name }).is_err() {
                         break;
                     }
-                }
-                while ring.len() > keep {
-                    ring.pop_front();
                 }
             }
         })?;
     }
     ready_rx.recv().map_err(|_| anyhow!("the wake word's thread ended"))??;
     LISTENING.store(true, Ordering::Relaxed);
-    Ok(Listener { stop })
+    Ok(Listener { stop, ring })
 }
 
 /// Takes the wake word off the front of what was heard ("Wisp, play some music"). `None` when
@@ -451,16 +493,6 @@ fn near_name(text: &str) -> Option<String> {
     None
 }
 
-/// The request without a greeting at its front ("Hey, on Teams send …" → "on Teams send …"),
-/// for when the voice filter cut the name but left the rest.
-pub fn without_greeting(text: &str) -> String {
-    let t = text.trim();
-    match t.split_once(char::is_whitespace) {
-        Some((first, rest)) if GREETINGS[..5].contains(&squash(first).as_str()) => rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned(),
-        _ => t.to_owned(),
-    }
-}
-
 /// Where each sentence in `text` starts (byte offsets): the start, and after each ". ", "? ",
 /// "! ". The name often comes right after something else said ("What time is it? Hey Wisp").
 fn sentence_starts(text: &str) -> Vec<usize> {
@@ -538,8 +570,6 @@ mod tests {
         assert_eq!(request("Please whisper it to me slowly", &words), None);
         assert_eq!(request("Hey, can you check this?", &words), None);
         assert_eq!(request("On Teams send Asha hi", &words), None);
-        assert_eq!(without_greeting("Hey, on Teams send Asha hi"), "on Teams send Asha hi");
-        assert_eq!(without_greeting("on Teams send Asha hi"), "on Teams send Asha hi");
     }
 
     #[test]

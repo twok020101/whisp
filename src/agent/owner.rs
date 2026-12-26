@@ -19,11 +19,6 @@ use crate::voices::cosine;
 pub const THEM: f32 = 0.60;
 /// Under this it is somebody else. In between nobody can tell yet: listen on.
 pub const NOT_THEM: f32 = 0.40;
-/// A sample is only added to someone's print when it is this much like it.
-pub const GROW: f32 = 0.80;
-/// More of a voice than this doesn't make its print any better.
-const PLENTY_S: f32 = 30.0;
-
 /// A voice, and how many seconds of speech it was heard for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Print {
@@ -75,20 +70,6 @@ impl Owner {
             _ => Is::Unsure,
         }
     }
-
-    /// Adds a sample to this request's own print when it is surely the same voice.
-    pub fn grow(&mut self, voice: &[f32], speech_s: f32) -> bool {
-        let Some(own) = self.them.first_mut() else { return false };
-        if likeness(voice, speech_s, own) < GROW {
-            return false;
-        }
-        let (a, b) = (own.speech_s, speech_s);
-        let unit = |v: &[f32]| crate::voices::normalized(v);
-        let (old, new) = (unit(&own.voice), unit(voice));
-        own.voice = unit(&old.iter().zip(&new).map(|(o, n)| o * a + n * b).collect::<Vec<_>>());
-        own.speech_s = (a + b).min(PLENTY_S);
-        true
-    }
 }
 
 #[cfg(test)]
@@ -125,14 +106,5 @@ mod tests {
     #[test]
     fn with_nothing_to_compare_nobody_can_tell() {
         assert_eq!(Owner::default().is(&at(0.0), 2.0), Is::Unsure);
-    }
-
-    #[test]
-    fn the_print_grows_only_from_the_same_voice() {
-        let mut owner = Owner { them: vec![print(0.0, 1.0)], room: vec![] };
-        assert!(!owner.grow(&at(75.0), 1.0));
-        assert!(owner.grow(&at(20.0), 1.0));
-        assert_eq!(owner.them[0].speech_s, 2.0);
-        assert!((cosine(&owner.them[0].voice, &at(10.0)) - 1.0).abs() < 1e-4, "half way between");
     }
 }

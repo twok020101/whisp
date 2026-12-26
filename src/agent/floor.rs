@@ -1,0 +1,827 @@
+//! When the person who asked has finished, and which words in the recording are theirs.
+//!
+//! In a room full of talk neither silence nor a voice check can say that. Silence never comes. A
+//! second of sound goes to the wrong person about one time in four, and a colleague at the next
+//! desk is now and then as loud as the user. So no sign decides anything here by itself. The one
+//! who asked (the owner) is at any moment in one of four states: not begun, speaking, pausing or
+//! done. `Floor` keeps how likely each is, and a sign only moves that belief, by as much as it is
+//! likelier when the owner speaks than when they don't:
+//!
+//! * **Level.** The owner sits closest. Speech near their own level is likely theirs, speech 7 dB
+//!   under it says nothing, less is someone further off.
+//! * **Voice.** Whether half a second sounds more like the owner than like anyone else heard here.
+//! * **Rises and falls.** People start and stop at once: where the sound neither rises nor falls,
+//!   nobody took over. This is what separates a colleague who begins as the owner ends.
+//! * **Words.** Once Whisper has read them: "and" promises more, a whole command doesn't.
+//!
+//! Every 100 ms the whole recording is weighed again, forwards for what is true now and backwards
+//! for what was true then. The owner's level and voice are taken from what is believed to be
+//! theirs, so a request gets clearer as it goes on, and an early mistake is put right later.
+//!
+//! In doubt it ends: however much talk goes on, `Done` comes at most `LIMIT` after the last moment
+//! that was surely the owner's.
+//!
+//! The numbers were fitted on simulated rooms with real and synthetic voices. Pitch, and how
+//! voiced a moment is, were tried and told nothing the level and the voice didn't. The voice model
+//! comes in as a function and may be missing; the rest is plain arithmetic on levels.
+
+use std::ops::Range;
+
+use super::owner::{likeness, Owner, Print, NOT_THEM, THEM};
+use super::turn;
+use crate::audio::WHISPER_RATE;
+use crate::focus;
+use crate::voices::normalized;
+
+const RATE: usize = WHISPER_RATE as usize;
+/// The belief moves by moments of 100 ms. Times below are counted in them.
+const MOMENT: usize = RATE / 10;
+
+// Signs, in nats: ln of how much likelier one is when the owner speaks than when they don't.
+
+/// How much a decibel of level says, where it says nothing (dB from the owner's level), and the
+/// most it may say: a colleague can lean over, the owner can turn away.
+const LEVEL_PER_DB: f32 = 0.35;
+const LEVEL_EVEN_DB: f32 = -7.0;
+const LEVEL_MOST: f32 = 2.0;
+/// The same for the voice, per point of likeness to the owner over likeness to anyone else. It
+/// says more the more of the owner was heard: half of it with 0.6 s, `VOICE_NEW` with nothing.
+const VOICE_PER_POINT: f32 = 6.0;
+const VOICE_HALF_S: f32 = 0.6;
+const VOICE_NEW: f32 = 2.5;
+const VOICE_EVEN: f32 = -0.05;
+const VOICE_MOST: f32 = 3.0;
+/// Moments in a row say much the same thing. This is what one of them adds to its neighbours.
+const NEWS: f32 = 0.17;
+/// How much likelier a fall of so many dB is where the owner stops than while they go on, and a
+/// rise where they start than while others talk.
+const FALL: &[(f32, f32)] = &[(0.0, -1.7), (4.5, -0.7), (7.5, 0.0), (10.5, 0.8), (14.0, 1.8), (18.0, 2.8)];
+const RISE: &[(f32, f32)] = &[(-3.0, -3.5), (1.5, -2.0), (4.5, -0.8), (7.5, 1.0), (11.0, 1.5), (14.0, 2.4), (20.0, 4.0)];
+/// A rise or fall from here on is a seam: what is on its other side may be someone else.
+const SEAM_DB: f32 = 7.5;
+/// The words' odds that this was all: none if they ask for a wait of 1.6 s. With these numbers a
+/// silence is believed to be the end just when `turn::wait_after` says so.
+const WORDS_PER_S: f32 = 1.7;
+const WORDS_EVEN_S: f32 = 1.63;
+/// The wait after words that say nothing either way.
+const USUAL_WAIT_S: f32 = 1.4;
+/// Words that promise more, beyond those `turn.rs` knows. They belong there.
+const HANGING: &[&str] = &[
+    "saying", "says", "called", "named", "titled", "can", "could", "would", "will", "should", "you", "i", "we", "they", "he", "she", "are",
+    "was", "were", "be", "by", "into", "as", "when", "where", "what", "which", "who", "how", "than", "not", "just", "please", "your", "his",
+    "their", "our", "its", "every", "until", "before", "after", "while",
+];
+
+// How often things happen, per moment, before any sign.
+
+/// The owner pauses, or stops for good, while speaking; goes on after a pause; comes back when done.
+const PAUSES: f32 = 0.030;
+const STOPS: f32 = 0.025;
+const GOES_ON: f32 = 0.17;
+const COMES_BACK: f32 = 0.003;
+
+// When it acts.
+
+/// Believed done from here on.
+const SURELY_DONE: f32 = 0.93;
+/// The longest wait after the last moment that was surely the owner's. Shorter once the words
+/// sound finished: what they ask for and `GRACE_S`.
+const LIMIT: usize = 22;
+const GRACE_S: f32 = 0.5;
+/// So long without a sure moment, and the words are read, whoever else is talking.
+const READ_AFTER: usize = 7;
+/// A last word more unsure than the rest counts up to so long after the last sure moment.
+const UNSURE_END: usize = 5;
+/// Nobody asked for anything after so long.
+const PATIENCE: usize = 80;
+const PATIENCE_FOLLOW_UP: usize = 60;
+
+// Looks at the voice: a second long, every half second, if half of it is sound.
+const LOOK: usize = 10;
+const LOOK_EVERY: usize = 5;
+const LOOK_SOUND: usize = 5;
+/// A look believed to be the owner's this surely joins their print, one this surely not joins the
+/// others'. More than `PLENTY_S` of the owner makes the print no better.
+const THEIRS: f32 = 0.7;
+const OTHERS: f32 = 0.1;
+const PLENTY_S: f32 = 6.0;
+/// What the likeness to somebody never heard is taken for, and to an owner never heard.
+const STRANGER: f32 = 0.3;
+const UNKNOWN: f32 = 0.57;
+
+/// How the listening began.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opened {
+    Wake,
+    Key,
+    FollowUp,
+    CutIn,
+}
+
+pub struct Start<'a> {
+    pub opened: Opened,
+    /// 16 kHz sound of the room before the request (for `Wake`: up to where the wake phrase begins).
+    pub before: &'a [f32],
+    /// The wake phrase itself (`Wake`), or what the user said over whisp's voice (`CutIn`). Else empty.
+    pub wake: &'a [f32],
+    /// Prints learnt on earlier days. Often none. Sometimes they are not the user's.
+    pub prints: &'a [Print],
+    /// The owner so far: a follow-up or cut-in belongs to the owner of the request before it.
+    pub owner: Option<Owner>,
+}
+
+/// The voice model: an embedding of this sound, None if too short or no model on this Mac.
+pub type Voice<'v> = &'v mut dyn FnMut(&[f32]) -> Option<Vec<f32>>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Now {
+    /// Not a word from the owner yet.
+    Waiting,
+    Talking,
+    /// Probably finished: read the words now, and go on listening.
+    Read,
+    /// Act on it.
+    Done,
+    /// Give up: nobody asked for anything.
+    Nobody,
+}
+
+/// How likely each state of the owner is: not begun, speaking, pausing, done.
+type Belief = [f32; 4];
+const SPEAKING: usize = 1;
+
+/// How loud the room was before the request.
+struct Room {
+    /// Its quiet moments, and its loud ones, in dB.
+    quiet: f32,
+    loud: f32,
+    /// The share of time someone was talking, and how often a second someone began.
+    busy: f32,
+    starts: f32,
+}
+
+/// One look at the voice.
+struct Look {
+    at: Range<usize>,
+    speech_s: f32,
+    voice: Vec<f32>,
+    /// Likeness to the owner over likeness to anyone else.
+    contrast: f32,
+}
+
+/// What Whisper read: up to which moment, and how long a wait its words ask for.
+struct Reading {
+    at: usize,
+    wait_s: f32,
+}
+
+pub struct Floor {
+    opened: Opened,
+    room: Room,
+    /// The levels of the wake phrase.
+    wake: Vec<f32>,
+    /// The owner's voice before a word of this request, prints from earlier days that may be
+    /// theirs, and the voices heard before.
+    sample: Option<Print>,
+    taught: Vec<Print>,
+    voices: Vec<Print>,
+    sound: Vec<f32>,
+    /// Per moment: its level, how far it rises over the last three (dB, negative is a fall), what
+    /// the signs say, and how likely the owner was speaking.
+    levels: Vec<f32>,
+    rises: Vec<f32>,
+    signs: Vec<f32>,
+    speaking: Vec<f32>,
+    looks: Vec<Look>,
+    own_level: f32,
+    owner: Owner,
+    reading: Option<Reading>,
+    belief: Belief,
+    /// Up to here the recording was surely the owner's.
+    sure: usize,
+    usual_wait_s: f32,
+}
+
+impl Floor {
+    pub fn new(start: Start, voice: Voice) -> Self {
+        let before = levels(start.before, 0);
+        let wake = levels(start.wake, 0);
+        let room = Room::of(&before);
+        let (mut sample, mut taught, mut voices) = (None, start.prints.to_vec(), vec![]);
+        if let Some(owner) = start.owner {
+            // The room before a follow-up holds the owner's own request, so no voices are taken from it.
+            let mut them = owner.them.into_iter();
+            sample = them.next();
+            taught.extend(them);
+            voices = owner.room;
+        } else {
+            const WINDOW: usize = 15;
+            for at in (0..(before.len() + 1).saturating_sub(WINDOW)).step_by(WINDOW) {
+                let window = &before[at..at + WINDOW];
+                if window.iter().filter(|&&l| l > room.quiet + 8.0).count() > WINDOW / 2 {
+                    let end = ((at + WINDOW) * MOMENT).min(start.before.len());
+                    if let Some(v) = voice(&start.before[at * MOMENT..end]) {
+                        meet(&mut voices, &v, speech_s(window));
+                    }
+                }
+            }
+        }
+        if sample.is_none() && start.wake.len() > RATE * 3 / 10 {
+            sample = voice(start.wake).map(|v| Print { voice: normalized(&v), speech_s: speech_s(&wake) });
+        }
+        // Prints from earlier days are not always the user's: whoever asks now decides.
+        if let Some(s) = &sample {
+            taught.retain(|p| likeness(&s.voice, s.speech_s, p) >= NOT_THEM);
+        }
+        let (opened, belief) = (start.opened, [1.0, 0.0, 0.0, 0.0]);
+        let (sound, levels, rises, signs, speaking, looks) = (vec![], vec![], vec![], vec![], vec![], vec![]);
+        let (own_level, owner, reading, sure) = (0.0, Owner::default(), None, 0);
+        let mut floor = Self {
+            opened, room, wake, sample, taught, voices, sound, levels, rises, signs, speaking, looks, own_level, owner, reading, belief,
+            sure, usual_wait_s: USUAL_WAIT_S,
+        };
+        floor.know();
+        floor.weigh();
+        floor.believe();
+        floor
+    }
+
+    /// The user's own setting for the wait after words that say nothing either way.
+    pub fn waiting(self, usual_wait_s: f32) -> Self {
+        Self { usual_wait_s, ..self }
+    }
+
+    /// The next 100 ms of the recording (1,600 samples; the last piece may be shorter).
+    pub fn hear(&mut self, piece: &[f32], voice: Voice) {
+        for moment in piece.chunks(MOMENT) {
+            let from = self.sound.len();
+            self.sound.extend_from_slice(moment);
+            self.levels.extend(levels(&self.sound, from));
+            let n = self.levels.len();
+            let at = n.saturating_sub(LOOK)..n;
+            if n % LOOK_EVERY == 0 && n >= LOOK && at.clone().filter(|&i| !self.is_quiet(i)).count() >= LOOK_SOUND {
+                if let Some(v) = voice(&self.sound[at.start * MOMENT..]) {
+                    let speech_s = speech_s(&self.levels[at.clone()]);
+                    self.looks.push(Look { at, speech_s, voice: normalized(&v), contrast: 0.0 });
+                    self.know();
+                }
+            }
+        }
+        self.weigh();
+        self.believe();
+    }
+
+    /// Whisper has read `yours()` as it was when the recording was `upto` samples long.
+    pub fn words(&mut self, upto: usize, text: &str) {
+        let lower = text.to_lowercase();
+        let last = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').rfind(|w| !w.is_empty());
+        let hangs = last.is_some_and(|w| HANGING.contains(&w));
+        let wait_s = turn::wait_after(if hangs { "and" } else { text }, self.usual_wait_s);
+        // The last syllable may still have been fading when Whisper began.
+        self.reading = Some(Reading { at: upto / MOMENT + 2, wait_s });
+        self.believe();
+    }
+
+    pub fn now(&self) -> Now {
+        let [waiting, speaking, _, done] = self.belief;
+        let (heard, end) = (self.levels.len(), self.end());
+        if waiting > 0.5 || end == 0 {
+            let patience = if self.opened == Opened::FollowUp { PATIENCE_FOLLOW_UP } else { PATIENCE };
+            return if heard > patience { Now::Nobody } else { Now::Waiting };
+        }
+        let read = self.reading.as_ref().filter(|r| r.at + 1 >= end);
+        let limit = read.map_or(LIMIT, |r| (((r.wait_s + GRACE_S) * 10.0).round() as usize).min(LIMIT));
+        let unsure = heard - self.sure.min(heard);
+        if done > SURELY_DONE || unsure > limit {
+            Now::Done
+        } else if read.is_some() || (speaking > 0.5 && unsure < READ_AFTER) {
+            Now::Talking
+        } else {
+            Now::Read
+        }
+    }
+
+    /// The stretches of the recording (after the wake phrase) that are the owner's words, for Whisper.
+    pub fn yours(&self) -> Vec<Range<usize>> {
+        const GAP: usize = 5;
+        const FADE: usize = 3;
+        const LEAD: usize = 1;
+        const TAIL: usize = 1;
+        let mut out: Vec<Range<usize>> = vec![];
+        for i in (0..self.end()).filter(|&i| self.speaking[i] >= 0.5) {
+            match out.last_mut() {
+                Some(r) if i <= r.end + GAP => r.end = i + 1,
+                _ => out.push(i..i + 1),
+            }
+        }
+        // The last syllable fades: soft sound right after stays theirs, unless somebody begins.
+        let fades = |i: usize| {
+            let level = self.levels[i];
+            level > self.room.quiet + 4.0 && level < self.own_level - 10.0 && self.rises[i] < 4.0 && self.signs[i] > -0.4
+        };
+        let whole = |r: Range<usize>| {
+            let faded = (r.end..self.levels.len().min(r.end + FADE)).take_while(|&i| fades(i)).count();
+            let end = r.end + faded;
+            r.start.saturating_sub(LEAD) * MOMENT..((end + TAIL) * MOMENT).min(self.sound.len())
+        };
+        out.into_iter().map(whole).collect()
+    }
+
+    /// The owner as known at the end, kept for the task and the follow-up.
+    pub fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    /// Someone else is talking so much that the app should say "Others are talking, press the key to send".
+    pub fn crowded(&self) -> bool {
+        const LATELY: usize = 30;
+        let n = self.levels.len();
+        n >= LATELY && (n - LATELY..n).filter(|&i| !self.is_quiet(i) && self.speaking[i] < 0.2).count() > LATELY * 3 / 5
+    }
+
+    fn is_quiet(&self, i: usize) -> bool {
+        self.levels[i] < self.room.quiet + 6.0 && self.levels[i] < self.own_level - 14.0
+    }
+
+    /// Where the owner's words end, as far as is known.
+    fn end(&self) -> usize {
+        let to = (self.sure + UNSURE_END).min(self.speaking.len());
+        self.speaking[..to].iter().rposition(|&s| s >= 0.5).map_or(0, |i| i + 1)
+    }
+
+    /// Learns the owner's voice and the others' from the looks that are surely one or the other,
+    /// and compares every look with both.
+    fn know(&mut self) {
+        let mut own = Blend::default();
+        if let Some(s) = &self.sample {
+            own.add(&s.voice, s.speech_s);
+        }
+        let mut others = self.voices.clone();
+        // What each look brought to the owner's print, in seconds, and whether it joined the others'.
+        let mut brought = vec![0.0; self.looks.len()];
+        let mut joined = vec![false; self.looks.len()];
+        for (k, look) in self.looks.iter().enumerate() {
+            let theirs = self.belongs(look);
+            if theirs >= THEIRS && brought.iter().sum::<f32>() < PLENTY_S {
+                // Looks overlap by half.
+                brought[k] = look.speech_s * LOOK_EVERY as f32 / LOOK as f32;
+                own.add(&look.voice, brought[k]);
+            } else if theirs <= OTHERS && look.at.start >= 3 && k % 2 == 0 {
+                meet(&mut others, &look.voice, look.speech_s);
+                joined[k] = true;
+            }
+        }
+        for k in 0..self.looks.len() {
+            let look = &self.looks[k];
+            // A look in the print, or one that overlaps it, would only prove itself.
+            let mut rest = own.clone();
+            for (other, &s) in self.looks.iter().zip(&brought) {
+                if s > 0.0 && other.at.start < look.at.end && look.at.start < other.at.end {
+                    rest.add(&other.voice, -s);
+                }
+            }
+            let like = |prints: &[Print]| prints.iter().map(|p| likeness(&look.voice, look.speech_s, p)).max_by(f32::total_cmp);
+            let known = rest.print();
+            let unknown = if known.is_some() { f32::MIN } else { UNKNOWN };
+            let mine = like(known.as_slice()).into_iter().chain(like(&self.taught)).fold(unknown, f32::max);
+            let theirs = like(if joined[k] { &self.voices } else { &others }).unwrap_or(0.0).max(STRANGER);
+            self.looks[k].contrast = (mine.min(1.5) - theirs).clamp(-1.0, 1.0);
+        }
+        self.owner = Owner { them: own.print().into_iter().chain(self.taught.iter().cloned()).collect(), room: others };
+    }
+
+    /// How surely this look is the owner's: what is believed of its louder moments, which carry the voice.
+    fn belongs(&self, look: &Look) -> f32 {
+        // Looked at before anything was believed of it: nobody's yet.
+        let Some(speaking) = self.speaking.get(look.at.clone()) else { return 0.5 };
+        let levels = &self.levels[look.at.clone()];
+        let top = levels.iter().copied().fold(f32::MIN, f32::max);
+        let loud: Vec<f32> = levels.iter().zip(speaking).filter(|(l, _)| **l > top - 14.0).map(|(_, s)| *s).collect();
+        loud.iter().sum::<f32>() / loud.len().max(1) as f32
+    }
+
+    /// What the signs say of each moment.
+    fn weigh(&mut self) {
+        let n = self.levels.len();
+        self.own_level = self.level_of_owner();
+        let top = |r: Range<usize>| self.levels[r].iter().copied().fold(self.room.quiet + 3.0, f32::max);
+        self.rises = (0..n).map(|i| if i == 0 { 0.0 } else { top(i..(i + 2).min(n)) - top(i.saturating_sub(3)..i) }).collect();
+
+        // Speech is quiet in 13 moments of 100. The quieter the room, the less a quiet one says that
+        // the owner paused; the closer they are to the room's noise, the less it says at all.
+        let clear = ((self.own_level - self.room.quiet) / 30.0).clamp(0.3, 1.0);
+        let quiet = (0.5 * (0.13 / (1.0 - self.room.busy)).ln()).clamp(-1.0, -0.4) * clear;
+        let heard = self.owner.them.first().map(|p| p.speech_s);
+        let per_point = heard.map_or(VOICE_NEW, |s| VOICE_PER_POINT * s / (s + VOICE_HALF_S));
+        self.signs = (0..n)
+            .map(|i| {
+                if self.is_quiet(i) {
+                    return quiet;
+                }
+                let level = LEVEL_PER_DB * (self.loudest_near(i) - self.own_level - LEVEL_EVEN_DB);
+                let looks: Vec<f32> = self.looks.iter().filter(|l| l.at.contains(&i)).map(|l| l.contrast).collect();
+                let voice = if looks.is_empty() { 0.0 } else { per_point * (looks.iter().sum::<f32>() / looks.len() as f32 - VOICE_EVEN) };
+                NEWS * (level.clamp(-LEVEL_MOST, LEVEL_MOST) + voice.clamp(-VOICE_MOST, VOICE_MOST))
+            })
+            .collect();
+    }
+
+    /// The level of the owner's louder syllables, from the wake phrase and all that is surely theirs since.
+    fn level_of_owner(&self) -> f32 {
+        let surely = self.levels.iter().zip(&self.speaking).filter(|(_, s)| **s >= 0.8).map(|(l, _)| *l);
+        let own: Vec<f32> = self.wake.iter().copied().chain(surely).filter(|&l| l > self.room.quiet + 6.0).collect();
+        // Before a word of theirs: closer than anyone in the room. Worth half a second of speech.
+        let guess = (self.room.loud + 6.0).max(self.room.quiet + 14.0);
+        let guesses = if self.wake.is_empty() || own.is_empty() { 5.0 } else { 0.0 };
+        let measured = if own.is_empty() { 0.0 } else { focus::percentile(&own, 0.85) };
+        (guess * guesses + measured * own.len() as f32) / (guesses + own.len() as f32)
+    }
+
+    /// The loudest moment within 300 ms, on this side of any seam: speech is loud a few times a
+    /// second, not all the time.
+    fn loudest_near(&self, i: usize) -> f32 {
+        const NEAR: usize = 3;
+        let mut top = self.levels[i];
+        for j in (i.saturating_sub(NEAR)..i).rev() {
+            if self.rises[j + 1] < -SEAM_DB {
+                break;
+            }
+            top = top.max(self.levels[j]);
+            if self.rises[j] > SEAM_DB {
+                break;
+            }
+        }
+        for j in i + 1..(i + NEAR + 1).min(self.levels.len()) {
+            if self.rises[j].abs() > SEAM_DB {
+                break;
+            }
+            top = top.max(self.levels[j]);
+        }
+        top
+    }
+
+    /// Weighs the whole recording: forwards for what is true now, and back again for what was
+    /// true at every moment, knowing what came after.
+    fn believe(&mut self) {
+        let n = self.levels.len();
+        let mut belief: Belief = match self.opened {
+            Opened::Wake => [0.85, 0.15, 0.0, 0.0],
+            Opened::Key => [0.9, 0.1, 0.0, 0.0],
+            Opened::FollowUp => [1.0, 0.0, 0.0, 0.0],
+            Opened::CutIn => [0.0, 0.7, 0.15, 0.15],
+        };
+        let weights: Vec<Belief> = (0..n).map(|i| self.weight(i)).collect();
+        let steps: Vec<[Belief; 4]> = (0..n).map(|i| self.step(i)).collect();
+        let mut ahead = Vec::with_capacity(n);
+        for (step, weight) in steps.iter().zip(&weights) {
+            let next: Belief = std::array::from_fn(|to| (0..4).map(|from| belief[from] * step[from][to]).sum::<f32>() * weight[to]);
+            let all: f32 = next.iter().sum();
+            belief = next.map(|b| b / all);
+            ahead.push(belief);
+        }
+        self.belief = belief;
+
+        self.speaking = vec![0.0; n];
+        let mut behind: Belief = [1.0; 4];
+        for i in (0..n).rev() {
+            let both: Belief = std::array::from_fn(|k| ahead[i][k] * behind[k]);
+            self.speaking[i] = both[SPEAKING] / both.iter().sum::<f32>();
+            let earlier: Belief = std::array::from_fn(|from| (0..4).map(|to| steps[i][from][to] * weights[i][to] * behind[to]).sum());
+            let top = earlier.iter().copied().fold(1e-20, f32::max);
+            behind = earlier.map(|b| b / top);
+        }
+        self.sure = self.last_sure();
+    }
+
+    /// How much likelier each state makes what was heard at this moment.
+    fn weight(&self, i: usize) -> Belief {
+        // The words were read once, so they count once: where Whisper stopped reading.
+        let words = match &self.reading {
+            Some(r) if r.at.min(self.levels.len() - 1) == i => WORDS_PER_S * (WORDS_EVEN_S - r.wait_s),
+            _ => 0.0,
+        };
+        [1.0, self.signs[i].exp(), 1.0, words.exp()]
+    }
+
+    /// How likely each state leads to each other at this moment, `[from][to]`.
+    fn step(&self, i: usize) -> [Belief; 4] {
+        if i == 0 {
+            return [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        }
+        // Where people keep starting to talk, a rise says less.
+        let most = (0.8 / (self.room.starts * 0.3 + 0.01)).ln();
+        let begins = curve(RISE, self.rises[i]).min(most).exp();
+        let ends = curve(FALL, -self.rises[i]).exp();
+        // A follow-up may never come; a wake phrase or a key press is followed by a request.
+        let start = if self.opened == Opened::FollowUp { 0.05 } else { 0.07 };
+        let goes_on = 1.0 - PAUSES - STOPS;
+        // What rings on from the wake phrase is not a request yet.
+        let (back, pauses, stops) =
+            if self.opened == Opened::Wake && i < 4 { (PAUSES + STOPS, 0.0, 0.0) } else { (0.0, PAUSES, STOPS) };
+        [
+            [1.0 - start, start * begins, 0.0, 0.0],
+            [back * ends, goes_on, pauses * ends, stops * ends],
+            [0.0, GOES_ON * begins, 1.0 - GOES_ON, 0.0],
+            [0.0, COMES_BACK * begins, 0.0, 1.0 - COMES_BACK],
+        ]
+    }
+
+    /// The last moment that was surely the owner's: believed so, by signs about as strong as at
+    /// the start of their request. A colleague taken for the owner is seldom as clear.
+    fn last_sure(&self) -> usize {
+        let strength = |i: usize| {
+            let half_second = &self.signs[i.saturating_sub(4)..=i];
+            half_second.iter().sum::<f32>() / half_second.len() as f32
+        };
+        let mut first: Vec<f32> = (0..self.speaking.len()).filter(|&i| self.speaking[i] >= 0.9).map(strength).take(20).collect();
+        first.sort_by(f32::total_cmp);
+        let bar = (0.6 * first.get(first.len() / 2).copied().unwrap_or(0.0)).max(0.05);
+        let last = |bar: f32| self.speaking.iter().enumerate().rposition(|(i, &s)| s >= 0.5 && strength(i) >= bar);
+        last(bar).or_else(|| last(f32::MIN)).map_or(0, |i| i + 1)
+    }
+}
+
+impl Room {
+    fn of(before: &[f32]) -> Self {
+        let level = |share: f32, unknown: f32| if before.is_empty() { unknown } else { focus::percentile(before, share) };
+        let (quiet, loud) = (level(0.1, -60.0), level(0.9, -45.0));
+        let talk = before.iter().filter(|&&l| l > quiet + 6.0).count() as f32;
+        let earlier = |i: usize| before[i - 3..i].iter().copied().fold(quiet + 3.0, f32::max);
+        let begun = (3..before.len()).filter(|&i| before[i] > quiet + 6.0 && before[i] > earlier(i) + SEAM_DB).count() as f32;
+        let n = before.len() as f32;
+        Self { quiet, loud, busy: (talk + 1.0) / (n + 4.0), starts: begun / (n / 10.0 + 2.0) }
+    }
+}
+
+/// A print in the making: voices added up by how long each was heard.
+#[derive(Clone, Default)]
+struct Blend {
+    sum: Vec<f32>,
+    speech_s: f32,
+}
+
+impl Blend {
+    fn add(&mut self, voice: &[f32], speech_s: f32) {
+        self.sum.resize(voice.len(), 0.0);
+        self.sum.iter_mut().zip(voice).for_each(|(s, v)| *s += v * speech_s);
+        self.speech_s += speech_s;
+    }
+
+    /// None when too little was heard to compare with.
+    fn print(&self) -> Option<Print> {
+        (self.speech_s > 0.2).then(|| Print { voice: normalized(&self.sum), speech_s: self.speech_s })
+    }
+}
+
+/// Adds a voice to those heard: to the one it is, or as somebody new.
+fn meet(voices: &mut Vec<Print>, voice: &[f32], speech_s: f32) {
+    let known = voices.iter_mut().map(|p| (likeness(voice, speech_s, p), p)).max_by(|a, b| a.0.total_cmp(&b.0));
+    match known {
+        Some((alike, print)) if alike >= THEM => {
+            let mut blend = Blend::default();
+            blend.add(&normalized(&print.voice), print.speech_s);
+            blend.add(&normalized(voice), speech_s);
+            *print = Print { voice: normalized(&blend.sum), speech_s: blend.speech_s.min(30.0) };
+        }
+        _ => voices.push(Print { voice: normalized(voice), speech_s }),
+    }
+}
+
+/// The level of each moment of `sound` from `from` on, in dB, without the rumble below voices.
+fn levels(sound: &[f32], from: usize) -> Vec<f32> {
+    // The filter needs a moment of sound to settle.
+    let lead = from.min(640);
+    let clean = focus::high_passed(&sound[from - lead..]);
+    let level = |m: &[f32]| 10.0 * (m.iter().map(|s| s * s).sum::<f32>() / m.len() as f32).max(1e-10).log10();
+    clean[lead.min(clean.len())..].chunks(MOMENT).map(level).collect()
+}
+
+/// Seconds of speech in these moments: those within 14 dB of the loudest.
+fn speech_s(levels: &[f32]) -> f32 {
+    let top = levels.iter().copied().fold(f32::MIN, f32::max);
+    levels.iter().filter(|&&l| l > top - 14.0).count() as f32 / 10.0
+}
+
+/// A line through these points, flat beyond its ends.
+fn curve(points: &[(f32, f32)], x: f32) -> f32 {
+    let after = points.partition_point(|p| p.0 < x);
+    if after == 0 || after == points.len() {
+        return points[after.min(points.len() - 1)].1;
+    }
+    let ((x0, y0), (x1, y1)) = (points[after - 1], points[after]);
+    y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// People here are tones: the pretend voice model hears who is who by the pitch.
+    const OWNER: f32 = 300.0;
+    const ANA: f32 = 500.0;
+    const BEN: f32 = 700.0;
+
+    /// Talk as levels go: four syllables a second, dips between them, over a little noise.
+    fn talk(sound: &mut [f32], who: f32, db: f32, from_s: f32, to_s: f32) {
+        let loud = 10f32.powf(db / 20.0) * 1.4;
+        for i in (from_s * RATE as f32) as usize..((to_s * RATE as f32) as usize).min(sound.len()) {
+            let t = i as f32 / RATE as f32;
+            let syllable = 0.25 + 0.75 * (std::f32::consts::PI * 4.0 * (t - from_s)).sin().abs();
+            sound[i] += loud * syllable * (std::f32::consts::TAU * who * t).sin();
+        }
+    }
+
+    fn room(seconds: f32) -> Vec<f32> {
+        let mut seed = 7u32;
+        (0..(seconds * RATE as f32) as usize)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1 << 24) as f32 * 0.002 - 0.001
+            })
+            .collect()
+    }
+
+    fn model(sound: &[f32]) -> Option<Vec<f32>> {
+        let much = |who: f32| {
+            let (mut a, mut b) = (0.0f32, 0.0f32);
+            for (i, s) in sound.iter().enumerate() {
+                let turn = std::f32::consts::TAU * who * i as f32 / RATE as f32;
+                (a, b) = (a + s * turn.sin(), b + s * turn.cos());
+            }
+            a.hypot(b)
+        };
+        Some(vec![much(OWNER), much(ANA), much(BEN)])
+    }
+
+    fn no_model(_: &[f32]) -> Option<Vec<f32>> {
+        None
+    }
+
+    struct Played {
+        /// When it said `Done` or `Nobody`, and which.
+        ended: Option<(f32, Now)>,
+        floor: Floor,
+    }
+
+    /// Plays a recording as whisp would, reading `text(when)` in 600 ms each time it is asked to.
+    fn play(start: Start, sound: &[f32], text: impl Fn(f32) -> &'static str, model: fn(&[f32]) -> Option<Vec<f32>>) -> Played {
+        let mut voice = model;
+        let mut floor = Floor::new(start, &mut voice);
+        let mut reading: Option<usize> = None;
+        for (i, piece) in sound.chunks(MOMENT).enumerate() {
+            floor.hear(piece, &mut voice);
+            if let Some(upto) = reading.filter(|upto| (i + 1) * MOMENT >= upto + RATE * 6 / 10) {
+                floor.words(upto, text(upto as f32 / RATE as f32));
+                reading = None;
+            }
+            match floor.now() {
+                Now::Read if reading.is_none() => reading = Some((i + 1) * MOMENT),
+                now @ (Now::Done | Now::Nobody) => return Played { ended: Some(((i + 1) as f32 / 10.0, now)), floor },
+                _ => {}
+            }
+        }
+        Played { ended: None, floor }
+    }
+
+    fn done_at(p: &Played) -> f32 {
+        match p.ended {
+            Some((s, Now::Done)) => s,
+            other => panic!("not done: {other:?}"),
+        }
+    }
+
+    /// Seconds of this stretch that went to Whisper.
+    fn kept(p: &Played, from_s: f32, to_s: f32) -> f32 {
+        let (a, b) = ((from_s * RATE as f32) as usize, (to_s * RATE as f32) as usize);
+        p.floor.yours().iter().map(|r| r.end.min(b).saturating_sub(r.start.max(a))).sum::<usize>() as f32 / RATE as f32
+    }
+
+    /// Ten seconds of Ana and Ben talking, 12 dB under the owner, then the owner's wake phrase.
+    fn office() -> (Vec<f32>, Vec<f32>) {
+        let (mut before, mut wake) = (room(10.0), room(0.7));
+        talk(&mut before, ANA, -42.0, 1.0, 4.0);
+        talk(&mut before, BEN, -42.0, 5.0, 8.5);
+        talk(&mut wake, OWNER, -30.0, 0.0, 0.7);
+        (before, wake)
+    }
+
+    fn woken<'a>(before: &'a [f32], wake: &'a [f32]) -> Start<'a> {
+        Start { opened: Opened::Wake, before, wake, prints: &[], owner: None }
+    }
+
+    #[test]
+    fn one_word_in_a_quiet_room_is_done_at_once() {
+        let (before, mut wake, mut sound) = (room(10.0), room(0.7), room(6.0));
+        talk(&mut wake, OWNER, -30.0, 0.0, 0.7);
+        talk(&mut sound, OWNER, -30.0, 0.8, 1.2);
+        let p = play(woken(&before, &wake), &sound, |_| "next tab", model);
+        assert!((1.6..2.4).contains(&done_at(&p)), "{:?}", p.ended);
+        assert!(kept(&p, 0.8, 1.2) > 0.38, "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn a_request_in_one_breath_with_the_wake_phrase_keeps_its_first_word() {
+        let (before, wake) = office();
+        let mut sound = room(6.0);
+        talk(&mut sound, OWNER, -30.0, 0.0, 1.5);
+        let p = play(woken(&before, &wake), &sound, |_| "what is on my calendar", model);
+        assert!(done_at(&p) < 3.2, "{:?}", p.ended);
+        assert!(kept(&p, 0.0, 1.5) > 1.4, "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn a_colleague_talking_into_a_thinking_pause_neither_ends_the_request_nor_joins_it() {
+        let (before, wake) = office();
+        let mut sound = room(10.0);
+        talk(&mut sound, OWNER, -30.0, 0.3, 2.0);
+        talk(&mut sound, ANA, -42.0, 2.1, 3.4);
+        talk(&mut sound, OWNER, -30.0, 3.5, 5.0);
+        let text = |s: f32| if s < 4.0 { "send Asha a note saying" } else { "send Asha a note saying I am late" };
+        let p = play(woken(&before, &wake), &sound, text, model);
+        assert!((5.3..7.0).contains(&done_at(&p)), "{:?}", p.ended);
+        assert!(kept(&p, 0.3, 2.0) > 1.6 && kept(&p, 3.5, 5.0) > 1.4, "{:?}", p.floor.yours());
+        assert!(kept(&p, 2.3, 3.3) < 0.5, "{:?}", p.floor.yours());
+    }
+
+    /// Ana starts the instant the owner stops, and never stops.
+    fn talked_over(model: fn(&[f32]) -> Option<Vec<f32>>) -> Played {
+        let (before, wake) = office();
+        let mut sound = room(12.0);
+        talk(&mut sound, OWNER, -30.0, 0.3, 2.5);
+        talk(&mut sound, ANA, -40.0, 2.5, 12.0);
+        play(woken(&before, &wake), &sound, |_| "what is on my calendar tomorrow", model)
+    }
+
+    #[test]
+    fn talk_that_never_stops_doesnt_keep_it_waiting() {
+        for model in [model, no_model as fn(&[f32]) -> _] {
+            let p = talked_over(model);
+            assert!(done_at(&p) < 4.7, "{:?}", p.ended);
+            assert!(kept(&p, 0.3, 2.5) > 2.1 && kept(&p, 3.3, 12.0) == 0.0, "{:?}", p.floor.yours());
+        }
+    }
+
+    #[test]
+    fn it_says_when_others_talk_so_much_that_a_key_is_quicker() {
+        let mut p = talked_over(model);
+        assert!(!p.floor.crowded());
+        let mut more = room(4.0);
+        talk(&mut more, ANA, -40.0, 0.0, 4.0);
+        more.chunks(MOMENT).for_each(|piece| p.floor.hear(piece, &mut |s| model(s)));
+        assert!(p.floor.crowded());
+    }
+
+    #[test]
+    fn a_wake_phrase_with_a_colleague_talking_over_it_is_still_the_owners() {
+        let (before, mut wake) = office();
+        talk(&mut wake, ANA, -34.0, 0.0, 0.7);
+        let mut sound = room(10.0);
+        talk(&mut sound, OWNER, -30.0, 0.3, 2.5);
+        talk(&mut sound, ANA, -40.0, 2.6, 10.0);
+        let p = play(woken(&before, &wake), &sound, |_| "what is on my calendar tomorrow", model);
+        assert!(done_at(&p) < 4.7, "{:?}", p.ended);
+        assert!(kept(&p, 0.3, 2.5) > 2.1, "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn a_whisper_after_a_key_press_is_heard_without_a_voice_model() {
+        let (before, mut sound) = (room(10.0), room(8.0));
+        talk(&mut sound, OWNER, -54.0, 0.8, 2.4);
+        let start = Start { opened: Opened::Key, before: &before, wake: &[], prints: &[], owner: None };
+        let p = play(start, &sound, |_| "remind me to call the bank", no_model);
+        assert!(done_at(&p) < 4.2, "{:?}", p.ended);
+        assert!(kept(&p, 0.8, 2.4) > 1.4, "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn nobody_asked_for_anything() {
+        let (before, wake) = office();
+        let mut sound = room(12.0);
+        talk(&mut sound, BEN, -42.0, 1.0, 5.0);
+        let p = play(woken(&before, &wake), &sound, |_| "see you tomorrow", model);
+        assert_eq!(p.ended.map(|e| e.1), Some(Now::Nobody), "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn a_follow_up_belongs_to_the_one_who_asked() {
+        let owner = talked_over(model).floor.owner().clone();
+        assert!(owner.them[0].speech_s > 1.0 && !owner.room.is_empty());
+        let (before, _) = office();
+        let follow = |who: f32, db: f32| {
+            let mut sound = room(9.0);
+            talk(&mut sound, who, db, 1.0, 2.5);
+            let start = Start { opened: Opened::FollowUp, before: &before, wake: &[], prints: &[], owner: Some(owner.clone()) };
+            play(start, &sound, |_| "and what about Friday", model).ended.map(|e| e.1)
+        };
+        assert_eq!(follow(OWNER, -30.0), Some(Now::Done));
+        assert_eq!(follow(ANA, -42.0), Some(Now::Nobody));
+    }
+
+    #[test]
+    fn somebody_elses_print_from_an_earlier_day_is_not_believed() {
+        let ana = [Print { voice: vec![0.0, 1.0, 0.0], speech_s: 30.0 }];
+        let (before, wake) = office();
+        let start = Start { prints: &ana, ..woken(&before, &wake) };
+        assert!(Floor::new(start, &mut |s| model(s)).taught.is_empty());
+    }
+}

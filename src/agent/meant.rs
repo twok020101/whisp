@@ -146,12 +146,6 @@ pub fn meant(text: &str, now: Now) -> Meant {
     }
 }
 
-/// Whether so little counts when it is said over whisp: a word it can act on, not a scrap of
-/// its own voice or of the room.
-pub fn cuts_in(text: &str) -> bool {
-    !matches!(said(text, false), Said::Nod | Said::Thanks | Said::Other)
-}
-
 /// What the user's words do. `called`: they used the key or the name.
 fn surely(said: Said, now: Now, called: bool) -> Meant {
     let busy = now.doing == Doing::Working;
@@ -1152,16 +1146,6 @@ mod tests {
         assert_eq!(answer("Hata do.", UNSURE, true, "delete ~/a.txt"), Answer::Yes);
         assert_eq!(answer("Don't delete it.", UNSURE, true, "delete ~/a.txt"), Answer::No);
         assert_eq!(answer("Install it.", UNSURE, true, "install or remove software: `brew uninstall jq`"), Answer::Unclear);
-    }
-
-    #[test]
-    fn a_scrap_counts_only_when_it_is_a_word_whisp_acts_on() {
-        for said in ["Stop.", "Wait", "ruko", "No.", "रुको।", "Got it"] {
-            assert!(cuts_in(said), "{said:?}");
-        }
-        for said in ["the", "Okay.", "Hmm", "you", "calendar"] {
-            assert!(!cuts_in(said), "{said:?}");
-        }
     }
 
     #[test]

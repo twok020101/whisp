@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::meant::{self, Doing, How, Meant, Now};
-use super::owner::{Is, Owner, Print};
+use super::owner::{Is, Owner};
 use crate::audio::{self, WHISPER_RATE};
 use crate::{focus, samples, whose};
 
@@ -50,9 +50,15 @@ struct Known {
     by: Option<(samples::How, String)>,
 }
 
+/// The voice model: what this sound's voice is like. None when it is too short or there is no
+/// model on this Mac.
+pub type VoiceModel = fn(&[f32]) -> Option<Vec<f32>>;
+
 /// What the session and its listeners tell each other.
-#[derive(Default)]
 pub struct Around {
+    pub voice: VoiceModel,
+    /// The room as it was before the last request (16 kHz), without whisp's own voice.
+    pub room: Mutex<Vec<f32>>,
     /// Whose request is being worked on.
     known: Mutex<Known>,
     /// The one who just asked for something, until it is clear that it was a request.
@@ -73,27 +79,26 @@ const FURTHER: f32 = 0.35;
 const NEAR: f32 = 0.5;
 
 impl Around {
-    /// Someone called whisp: `words` are the first ones they said (16 kHz), `prints` what is
-    /// known of the user's voice from before.
-    pub fn asks(&self, words: &[f32], prints: Vec<Print>, by: Option<(samples::How, String)>) {
-        let mut known = Known::default();
-        let words = opening(words);
-        if let Some(voice) = crate::myvoice::get().and_then(|m| m.voice(words)) {
-            known.owner.them.push(Print { voice, speech_s: speech_s(words) });
-            known.level = Some(loudness(words));
-            known.by = by;
-        }
-        known.owner.them.extend(prints);
-        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(known);
+    /// Someone asked for something, in these words (16 kHz, as loud as they were).
+    pub fn asks(&self, owner: Owner, words: &[f32], by: Option<(samples::How, String)>) {
+        *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = Some(Known { owner, level: Some(loudness(words)), by });
     }
 
-    /// What they went on to say after the name: more of their voice, if it is still them.
-    pub fn more(&self, words: &[f32]) {
-        let words = opening(words);
-        let Some(voice) = crate::myvoice::get().and_then(|m| m.voice(words)) else { return };
-        if let Some(known) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            known.owner.grow(&voice, speech_s(words));
+    /// They had only said the name, and went on.
+    pub fn goes_on(&self, owner: Owner) {
+        if let Some(asked) = self.asked.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            asked.owner = owner;
         }
+    }
+
+    /// Whose turn it is: the owner of the request before, or whoever `called` just now.
+    fn theirs(&self, called: bool) -> Known {
+        let asked = if called { self.asked.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
+        asked.unwrap_or_else(|| self.known.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    pub fn owner(&self, called: bool) -> Option<Owner> {
+        Some(self.theirs(called).owner).filter(|o| !o.them.is_empty())
     }
 
     /// The next words came without a call: whoever called last, for nothing, isn't their owner.
@@ -146,8 +151,19 @@ impl Around {
 
     /// Whether some sound (16 kHz) is the owner's voice. None when nobody's is known.
     pub fn look(&self, sound: &[f32]) -> Option<Look> {
-        let known = self.known.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        known.compare(crate::myvoice::get()?.voice(sound).as_deref(), sound)
+        self.look_at(sound, false)
+    }
+
+    /// `look`, for a recording: `called` when only the name was said before it.
+    pub fn look_at(&self, sound: &[f32], called: bool) -> Option<Look> {
+        self.theirs(called).compare((self.voice)(sound).as_deref(), sound)
+    }
+}
+
+impl Default for Around {
+    fn default() -> Self {
+        let voice = |sound: &[f32]| crate::myvoice::get()?.voice(sound);
+        Self { voice, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
     }
 }
 
@@ -167,14 +183,6 @@ impl Known {
         };
         Some(Look { is, like: self.owner.compare(voice, heard_s).0?, near })
     }
-}
-
-/// The first words of a request: from where they start speaking, three seconds at most.
-fn opening(words: &[f32]) -> &[f32] {
-    let levels = focus::levels_of(&focus::high_passed(words));
-    let bar = focus::percentile(&levels, 0.95) - 8.0;
-    let from = levels.windows(3).position(|w| w.iter().all(|l| *l >= bar)).unwrap_or(0) * focus::FRAME;
-    &words[from..(from + 3 * WHISPER_RATE as usize).min(words.len())]
 }
 
 /// How long somebody has been speaking in some sound that starts when they do. `owner.rs` expects
@@ -341,6 +349,7 @@ fn has_pitch(sound: &[f32]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::owner::Print;
     use super::*;
     use crate::whose::tests::talk;
 
