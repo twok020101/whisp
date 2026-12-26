@@ -297,14 +297,23 @@ call, when it finished and how much of the sound it took for yours.
 
 ## If you go on after a pause
 
-*Being built, not in this version yet.*
-
 When whisp sent your request at a pause and you go on speaking ("… and forward it to Asha"), it
-holds its next step and its voice for a moment. If the voice model says it is still you, it waits
-until you have finished and takes the whole request in place of the half. The window is 2.5
-seconds. Without the voice model it is off. Tried on the first version of the rule, on requests it was
-not tuned on, 9 of 24 people who went on got their whole request through, and cut requests fell from
-20 % to 11 %.
+holds its next step and its voice for a moment (`src/agent/after.rs`, `src/agent/goes_on.rs`). If the
+voice model says it is still you, it waits until you have finished and takes the whole request in place
+of the half. What the half has already opened stays open and isn't done twice. For a voice it can't tell
+it waits 1.5 seconds at most, and leaves the words out.
+
+The microphone stays open for 2.5 seconds after a request for this. The key, the name, Esc, a
+dictation, a call, a question on the card and whisp's own voice end it at once. With `confirm = "never"`,
+where nothing asks before a step, the first step waits until those seconds are over. It is off without the voice
+model, and when you tap the key with a Bluetooth headset as the microphone.
+
+What you say to a colleague in those seconds counts as going on, too. The model is told to ignore what
+is plainly for somebody else.
+
+In the simulated office, on requests it was not tuned on, 9 of 21 people who went on got their whole
+request through, and cut requests fell from 26 % to 19 %. No colleague's words were joined to a
+request.
 
 ## If this falls short
 
