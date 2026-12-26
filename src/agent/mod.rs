@@ -1582,7 +1582,7 @@ struct Request {
     /// It may have been said to somebody else: whose voice it was.
     doubt: Option<Is>,
     /// It goes on with this.
-    resumes: Option<Stopped>,
+    resumes: Option<Box<Stopped>>,
     /// Who called whisp for it. None: whoever asked before goes on.
     by: Option<Known>,
 }
@@ -2168,7 +2168,7 @@ impl Session {
         let whose = std::mem::take(&mut stopped.by);
         if stopped.asked.is_some() {
             let mut request = Request::new(kind, text.to_owned(), self.call.note(kind));
-            request.resumes = Some(stopped);
+            request.resumes = Some(Box::new(stopped));
             self.begin(Input::Heard(request));
         } else {
             self.begin(Input::Rest(stopped.unsaid));

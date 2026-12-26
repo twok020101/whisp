@@ -3,10 +3,10 @@
 //! the asker is one pitch, the colleague another. Whisper is a function that tells who is in the
 //! sound it is given and says their line.
 
-use super::ears::{tests::{in_a_room, speech, Outcome}, Ears, Guard};
+use super::ears::{tests::{in_a_room, speech, Outcome}, Ears, Guard, Whose};
 use super::listen::tests::{model, room, talk, ANA, OWNER};
 use super::meant::testing::{lines, OFFICE_TALK};
-use super::overhear::{Look, Overhear, Said};
+use super::overhear::{Overhear, Said};
 use super::tests::{mic_for, reads_with, Desk, Order};
 use super::*;
 
@@ -19,6 +19,9 @@ const SEND: &str = "press \"Send\" in Mail (send)";
 /// knows the asker's voice, and can't tell whether this one is theirs.
 const NEAR: f32 = -20.0;
 const FAR: f32 = -32.0;
+
+/// What is said one after the other: who, how loud (dB), what.
+type Spoken = [(f32, f32, &'static str)];
 
 /// Who says what at the moment.
 type Lines = Arc<Mutex<(String, String)>>;
@@ -150,7 +153,7 @@ impl Office {
         let around = self.d.s.around.clone();
         let names = self.d.s.cfg.agent.wake_words.clone();
         let mut look = |sound: &[f32]| around.look(sound);
-        let who: Option<&mut dyn FnMut(&[f32]) -> Option<Look>> = if around.knows() { Some(&mut look) } else { None };
+        let who: Option<Whose> = if around.knows() { Some(&mut look) } else { None };
         let mut words = None;
         let mut read = |said: &Said| {
             let text = line();
@@ -214,7 +217,7 @@ impl Office {
 
     /// Whisp asks whether to send the mail, aloud, and this is said in the room: who, how loud
     /// and what, one after the other. Gives what it took for the answer.
-    fn asked_to_send(&mut self, said: &[(f32, f32, &str)]) -> Answer {
+    fn asked_to_send(&mut self, said: &Spoken) -> Answer {
         let s = &self.d.s;
         s.speaker.release(Hold::Checking);
         s.quiet.store(false, Ordering::Relaxed);
@@ -359,7 +362,7 @@ fn a_task_that_is_carried_on_is_still_its_askers() {
 #[test]
 fn a_yes_for_something_that_cant_be_undone_is_the_askers() {
     use Answer::{No, Unclear, Yes};
-    let cases: [(&str, bool, &[(f32, f32, &str)], Answer); 9] = [
+    let cases: [(&str, bool, &Spoken, Answer); 9] = [
         ("the asker", true, &[(OWNER, NEAR, "Send it.")], Yes),
         ("the asker, nobody else talking", true, &[(OWNER, NEAR, "Yes.")], Yes),
         ("a colleague", true, &[(ANA, NEAR, "Yes, send it."), (ANA, NEAR, "Send it.")], Unclear),
