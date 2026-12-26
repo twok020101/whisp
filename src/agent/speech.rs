@@ -141,7 +141,7 @@ pub fn speakable(text: &str) -> String {
     joined.trim_start_matches(['-', '•', ' ']).trim().to_owned()
 }
 
-/// Who is keeping the voice quiet. Each lets go of its own hold; the voice goes on when both have.
+/// Who is keeping the voice quiet. Each lets go of its own hold; the voice goes on when all have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hold {
@@ -149,6 +149,8 @@ pub enum Hold {
     Checking = 1,
     /// The user has the floor: they are being listened to.
     Listening = 2,
+    /// They said "wait", or something that may have been "stop": what comes next decides.
+    Waiting = 4,
 }
 
 /// Says sentences in order on a background thread. `stop` cuts it off mid-word.
@@ -239,6 +241,9 @@ impl Speaker {
             q.clear();
         }
         self.inner.audio.clear();
+        if let Ok(mut c) = self.inner.current.lock() {
+            c.clear();
+        }
         if let Ok(mut c) = self.inner.child.lock() {
             if let Some(child) = c.as_mut() {
                 let _ = child.kill();
@@ -289,6 +294,18 @@ impl Speaker {
             return s;
         }
         self.inner.current.lock().map(|c| c.clone()).unwrap_or_default()
+    }
+
+    /// What was not heard to its end yet, the sentence being said first.
+    pub fn left(&self) -> Vec<String> {
+        let mut left = self.inner.audio.left();
+        // Being made into sound, or said by the macOS voice.
+        let current = self.inner.current.lock().map(|c| c.clone()).unwrap_or_default();
+        if !current.is_empty() && self.speaking() && left.last() != Some(&current) {
+            left.push(current);
+        }
+        left.extend(self.inner.queue.lock().map(|q| q.iter().cloned().collect::<Vec<_>>()).unwrap_or_default());
+        left
     }
 
     /// Waits until everything queued has been said (or `stop` was called).

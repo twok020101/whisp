@@ -139,9 +139,45 @@ fn send(state: &State) {
     }
 }
 
-/// Shows (or updates) the overlay.
+/// Shows (or updates) the overlay. Under a line that `aside` put up, what the agent is doing
+/// waits until that has been read.
 pub fn show(state: &State) {
+    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = aside.as_mut() {
+        if matches!(state.phase, Phase::Hidden | Phase::Thinking | Phase::Acting | Phase::Speaking) {
+            a.under = state.clone();
+            return;
+        }
+        *aside = None;
+    }
+    drop(aside);
     send(state);
+}
+
+/// A line over what the panel shows, and what comes back after it.
+struct Aside {
+    number: u64,
+    under: State,
+}
+
+static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
+
+/// Says something for a moment without taking the panel from what it shows: `under`, or what
+/// was shown since, comes back.
+pub fn aside(line: State, under: State, for_how_long: Duration) {
+    static NUMBERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let number = NUMBERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    *ASIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Aside { number, under });
+    send(&line);
+    std::thread::spawn(move || {
+        std::thread::sleep(for_how_long);
+        let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+        // Another line, or something more important, may be up by now.
+        if let Some(a) = aside.take_if(|a| a.number == number) {
+            drop(aside);
+            if a.under.phase == Phase::Hidden { hide() } else { send(&a.under) }
+        }
+    });
 }
 
 /// Live captions while a call is recorded (`None` when it ends). A dictation in progress keeps
@@ -184,6 +220,7 @@ static MEETING: Mutex<Option<State>> = Mutex::new(None);
 
 /// Shows a last state for a moment, then hides the overlay.
 pub fn flash(state: State, for_how_long: Duration) {
+    *ASIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     send(&state);
     std::thread::spawn(move || {
         std::thread::sleep(for_how_long);
@@ -196,6 +233,12 @@ pub fn flash(state: State, for_how_long: Duration) {
 
 /// Hides the panel, or goes back to the call's captions if one is being recorded.
 pub fn hide() {
+    let mut aside = ASIDE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(a) = aside.as_mut() {
+        a.under = State::default();
+        return;
+    }
+    drop(aside);
     let back = MEETING.lock().ok().and_then(|m| m.clone());
     send(&captions(back));
 }
@@ -255,6 +298,22 @@ mod tests {
         assert_eq!(shown(), Phase::Meeting);
         assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: more"));
         meeting(None);
+
+        // A line the agent says in passing stays up while the work goes on, and gives way after.
+        let agent = |phase: Phase, text: &str| State { phase, text: text.into(), ..State::default() };
+        show(&agent(Phase::Acting, "Opening Mail"));
+        aside(agent(Phase::Thinking, "Next: open Slack"), agent(Phase::Acting, "Opening Mail"), Duration::from_millis(150));
+        show(&agent(Phase::Acting, "Reading"));
+        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Next: open Slack"));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Reading"));
+        // The microphone matters more.
+        aside(agent(Phase::Thinking, "Next: open Slack"), agent(Phase::Acting, "Reading"), Duration::from_millis(150));
+        show(&State { phase: Phase::Listening, ..State::default() });
+        assert_eq!(shown(), Phase::Listening);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(shown(), Phase::Listening);
+        hide();
         assert!(PROC.lock().unwrap().is_none(), "tests must never start the overlay process");
     }
 

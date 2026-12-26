@@ -41,7 +41,8 @@ How strict whisp is depends on how the recording started:
 | Started by | What counts |
 | --- | --- |
 | Your key or the app's button | You pressed it, so you spoke. Other voices are still cut out. If none of it is like your voiceprint (a cold, a new microphone), whisp hears by loudness as before and says so in the log. |
-| The wake word, a follow-up, a cut-in, a yes or no | Only your voice or a whisper. Someone else alone is ignored. Whisper-only recordings are acted on only when the words are clear. |
+| The wake word, a follow-up, a cut-in | Only your voice or a whisper. Someone else alone is ignored. Whisper-only recordings are acted on only when the words are clear. |
+| A yes or no | The same, and the whole answer must be a yes. While others talk, or without a voiceprint, it takes the action's own word ("send it"). Unclear is never a yes. |
 
 Other changes for quiet speech: sound is brought up to a normal level before it is written
 down, the end-of-speech detector for the agent accepts a whisper, the wake listener accepts a
@@ -67,8 +68,15 @@ The slips are between voices that sound alike (same sex, age and language).
 While whisp talks it listens on the Mac's own microphone, takes its own voice out of what it hears
 (WebRTC's echo canceller, `src/agent/ears.rs`), and falls silent as soon as someone talks. Then it
 finds out who: your voice, and it listens; anything else, and it goes on from where it stopped.
-Before it has learnt your voice, anyone can stop it, except in the first five seconds on speakers and the
-first second of each later answer.
+Before it has learnt your voice, anyone can make it pause, except in the first five seconds on speakers and the
+first second of each later answer. What the words may do after that is a rule of its own
+(`src/agent/meant.rs`): "stop" always counts, "no, …" goes to the task as something that may not have been
+meant for it, and the rest of an office's talk changes nothing.
+
+In the seconds after an answer the same rule holds: your voice gets in with anything, one whisp can't tell
+only with a correction ("no, I meant tomorrow") or, when whisp had asked something, a short answer. The
+model hears that it may not have been meant for it, and says nothing when it wasn't. Other talk closes
+the ear without a word.
 
 The speaker and the microphone open afresh for each answer, a different few hundredths of a second
 apart, so it first finds where its own voice is in the microphone. A scrap under a second that is

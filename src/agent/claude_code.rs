@@ -233,7 +233,11 @@ impl Brain for ClaudeCode {
                     // After an interruption nothing more is spoken; only the end is waited for.
                     let mut quiet = |_: &str| {};
                     let sink: &mut dyn FnMut(&str) = if interrupted.is_some() { &mut quiet } else { out };
-                    if let Some(end) = turn.on_line(&line, sink) {
+                    let end = turn.on_line(&line, sink);
+                    if std::mem::take(&mut turn.next_message) {
+                        self.tools.meanwhile.new_reply();
+                    }
+                    if let Some(end) = end {
                         self.running = Some(run);
                         return match end {
                             Err(_) if interrupted.is_some() => Ok(turn.said),
@@ -307,6 +311,8 @@ struct Turn {
     streamed: bool,
     /// A new message has begun: put a space before its first words.
     gap: bool,
+    /// The same, until the tools have been told.
+    next_message: bool,
     text_blocks: HashSet<u64>,
     /// Claude Code said this request failed on its side, and how ("authentication_failed").
     failure: Option<String>,
@@ -342,6 +348,7 @@ impl Turn {
                     "message_start" => {
                         self.streamed = false;
                         self.gap = true;
+                        self.next_message = true;
                         self.text_blocks.clear();
                     }
                     "content_block_start" if event["content_block"]["type"] == "text" => {
