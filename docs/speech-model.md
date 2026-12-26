@@ -51,6 +51,32 @@ changes that while it is built ([`patches/whisper.cmake`](../patches/whisper.cma
 writes its time marks as if the window were still 30 seconds, so whisper.cpp could take the end of
 a sentence for the end of the clip and drop the next one. Short windows run without time marks.
 
+## Meetings in two languages
+
+In an Indian meeting people switch between English, Hindi and Hinglish, often from one sentence to
+the next. Reading a 15 second chunk in one language wrote the other one in the wrong letters, or as
+words nobody said. So a meeting is read phrase by phrase: every 2 to 5 seconds of speech is asked
+for its language (the short windows above make that cheap), and each stretch in one language is
+read by itself, with the full 30 seconds and time marks. A chunk now ends in a pause, so no word
+is cut in two. English comes out in English letters and Hindi in Devanagari.
+
+Words written wrong, counting a word as right in either script when it sounds the same:
+
+| | Whisper large-v3-turbo (2.6) | 2.7.0 | now |
+|---|---|---|---|
+| Six real conversations in Hindi and Hinglish, 15 minutes | 54.9% | 18.7% | 16.3% |
+| of those, the two far from the microphone | 68.1% | 18.0% | 11.9% |
+| A made-up meeting that mixes all three: 6 computer voices, with and without office talk | 39.8% | 5.8% | 3.3% |
+| the same, when English in Hindi letters counts as wrong | 41.4% | 28.2% | 7.5% |
+
+Most of the first step is Hindi that was taken for English and translated. Far from the microphone
+whisp also left out soft words when someone talked without a pause, because it took the softest
+talk for the sound of the room.
+
+The recordings are from [indic-diarbench](https://huggingface.co/datasets/sarvamai/indic-diarbench)
+(CC BY 4.0). All of it was measured on a Linux computer with whisp's own code, except the 2.6
+column, which is that model read 15 seconds at a time by a test script.
+
 ## Silence
 
 Whisper writes "Thank you." over silence, and is as sure of it as when someone says it. So whisp

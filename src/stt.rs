@@ -346,6 +346,9 @@ fn threads() -> i32 {
 /// its pick. "हाँ ये ठीक है" alone (one second) came out as Chinese, then as English.
 const SURE_SECONDS: f32 = 2.0;
 const SURE_SHARE: f32 = 0.75;
+/// A phrase of a longer talk is whole words between two pauses, so less speech tells: "Did you
+/// talk to Ramesh?" among Hindi has 1.6 seconds, and was read as Hindi.
+const PHRASE_SECONDS: f32 = 1.5;
 /// How long a sure pick stands in for clips too short to tell.
 const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 
@@ -357,7 +360,8 @@ fn choose(en: f32, hindi: f32, speech_seconds: f32, phrase: bool) -> (&'static s
     let lang = if hindi > en { "hi" } else { "en" };
     let total = if phrase { 1.0 } else { en + hindi };
     let share = if total > 0.0 { en.max(hindi) / total } else { 0.0 };
-    (lang, speech_seconds >= SURE_SECONDS && share >= SURE_SHARE)
+    let enough = if phrase { PHRASE_SECONDS } else { SURE_SECONDS };
+    (lang, speech_seconds >= enough && share >= SURE_SHARE)
 }
 
 /// A clip too short or too mixed to tell takes the last sure pick, if it is recent.
@@ -741,6 +745,9 @@ mod tests {
         assert_eq!(choose(0.45, 0.40, 5.0, false), ("en", false), "too close to be sure");
         assert_eq!(choose(0.49, 0.16, 5.0, false), ("en", true));
         assert_eq!(choose(0.49, 0.16, 5.0, true), ("en", false), "it may be a third language");
+        assert_eq!(choose(0.86, 0.13, 1.6, true), ("en", true), "a short question among Hindi");
+        assert_eq!(choose(0.86, 0.13, 1.6, false), ("en", false));
+        assert_eq!(choose(0.90, 0.05, 1.0, true), ("en", false));
     }
 
     #[test]
