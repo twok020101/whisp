@@ -1633,14 +1633,13 @@ impl Session {
         }
     }
 
-    /// The user is about to speak (the key, the wake word): whisp drops what it was saying, and
-    /// whatever the brain still adds to it stays unheard until it is clear what they want.
+    /// The user is about to speak (the key, the wake word): whisp falls silent in the middle of
+    /// what it was saying, and goes on with it when nothing comes of this.
     fn take_floor(&mut self) {
         if self.speaker.speaking() {
             self.cut_off = Some(self.speaker.saying());
         }
         self.speaker.hold(Hold::Listening);
-        self.speaker.stop();
     }
 
     /// They said nothing for whisp to act on: it goes on with what it was saying, if it was.
@@ -2640,6 +2639,23 @@ mod tests {
         s.on_escape();
         assert!(s.queue.is_empty());
         assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
+    }
+
+    #[test]
+    fn the_key_or_a_name_nobody_said_loses_nothing_of_the_answer() {
+        let (mut s, _rx, _asked) = silent_session("floor");
+        // Held, so that nothing is said aloud here.
+        s.speaker.hold(Hold::Checking);
+        s.speaker.say("You have two mails.");
+        s.take_floor();
+        assert!(s.speaker.held(Hold::Listening) && s.speaker.speaking(), "silent, but not done");
+        s.give_floor_back();
+        assert!(!s.speaker.held(Hold::Listening) && s.speaker.speaking(), "it goes on");
+        // New words really take its place.
+        s.take_floor();
+        s.begin(request("open Ghostty"));
+        assert!(!s.speaker.held(Hold::Listening) && !s.speaker.speaking());
+        s.on_escape();
     }
 
     #[test]
