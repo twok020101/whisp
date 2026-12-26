@@ -71,8 +71,8 @@ pub struct Transcriber {
 
 struct Loaded {
     ctx: WhisperContext,
-    /// The model was trained on short windows too (`window`).
-    short_windows: bool,
+    /// It is whisp's own model (docs/speech-model.md), which takes short windows too (`window`).
+    own: bool,
     last_used: Instant,
 }
 
@@ -136,8 +136,8 @@ impl Transcriber {
             let ctx = WhisperContext::new_with_params(path, params)
                 .map_err(|e| anyhow!("loading the speech model: {e}"))?;
             log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
-            let short_windows = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
-            *guard = Some(Loaded { ctx, short_windows, last_used: Instant::now() });
+            let own = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
+            *guard = Some(Loaded { ctx, own, last_used: Instant::now() });
         }
         Ok(guard.as_mut().expect("loaded above"))
     }
@@ -167,7 +167,7 @@ impl Transcriber {
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples, loaded.short_windows).to_owned()
+            self.pick_language(&mut state, samples, loaded.own).to_owned()
         } else {
             opts.language.to_owned()
         };
@@ -184,15 +184,23 @@ impl Transcriber {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_n_threads(threads());
-        if loaded.short_windows && !opts.vad {
-            params.set_audio_ctx(window(samples.len()));
+        let short = if loaded.own && !opts.vad { window(samples.len()) } else { 0 };
+        if short > 0 {
+            params.set_audio_ctx(short);
+            // The model writes its times as if the window were 30 seconds, so a sentence that ends
+            // half way looked like the end of the clip, and Whisper left out the rest.
+            params.set_no_timestamps(true);
         }
+        let written = |w: &[String]| {
+            let lead = if loaded.own && opts.i_use && lang == "en" { lead_in(w) } else { "" };
+            format!("{lead}{}", initial_prompt(&lang, w, opts.i_use))
+        };
         let fits = |w: &[String]| {
-            let prompt = initial_prompt(&lang, w, opts.i_use);
+            let prompt = written(w);
             // Room for one token per byte: whisper-rs doesn't catch a list that is too short.
             loaded.ctx.tokenize(&prompt, prompt.len() + 8).map_or(true, |t| t.len() <= PROMPT_TOKENS)
         };
-        let prompt = initial_prompt(&lang, hints_that_fit(opts.words, fits), opts.i_use);
+        let prompt = written(hints_that_fit(opts.words, fits));
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -238,10 +246,15 @@ impl Transcriber {
             if opts.i_use && is_sentence_echo(&text, opts.words) {
                 continue;
             }
+            let (start_ms, end_ms) = if short > 0 {
+                (0, samples.len() as u64 * 1000 / u64::from(WHISPER_RATE)) // one piece, no times
+            } else {
+                (seg.start_timestamp().max(0) as u64 * 10, seg.end_timestamp().max(0) as u64 * 10)
+            };
             pieces.push(Piece {
                 confidence,
-                start_ms: (seg.start_timestamp().max(0) as u64) * 10,
-                end_ms: (seg.end_timestamp().max(0) as u64) * 10,
+                start_ms,
+                end_ms,
                 text,
                 lang: lang.clone(),
             });
@@ -265,8 +278,9 @@ unsafe extern "C" fn is_set(stop: *mut c_void) -> bool {
 
 /// Whisper listens to 30 seconds however short the clip is, which is most of the wait. A model
 /// trained on shorter windows too can listen to just enough of them: up to so many seconds of
-/// audio, so many steps of 20 ms. The Metal backend needs a multiple of 256.
-const WINDOWS: &[(f32, c_int)] = &[(10.0, 512)];
+/// audio, so many steps of 20 ms. The Metal backend needs a multiple of 256. With less room than
+/// this after the last word, more words went wrong (docs/speech-model.md).
+const WINDOWS: &[(f32, c_int)] = &[(8.0, 512), (14.0, 768), (19.0, 1024)];
 
 /// The window for a clip, as whisper.cpp's `audio_ctx`: 0 is all 30 seconds.
 fn window(samples: usize) -> c_int {
@@ -317,11 +331,11 @@ impl Transcriber {
     /// (spoken they are nearly the same language, written in different scripts), which writes
     /// Hindi in Urdu script, and short clips come out as anything. So whisp asks Whisper how likely
     /// each language is, counts Urdu as Hindi, and lets a short clip follow the last sure pick.
-    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], short_windows: bool) -> &'static str {
+    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
         // SAFETY: it only sets a number for this thread.
-        unsafe { whisp_set_lang_audio_ctx(if short_windows { window(speech.len()) } else { 0 }) };
+        unsafe { whisp_set_lang_audio_ctx(if own { window(speech.len()) } else { 0 }) };
         let probs = state
             .pcm_to_mel(&speech, threads() as usize)
             .and_then(|_| state.lang_detect(0, threads() as usize))
@@ -418,11 +432,25 @@ fn listed(words: &[&str]) -> String {
     }
 }
 
+/// Said before the names when "Codex" is one of them. Without it whisp's own model wrote every
+/// "codecs" as "Codex"; with it none, and "Codex" stayed right. The same trick with "cloud" is not
+/// used: it costs "Claude", which is said more.
+const CODECS: &str = "Audio and video codecs. ";
+
+fn lead_in(words: &[String]) -> &'static str {
+    let wake = words.first().is_some_and(|w| w == WAKE_HINT);
+    if !wake && words.iter().any(|w| w.trim().eq_ignore_ascii_case("codex")) { CODECS } else { "" }
+}
+
 /// "I use Claude, Codex, Cursor and Warp.": the prompt read back over silence. Someone who names
 /// one or two of them that way is left alone.
 fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
     let said = plain_words(text);
-    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).collect();
+    let lead = plain_words(lead_in(hints));
+    if !said.is_empty() && said == lead {
+        return true;
+    }
+    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).chain(lead).collect();
     let Some(at) = said.windows(2).position(|w| w[0] == "i" && w[1] == "use") else { return false };
     let (before, after) = (&said[..at], &said[at + 2..]);
     let names = after.iter().filter(|w| *w != "and").count();
@@ -513,6 +541,18 @@ mod tests {
         assert!(!is_sentence_echo("I use Claude and Codex.", &hints), "someone may say that");
         assert!(!is_sentence_echo("I use Claude, Codex and Cursor for work every day.", &hints));
         assert!(!is_sentence_echo("Open Claude.", &hints));
+        let dictation = &hints[1..];
+        assert!(is_sentence_echo("Audio and video codecs.", dictation));
+        assert!(is_sentence_echo("Audio and video codecs. I use Claude, Claude Code, Codex and Cursor.", dictation));
+        assert!(!is_sentence_echo("Audio and video codecs.", &["Claude".into()]), "not in that prompt");
+    }
+
+    #[test]
+    fn codecs_are_named_before_codex() {
+        let lead = |w: &[&str]| lead_in(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(lead(&["Claude", "Codex"]), CODECS);
+        assert_eq!(lead(&["Claude", "Cursor"]), "");
+        assert_eq!(lead(&[WAKE_HINT, "Codex"]), "", "the wake phrase comes first");
     }
 
     #[test]
@@ -581,9 +621,8 @@ mod tests {
     #[test]
     fn short_clips_get_a_short_window() {
         let seconds = |s: f32| window((s * WHISPER_RATE as f32) as usize);
-        assert_eq!(seconds(3.0), 512);
-        assert_eq!(seconds(10.0), 512);
-        assert_eq!(seconds(31.0), 0);
+        assert_eq!([3.0, 8.0, 12.0, 14.5, 19.0].map(seconds), [512, 512, 768, 1024, 1024]);
+        assert_eq!([19.5, 31.0].map(seconds), [0, 0]);
         for (up_to, steps) in WINDOWS {
             assert!(steps % 256 == 0 && *steps as f32 * 0.02 > *up_to, "{up_to} s in {steps} steps");
         }

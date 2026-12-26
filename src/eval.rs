@@ -355,7 +355,7 @@ fn what_a_dictation_writes() {
     let words = crate::dictionary::spoken_vocabulary(&cfg);
     let opts = Options { language: &language, words: &words, i_use: true, vad: false };
     // The first pass over each window compiles its GPU code.
-    for seconds in [1, 12, 18, 25] {
+    for seconds in [1, 10, 16, 25] {
         let _ = stt.transcribe(&vec![0.01; RATE * seconds], &opts);
     }
     println!("clip\tseconds\tms\tsure\ttext");

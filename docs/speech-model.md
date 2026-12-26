@@ -15,29 +15,39 @@ your dictionary where nobody said them. The average keeps most of the gain and l
 
 ## What it changes
 
-Words written wrong, on a MacBook Air (M3, 16 GB):
+Words written wrong, on a MacBook Air (M3, 16 GB), each with the window described below:
 
 | | Whisper large-v3-turbo | whisp's model |
 |---|---|---|
-| Indian English, 256 recordings | 4.1% | 3.1% |
-| English in accents from around the world, 240 recordings | 19.0% | 13.5% |
-| Hindi | 34.1% | 16.2% |
-| Names from a names list, 49 spoken | 42 right | 45 right |
+| Indian English, 256 recordings | 4.1% | 2.9% |
+| English in accents from around the world, 240 recordings | 19.0% | 13.7% |
+| Hindi (all with the full window) | 34.1% | 16.2% |
+| Names from a names list, 49 spoken by computer voices | 42 right | 44 right |
 
-It is not better at everything: a word that sounds like a name in your dictionary is written as
-that name more often. In 40 sentences made to provoke that, it happened in 10 (1 before). Without
-a names list it never did.
+It is not better at everything. With a names list, an everyday word that is also a name on it gets
+a capital more often ("The Cursor is stuck"): in 6 of 40 sentences made to provoke that, against 1
+before.
 
 ## Short dictations
 
 Whisper always listens to 30 seconds, however short the clip, and that is most of the wait. This
-model also works when it listens to just 10 seconds, so whisp has it do that for dictations up to
-10 seconds: about 0.4 seconds of work instead of 1.4. The rest, and the final pass over a meeting,
-get the full 30 seconds.
+model also works when it listens to less, so whisp gives it just enough:
 
-whisper.cpp needs a small change for this, made while whisp is built
-([`patches/whisper.cmake`](../patches/whisper.cmake)): the table that tells the model where in the
-audio it is must be squeezed to the shorter window, not cut off. Cut off, the model repeats itself.
+| Length of the dictation | Window | Work, median |
+|---|---|---|
+| up to 8 seconds | 10 seconds | 0.4 s (1.3 before) |
+| up to 14 seconds | 15 seconds | 0.6 s (1.3 before) |
+| up to 19 seconds | 20 seconds | 0.8 s (1.4 before) |
+| longer | 30 seconds | as before |
+
+The limits were chosen on the recordings above. The final pass over a meeting always gets the full
+30 seconds.
+
+Two things had to change for this. whisper.cpp cut off the table that tells the model where in the
+audio it is; it has to be squeezed to the shorter window instead, or the model repeats itself. whisp
+changes that while it is built ([`patches/whisper.cmake`](../patches/whisper.cmake)). And the model
+writes its time marks as if the window were still 30 seconds, so whisper.cpp could take the end of
+a sentence for the end of the clip and drop the next one. Short windows run without time marks.
 
 ## Using another model
 
