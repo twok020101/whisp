@@ -579,7 +579,7 @@ fn points(core: &[String]) -> bool {
 const STOP: &[&str] = &[
     "stop", "stop it", "stop that", "stop this", "stop there", "stop talking", "stop working", "stop everything", "stop the task",
     "cancel", "cancel it", "cancel that", "cancel this", "cancel everything", "cancel the task", "don't do that", "don't do it",
-    "abort", "pause", "ruk", "ruk jao", "band karo", "band karo do", "mat karo", "stop karo", "stop karo do", "cancel karo",
+    "abort", "pause", "ruk", "ruk jao", "rook jao", "band karo", "band karo do", "mat karo", "stop karo", "stop karo do", "cancel karo",
     "cancel karo do",
 ];
 
@@ -670,12 +670,13 @@ const PEOPLE: &[&str] = &["man", "yaar", "bhai", "boss", "sir", "bro", "dude", "
 /// Devanagari. Each is turned into the first spelling, so "Stop करो" and "एक minute" just work.
 const SPELLINGS: &[(&str, &str)] = &[
     ("ruk", "रुक रूक"),
-    ("ruko", "rukho rukiye rukiyega रुको रूको रुकिए रुकिये"),
-    ("jao", "jaao ja jaiye jaye जाओ जा जाइए जाइये"),
+    ("ruko", "rukho ruku rukku rukiye rukiyega रुको रूको रुकिए रुकिये"),
+    ("jao", "jaao jau jow ja jaiye jaye जाओ जा जाइए जाइये"),
     ("ruk jao", "rukjao rukja रुकजाओ"),
     ("bas", "bass bus बस"),
     ("karo", "kar kariye kijiye करो कर करिए कीजिए"),
     ("karo do", "kardo करदो"),
+    ("bas karo", "buskaro buskaru"),
     ("do", "de dijiye दो दे दीजिए दीजिये"),
     ("band", "bandh बंद बन्द"),
     ("rehne", "rahne रहने"),
@@ -846,6 +847,15 @@ mod tests {
             }
             assert_eq!(counts, [42, 11, 5, 5, 1], "{how:?}: stops, waits, quiet, changes, a lone no");
         }
+    }
+
+    #[test]
+    fn hindi_stops_as_an_english_model_writes_them() {
+        // What whisp's own model wrote for "रुको", "रुक जाओ" and "बस करो" with English set.
+        for way in ["Ruko.", "Ruku.", "Rukku.", "Rook jau!", "Rook jow!", "Buskaro.", "Buskaru."] {
+            assert!(matches!(working(way, THEM), Meant::Stop | Meant::Wait), "{way}: {:?}", working(way, THEM));
+        }
+        assert_eq!(working("The rook takes the bishop.", THEM), Meant::NeedsName);
     }
 
     #[test]
