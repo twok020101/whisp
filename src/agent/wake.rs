@@ -284,37 +284,56 @@ fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<String> {
 
 /// Asks the checker whether the name is called in this sound (at `rate`): a sentence start, or
 /// `in_talk` a second of running talk that ends the way the name does.
-fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Option<String> {
+fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Checked {
     let audio = audio::resample(sound, rate, WHISPER_RATE);
-    let text = read(stt, &audio, true)?;
+    let Some(text) = read(stt, &audio, true) else { return Checked::Unsure };
     log::debug!("wake check: {text:?}");
     if SHOW_CHECKS.load(Ordering::Relaxed) {
         println!("    heard {}: \"{}\"", if in_talk { "in running talk" } else { "at a sentence start" }, text.trim());
     }
     if !is_called(&text, phrases) {
-        return None;
+        return Checked::No;
     }
     if in_talk {
         // With the hint Whisper also writes the name over a second of somebody's Hindi. Without
         // it, it writes what is there.
-        let plain = read(stt, &audio, false)?;
+        let Some(plain) = read(stt, &audio, false) else { return Checked::Unsure };
         if !sounds_called(&plain) {
             log::info!("wake word heard in running talk ({}), but a second look wrote \"{}\": ignored", text.trim(), plain.trim());
             if SHOW_CHECKS.load(Ordering::Relaxed) {
                 println!("    ✗ a second look without the hint wrote \"{}\"", plain.trim());
             }
-            return None;
+            return Checked::Unsure;
         }
     }
-    Some(text)
+    Checked::Called(text)
+}
+
+/// What a check came to.
+enum Checked {
+    /// The name is called: what Whisper wrote.
+    Called(String),
+    /// It wrote something else.
+    No,
+    /// It wrote the name with the hint and not without, or could not read: no call, and the
+    /// sentence start that may follow is still worth its own check.
+    Unsure,
+}
+
+/// Whether a sentence start was read already: a look in running talk that found no name began
+/// by the sentence's start and ended well into it, which is where its name would be.
+fn read_already(head: &Look, read: &VecDeque<(usize, usize)>, rate: u32) -> bool {
+    let (by, into) = ((0.4 * rate as f32) as usize, (0.7 * rate as f32) as usize);
+    read.iter().any(|(from, to)| *from <= head.from + by && *to >= head.from + into)
 }
 
 /// Whether what Whisper wrote without the hint could be the name. It writes "Hey, Whis.",
-/// "Hey, Wiz!", "Hey, wait." for it: a greeting and a word with "w" will do, or the name. For
-/// the "बस दो minute" it took for the name with the hint, it writes "That was the one."
+/// "Hey, Wiz!", "Hey, wait.", in a loud room "Hey, Liz." or "Okay, listen." for it: a greeting
+/// will do, or the name. For the "बस दो minute" it took for the name with the hint, it writes
+/// "That was the one."
 fn sounds_called(text: &str) -> bool {
     let words: Vec<String> = text.split_whitespace().map(squash).filter(|w| !w.is_empty()).collect();
-    words.iter().any(|w| NAMES.contains(&w.as_str())) || words.windows(2).any(|w| GREETINGS.contains(&w[0].as_str()) && (w[1].starts_with('w') || sounds_like_name(&w[1])))
+    words.iter().any(|w| NAMES.contains(&w.as_str()) || GREETINGS[..5].contains(&w.as_str())) || words.windows(2).any(|w| w[0] == "a" && sounds_like_name(&w[1]))
 }
 
 /// How unlike the user's voiceprint the name's own sound is (16 kHz), when that can be told:
@@ -423,6 +442,8 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
             let tenth = levels.frame();
             // Where the last few names may have been, looked at or not.
             let mut lately: VecDeque<(usize, usize)> = VecDeque::new();
+            // The looks in running talk that found no name, for a few seconds.
+            let mut read: VecDeque<(usize, usize)> = VecDeque::new();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 let fresh = raw.drain();
@@ -457,6 +478,9 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 while lately.front().is_some_and(|n| end - n.1 > (KEPT_S * rate as f32 / 4.0) as usize) {
                     lately.pop_front();
                 }
+                while read.front().is_some_and(|r| end - r.1 > (KEPT_S * rate as f32 / 4.0) as usize) {
+                    read.pop_front();
+                }
                 let aside = aside.as_ref().filter(|a| !busy.load(Ordering::Relaxed) && (a.on)());
                 if aside.is_none() {
                     overhear.reset();
@@ -476,11 +500,22 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 looks.sort_by_key(|l| l.to);
                 let mut called = None;
                 for look in looks {
-                    if called.is_some() || end - look.to > (STALE_S * rate as f32) as usize || !budget.spend() {
+                    let keep = if look.name.is_some() { 0.0 } else { 1.0 };
+                    let known = look.name.is_none() && read_already(&look, &read, rate);
+                    if called.is_some() || known || end - look.to > (STALE_S * rate as f32) as usize || !budget.spend(keep) {
                         continue;
                     }
                     let sound = ring().between(look.from, look.to);
-                    let Some(text) = check(&stt, &phrases, &sound, rate, look.name.is_some()) else { continue };
+                    let text = match check(&stt, &phrases, &sound, rate, look.name.is_some()) {
+                        Checked::Called(text) => text,
+                        Checked::No => {
+                            if look.name.is_some() {
+                                read.push_back((look.from, look.to));
+                            }
+                            continue;
+                        }
+                        Checked::Unsure => continue,
+                    };
                     // Whose voice the name is in, by the name alone.
                     let lately: Vec<(usize, usize)> = lately.iter().copied().collect();
                     let (from, to) = look.name(starts_with_name(&text, &phrases), &lately, rate);
@@ -780,13 +815,26 @@ mod tests {
     }
 
     #[test]
+    fn a_sentence_start_that_a_look_in_talk_read_is_not_read_again() {
+        let rate = 16_000;
+        let head = Look { from: 160_000, to: 160_000 + 36_800, name: None };
+        // The look began 0.3 s before the sentence and ended 0.9 s into it.
+        let read = VecDeque::from([(155_200, 174_400)]);
+        assert!(read_already(&head, &read, rate));
+        // One that ended at the sentence's first word, or began a second into it, says nothing about its start.
+        assert!(!read_already(&head, &VecDeque::from([(150_000, 166_400)]), rate));
+        assert!(!read_already(&head, &VecDeque::from([(176_000, 190_000)]), rate));
+        assert!(!read_already(&head, &VecDeque::new(), rate));
+    }
+
+    #[test]
     fn a_second_look_without_the_hint_must_sound_like_the_name() {
         // What base.en wrote for the name on the bench's office scenes, without the hint…
-        for yes in ["Hey, Whis.", "Hey, Wiz!", "Hey, wait.", "Hey, whiz.", "Hey, Wisp.", "Hey, Whispe!", "Hey with", "Hey, a wiz.", "Hey, what's this?", "the wisp"] {
+        for yes in ["Hey, Whis.", "Hey, Wiz!", "Hey, wait.", "Hey, whiz.", "Hey, Wisp.", "Hey, Whispe!", "Hey with", "Hey, a wiz.", "Hey, what's this?", "the wisp", "Hey, Liz.", "- Hey, Chris.", "Okay, listen.", "a whisp"] {
             assert!(sounds_called(yes), "{yes}");
         }
         // …and for a colleague's "बस दो minute", which it wrote as "Hey Wisp." with the hint.
-        for no in ["That was the one.", "Remember, must go!", "(speaks in foreign language)", "- Hey, Chris.", "Hey, hey, hey, hey, hey.", ""] {
+        for no in ["That was the one.", "Remember, must go!", "(speaks in foreign language)", "According to the latest.", "Anyways...", "a week", ""] {
             assert!(!sounds_called(no), "{no}");
         }
     }

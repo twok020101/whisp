@@ -274,7 +274,7 @@ fn percentile(mut values: Vec<f32>, p: f32) -> f32 {
 /// A look is a run of the model: one in this many seconds on average…
 pub const EVERY_S: f32 = 2.0;
 /// …and at most this many in a row, after a quiet while.
-const IN_A_ROW: f32 = 3.0;
+const IN_A_ROW: f32 = 5.0;
 
 /// How many looks the wake word may still take. What it cannot pay for is dropped, not kept
 /// for later: a name said ten seconds ago is no call any more.
@@ -295,9 +295,11 @@ impl Budget {
         self.left = (self.left + secs / EVERY_S).min(IN_A_ROW);
     }
 
-    /// Whether there is a look to spend, which is then spent.
-    pub fn spend(&mut self) -> bool {
-        let can = self.left >= 1.0;
+    /// Whether there is a look to spend, with `keep` more left over; it is then spent. A
+    /// sentence start keeps one back: a look in running talk is the only way to a name said
+    /// there, and the quicker way to one said after a pause, so it goes first when both ask.
+    pub fn spend(&mut self, keep: f32) -> bool {
+        let can = self.left >= 1.0 + keep;
         if can {
             self.left -= 1.0;
         }
@@ -387,17 +389,20 @@ mod tests {
         // Something worth a look every 100 ms for an hour.
         let looks = (0..36_000).filter(|_| {
             b.earn(0.1);
-            b.spend()
+            b.spend(0.0)
         });
-        assert!(looks.count() <= 1_800 + 3);
-        // After a quiet while three come through at once, then it is one in two seconds again.
+        assert!(looks.count() <= 1_800 + 5);
+        // After a quiet while five come through at once, then it is one in two seconds again.
         let mut b = Budget::default();
-        assert!(b.spend() && b.spend() && b.spend() && !b.spend());
+        assert!((0..5).all(|_| b.spend(0.0)) && !b.spend(0.0));
         b.earn(1.9);
-        assert!(!b.spend());
+        assert!(!b.spend(0.0));
         b.earn(0.2);
-        assert!(b.spend() && !b.spend());
+        assert!(b.spend(0.0) && !b.spend(0.0));
         b.earn(3_600.0);
-        assert!(b.spend() && b.spend() && b.spend() && !b.spend(), "nothing is saved up over an idle night");
+        assert!((0..5).all(|_| b.spend(0.0)) && !b.spend(0.0), "nothing is saved up over an idle night");
+        // A sentence start leaves the last one to a look in running talk.
+        b.earn(4.0);
+        assert!(b.spend(1.0) && !b.spend(1.0) && b.spend(0.0));
     }
 }
