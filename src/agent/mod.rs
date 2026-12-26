@@ -57,7 +57,7 @@ use crate::{dictionary, overlay};
 use brain::{Brain, BedrockModel, Conversation};
 use claude_code::{ClaudeCode, NotSignedIn};
 use memory::Memory;
-use overhear::Around;
+use overhear::{Around, Said};
 use policy::{Mode, Policy};
 use speech::{Hold, Speaker, Splitter};
 use tasks::{Note, Tasks};
@@ -622,7 +622,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
     let busy = Arc::new(AtomicBool::new(false));
     wake::SHOW_CHECKS.store(true, Ordering::Relaxed);
     let checker = wake::checker(&cfg.models.dir, 0);
-    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx)?;
+    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, None, heard_tx)?;
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
     let end = Instant::now() + Duration::from_secs(SECS);
     let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
@@ -1102,6 +1102,8 @@ enum Event {
     Heard(Kind, Option<String>, u64),
     /// The user started talking while whisp spoke: what they said so far, and the microphone.
     CutIn(cutin::CutIn),
+    /// Said while whisp works in silence, without calling it, and for it by the words.
+    Overheard(String, owner::Is),
     /// Switch the agent off.
     Stop,
     /// The wake word is ready (its model was just downloaded).
@@ -1462,11 +1464,12 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     }
     let around = Arc::new(Around::default());
     let read = unasked(&cfg, &stt, &around);
+    let aside = Aside { around: around.clone(), speaker: speaker.clone(), asking: asking.clone(), read: read.clone() };
     let busy = Arc::new(AtomicBool::new(false));
     let wake = if !cfg.agent.wake_word {
         None
     } else if wake::installed(&cfg.models.dir) {
-        start_wake(&cfg, busy.clone(), tx.clone())
+        start_wake(&cfg, busy.clone(), aside, tx.clone())
     } else {
         // The first time: fetch the small model in the background, then start listening.
         let (cfg, busy, tx) = (cfg.clone(), busy.clone(), tx.clone());
@@ -1474,7 +1477,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
             log::info!("agent: downloading the wake word's model");
             match rt.block_on(crate::models::fetch_quietly(&cfg.models, &wake::model_file())) {
                 Ok(()) => {
-                    if let Some(listener) = start_wake(&cfg, busy, tx.clone()) {
+                    if let Some(listener) = start_wake(&cfg, busy, aside, tx.clone()) {
                         let _ = tx.send(Event::WakeOn(listener));
                     }
                 }
@@ -1552,10 +1555,38 @@ fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> o
     })
 }
 
-fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, tx: Sender<Event>) -> Option<wake::Listener> {
+/// What it takes to hear the user's "stop" while whisp works in silence.
+#[derive(Clone)]
+struct Aside {
+    around: Arc<Around>,
+    speaker: Arc<Speaker>,
+    asking: Arc<AtomicBool>,
+    read: overhear::Reader,
+}
+
+impl Aside {
+    /// Listens on the wake word's microphone; words for whisp come as `Event::Overheard`.
+    fn listener(self, tx: Sender<Event>) -> wake::Aside {
+        let (said_tx, said_rx) = mpsc::channel::<Said>();
+        let read = self.read;
+        std::thread::spawn(move || {
+            for said in said_rx {
+                if let Some(text) = read(&said) {
+                    if tx.send(Event::Overheard(text, said.voice)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let (around, speaker, asking) = (self.around.clone(), self.speaker, self.asking);
+        wake::Aside { on: Box::new(move || around.at_work.load(Ordering::Relaxed) && around.knows() && !speaker.speaking() && !asking.load(Ordering::Relaxed)), around: self.around, said: said_tx }
+    }
+}
+
+fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, aside: Aside, tx: Sender<Event>) -> Option<wake::Listener> {
     let (heard_tx, heard_rx) = mpsc::channel();
     let checker = wake::checker(&cfg.models.dir, cfg.models.unload_after_minutes);
-    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, heard_tx) {
+    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, Some(aside.listener(tx.clone())), heard_tx) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 for capture in heard_rx {
@@ -1606,6 +1637,7 @@ impl Session {
                     }
                     self.speaker.release(Hold::Checking);
                 }
+                Event::Overheard(text, voice) => self.overheard(text, voice),
                 Event::Heard(kind, text, asked) => {
                     self.hearing = self.hearing.saturating_sub(1);
                     // Stopped while it was being transcribed: they are done, whatever it said.
@@ -1669,6 +1701,17 @@ impl Session {
             // In a call everything said is for the others there: only the name and the key count.
             self.around.at_work.store(self.working.is_some() && self.hearing == 0 && self.call == Call::None, Ordering::Relaxed);
         }
+    }
+
+    /// Words for whisp that nobody called it for, while it works in silence.
+    fn overheard(&mut self, text: String, voice: owner::Is) {
+        // The work may have ended while they were read, or the user pressed the key.
+        if self.working.is_none() || self.recording.is_some() || self.hearing > 0 {
+            return;
+        }
+        log::info!("agent: \"{text}\" while it worked ({voice:?})");
+        self.around.unasked();
+        self.on_heard(Kind::CutIn, Some(text));
     }
 
     /// The user is about to speak (the key, the wake word): whisp falls silent in the middle of

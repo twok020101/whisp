@@ -1,10 +1,14 @@
-//! What the microphone hears without anybody calling whisp: words said over its voice.
+//! What the microphone hears without anybody calling whisp: words said over its voice, and
+//! "stop" or "no, the other file" said while it works in silence.
 //!
 //! Three questions, from cheap to dear, and most sound ends at the first or second: is somebody
 //! speaking near the Mac (level and pitch), is it the person whose request this is (the voice
 //! model, about 15 ms a look), and what did they say (the big Whisper model, once). What the
 //! words then may do is not decided here (`meant.rs`).
+//!
+//! Plain arithmetic on samples, so it is tested without a microphone; `wake.rs` feeds it.
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +16,7 @@ use std::time::{Duration, Instant};
 use super::meant::{meant, Doing, How, Meant, Now};
 use super::owner::{Is, Owner, Print};
 use crate::audio::{self, WHISPER_RATE};
-use crate::focus;
+use crate::{focus, whose};
 
 /// Words nobody called whisp for, and whose voice they are in as far as it can be told.
 #[derive(Debug, Clone, PartialEq)]
@@ -168,10 +172,245 @@ fn loudness(sound: &[f32]) -> f32 {
     (loud.iter().map(|l| l * l).sum::<f32>() / loud.len().max(1) as f32).sqrt()
 }
 
+/// Frames of 100 ms.
+const PER_S: usize = 10;
+/// Quieter than this (RMS) is nobody at this Mac, unless the owner asked more quietly.
+const LEAST: f32 = 0.003;
+/// Speech stands this many times above the room's quiet moments.
+const ABOVE_ROOM: f32 = 2.5;
+/// Somebody nearer starts talking over somebody else: this much louder than the last second.
+const RISE: f32 = 2.0;
+/// The words are over after this many quiet frames, or as many this far under their loudest (in
+/// an office it never gets quiet). "No, … the other file" stays in one piece.
+const ENDED: usize = 5;
+const FALLEN: f32 = 0.4;
+/// Whose voice it is, asked after this many frames of it, and when the words are over. Less of
+/// a real voice is hardly like itself.
+const LOOKS: [usize; 3] = [8, 12, 18];
+/// From here on "somebody else" is settled. A shorter word from close by may be the owner's all
+/// the same.
+const SURE: usize = 10;
+/// The first look settles it for a voice this unlike the owner's.
+const NOTHING_LIKE: f32 = 0.1;
+/// Longer than this is a conversation, not a word to whisp.
+const LONGEST: usize = 4 * PER_S;
+/// Words that may be anybody's are read at most this often (frames).
+const REST: usize = 3 * PER_S;
+/// Kept from before the words, so their first sound is whole.
+const BEFORE: usize = 3;
+/// A frame whose sound repeats itself this well has a pitch, and a voice has it this often.
+const VOICED_PEAK: f32 = 0.6;
+const VOICED: f32 = 0.3;
+
+/// Listens for the owner's few words while whisp works in silence.
+pub struct Overhear {
+    rate: u32,
+    sound: VecDeque<f32>,
+    levels: VecDeque<f32>,
+    voice: Option<Voice>,
+    rested: usize,
+}
+
+struct Voice {
+    frames: usize,
+    loudest: f32,
+    low: usize,
+    looks: usize,
+    is: Is,
+    near: bool,
+    /// Somebody else's, or no voice at all.
+    left: bool,
+}
+
+impl Overhear {
+    pub fn new(rate: u32) -> Self {
+        Self { rate: rate.max(1), sound: VecDeque::new(), levels: VecDeque::new(), voice: None, rested: REST }
+    }
+
+    /// Forgets what was heard.
+    pub fn reset(&mut self) {
+        self.sound.clear();
+        self.levels.clear();
+        self.voice = None;
+    }
+
+    /// Takes the next 100 ms at the microphone's rate. Gives the words once they are over, when
+    /// they are short and may be the owner's.
+    pub fn push(&mut self, frame: &[f32], who: &mut dyn FnMut(&[f32]) -> Option<Look>) -> Option<Said> {
+        let level = audio::rms(frame);
+        let (bar, before) = (self.bar(), self.last_second());
+        self.rested += 1;
+        self.levels.push_back(level);
+        self.sound.extend(frame);
+        let keep = LONGEST + 2 * PER_S;
+        if self.levels.len() > keep {
+            self.levels.pop_front();
+            self.sound.drain(..frame.len().min(self.sound.len()));
+        }
+        // Somebody nearer than whoever is talking.
+        let nearer = level > before * RISE && self.voice.as_ref().is_none_or(|v| v.left);
+        if level > bar && (self.voice.is_none() || nearer) {
+            self.voice = Some(Voice { frames: 0, loudest: 0.0, low: 0, looks: 0, is: Is::Unsure, near: false, left: false });
+        }
+        let v = self.voice.as_mut()?;
+        v.frames += 1;
+        v.loudest = v.loudest.max(level);
+        v.low = if level <= bar || level < v.loudest * FALLEN { v.low + 1 } else { 0 };
+        let (over, heard) = (v.low >= ENDED, v.frames - v.low);
+        if !v.left && (LOOKS.get(v.looks).is_some_and(|at| heard >= *at && v.low == 0) || (over && heard >= 2)) {
+            v.looks += 1;
+            let (frames, low) = (v.frames, v.low);
+            let sound = self.last(frames, low);
+            let look = if has_pitch(&sound) { who(&sound) } else { None };
+            let v = self.voice.as_mut()?;
+            v.near = look.is_some_and(|l| l.near);
+            match look {
+                Some(l) if l.is == Is::Another && over && heard < LOOKS[0] && l.near => v.is = Is::Unsure,
+                Some(l) if l.like < NOTHING_LIKE || (l.is == Is::Another && (heard >= SURE || over)) => v.left = true,
+                Some(l) => v.is = l.is,
+                None => v.left = true,
+            }
+        }
+        let v = self.voice.as_ref()?;
+        if !over {
+            return None;
+        }
+        let (left, voice, near, frames, low) = (v.left, v.is, v.near, v.frames, v.low);
+        self.voice = None;
+        // Unsure words cost a reading only when they come from close by, and now and then.
+        let worth_it = voice == Is::Them || (near && self.rested >= REST);
+        if left || heard < 2 || heard > LONGEST || !worth_it {
+            return None;
+        }
+        self.rested = 0;
+        Some(Said { sound: self.last(frames + BEFORE, low - 1), voice, over: true })
+    }
+
+    /// The last `frames` without the `quiet` ones at their end (16 kHz).
+    fn last(&self, frames: usize, quiet: usize) -> Vec<f32> {
+        let n = self.rate as usize / PER_S;
+        let end = self.sound.len().saturating_sub(quiet * n);
+        let sound: Vec<f32> = self.sound.range(self.sound.len().saturating_sub(frames * n).min(end)..end).copied().collect();
+        audio::resample(&sound, self.rate, WHISPER_RATE)
+    }
+
+    fn bar(&self) -> f32 {
+        let mut l: Vec<f32> = self.levels.iter().rev().take(3 * PER_S).copied().collect();
+        if l.is_empty() {
+            return LEAST;
+        }
+        l.sort_by(f32::total_cmp);
+        (l[l.len() / 10] * ABOVE_ROOM).max(LEAST)
+    }
+
+    /// How loud the last second was.
+    fn last_second(&self) -> f32 {
+        let l: Vec<f32> = self.levels.iter().rev().take(PER_S).map(|l| l * l).collect();
+        (l.iter().sum::<f32>() / l.len().max(1) as f32).sqrt()
+    }
+}
+
+/// Whether somebody speaks in it with a voice: no keyboard, door or breath. Only its louder
+/// moments count, as between two keys a fan may hum.
+fn has_pitch(sound: &[f32]) -> bool {
+    let clean = focus::high_passed(sound);
+    let levels = focus::levels_of(&clean);
+    let bar = focus::percentile(&levels, 0.95) - 12.0;
+    let loud: Vec<f32> = whose::voicing(&clean).into_iter().zip(levels).filter(|(_, l)| *l >= bar).map(|(v, _)| v).collect();
+    loud.iter().filter(|v| **v > VOICED_PEAK).count() as f32 >= VOICED * loud.len() as f32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::whose::tests::talk;
+
+    const RATE: usize = WHISPER_RATE as usize;
+
+    /// What comes out of some sound, with when (seconds), and how often the voice was looked at.
+    fn hears(sound: &[f32], who: impl Fn(&[f32]) -> Option<Look>) -> (Vec<(f32, Said)>, usize) {
+        let (mut o, mut looks) = (Overhear::new(WHISPER_RATE), 0);
+        let mut out = Vec::new();
+        for (i, f) in sound.chunks_exact(RATE / PER_S).enumerate() {
+            let said = o.push(f, &mut |s| {
+                looks += 1;
+                who(s)
+            });
+            out.extend(said.map(|s| ((i + 1) as f32 / PER_S as f32, s)));
+        }
+        (out, looks)
+    }
+
+    fn quiet(secs: f32) -> Vec<f32> {
+        (0..(secs * RATE as f32) as usize).map(|i| if i % 7 < 3 { 0.0005 } else { -0.0005 }).collect()
+    }
+
+    fn then(parts: &[Vec<f32>]) -> Vec<f32> {
+        parts.concat()
+    }
+
+    fn look(is: Is) -> Option<Look> {
+        Some(Look { is, like: match is { Is::Them => 0.9, Is::Unsure => 0.5, Is::Another => 0.1 }, near: true })
+    }
+
+    #[test]
+    fn a_word_from_the_owner_comes_out_as_soon_as_it_is_over() {
+        let sound = then(&[quiet(2.0), talk(0.6, 0.06, 120.0), quiet(2.0)]);
+        for is in [Is::Them, Is::Unsure] {
+            let (said, _) = hears(&sound, |_| look(is));
+            assert_eq!(said.len(), 1, "once");
+            let (at, said) = &said[0];
+            assert!(*at < 3.25, "half a second after the word: {at}");
+            let secs = said.sound.len() as f32 / RATE as f32;
+            assert!((0.6..1.3).contains(&secs) && said.voice == is, "{secs} s");
+        }
+    }
+
+    #[test]
+    fn a_colleague_costs_a_few_looks_and_no_reading() {
+        let sound = then(&[quiet(1.0), talk(9.0, 0.03, 180.0), quiet(1.0)]);
+        let (said, looks) = hears(&sound, |_| look(Is::Another));
+        assert!(said.is_empty());
+        assert!(looks <= 12, "{looks} looks at 9 s of talk");
+    }
+
+    #[test]
+    fn a_stop_over_a_colleague_who_goes_on_is_heard() {
+        let mut sound = then(&[quiet(1.0), talk(7.0, 0.012, 180.0)]);
+        for (s, w) in sound[4 * RATE..].iter_mut().zip(talk(0.6, 0.08, 120.0)) {
+            *s += w;
+        }
+        let (said, _) = hears(&sound, |s| look(if loudness(s) > 0.015 { Is::Them } else { Is::Another }));
+        assert_eq!(said.len(), 1);
+        assert!((4.6..5.2).contains(&said[0].0), "{}", said[0].0);
+    }
+
+    #[test]
+    fn a_conversation_is_no_word_to_whisp() {
+        // The owner themselves, talking to someone for longer than a correction takes.
+        let long: Vec<f32> = talk(1.2, 0.06, 120.0).into_iter().cycle().take(6 * RATE).collect();
+        assert!(hears(&then(&[quiet(1.0), long, quiet(1.0)]), |_| look(Is::Them)).0.is_empty());
+    }
+
+    #[test]
+    fn keys_and_doors_never_reach_the_voice_model() {
+        let mut sound = quiet(6.0);
+        let mut seed = 7u32;
+        for k in 0..20 {
+            for s in &mut sound[RATE + k * 4_000..][..900] {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *s = ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.3;
+            }
+        }
+        let (said, looks) = hears(&sound, |_| look(Is::Them));
+        assert!(said.is_empty() && looks == 0, "{looks}");
+    }
+
+    #[test]
+    fn with_nothing_to_compare_it_stays_out() {
+        let sound = then(&[quiet(1.0), talk(0.6, 0.06, 120.0), quiet(1.0)]);
+        assert!(hears(&sound, |_| None).0.is_empty());
+    }
 
     #[test]
     fn a_likely_owner_from_far_away_is_unsure() {
