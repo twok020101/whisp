@@ -267,6 +267,23 @@ fn said(text: &str, called: bool) -> Said {
     Said::Other
 }
 
+/// Whether these words mean nothing whisp knows, so that a short one is worth reading again.
+pub fn is_other(text: &str) -> bool {
+    said(text, false) == Said::Other
+}
+
+/// The Hindi stop in words read with `HINDI_STOPS` as hints, in one spelling: told to expect them
+/// Whisper writes "Ruko." for most "रुक जाओ" too, and said again it must come out the same.
+pub fn hindi_stop(text: &str) -> Option<&'static str> {
+    let all = sentences(text);
+    let only = |ways: &[&str]| all.iter().any(|s| is(ways, s)) && all.iter().all(|s| s.core.is_empty() || is(ways, s));
+    [HINDI_STOPS[0], HINDI_STOPS[2]].into_iter().zip([&["ruko", "ruk jao", "ruko jao"][..], &["bas karo"]]).find(|(_, ways)| only(ways)).map(|(stop, _)| stop)
+}
+
+/// The hints for that. Only Hindi: "Stop." and "Wait." are read well without, and as hints they
+/// were written for a colleague's "चुप रहो यार".
+pub const HINDI_STOPS: &[&str] = &["Ruko.", "Ruk jao.", "Bas karo."];
+
 /// An answer to a yes/no question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {

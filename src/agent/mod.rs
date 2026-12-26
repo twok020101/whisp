@@ -1779,13 +1779,41 @@ fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> o
     let (cfg, stt, around) = (cfg.clone(), stt.clone(), around.clone());
     Arc::new(move |said| {
         let started = Instant::now();
-        let opts = Options { language: &cfg.dictation.language, words: &[], i_use: false, vad: false };
-        let pieces = stt.transcribe(&said.sound, &opts).map_err(|e| log::warn!("agent: could not read what was said: {e:#}")).ok()?;
-        let text = without_noise(stt::join_text(&pieces).trim());
+        let read = |hints: &[String]| {
+            let opts = Options { language: &cfg.dictation.language, words: hints, i_use: false, vad: false };
+            let pieces = stt.transcribe(&said.sound, &opts).map_err(|e| log::warn!("agent: could not read what was said: {e:#}")).ok()?;
+            Some((without_noise(stt::join_text(&pieces).trim()), stt::mean_confidence(&pieces)))
+        };
+        let text = read_unasked(said, &cfg.agent.wake_words, &read)?;
         let counts = around.for_whisp(&text, said.voice, &cfg.agent.wake_words);
         log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" });
         counts.then_some(text)
     })
+}
+
+/// A sound at most this long, with the quiet kept around it, may be a lone "ruk jao": those took
+/// 0.5 to 0.9 s. Anything longer is read once.
+const A_LONE_STOP_S: f32 = 2.0;
+
+/// How sure Whisper must be of a stop it was given as a hint. A real one over a colleague came back
+/// at 0.58 or more; a colleague's "chhodo na" came back as "Ruko. Ruko." at 0.49 and 0.46.
+const SURE_STOP: f32 = 0.55;
+
+/// What was said. A short Hindi stop said over a colleague comes out as "My database." or "Just do
+/// it." with English set. So a short sound that means nothing is read once more, with those stops
+/// as hints, and only a stop is taken from that.
+fn read_unasked(said: &Said, names: &[String], read: &dyn Fn(&[String]) -> Option<(String, f32)>) -> Option<String> {
+    let (text, _) = read(&[])?;
+    let short = said.over && said.sound.len() as f32 <= A_LONE_STOP_S * crate::audio::WHISPER_RATE as f32;
+    if !short || said.voice == Is::Another || !meant::is_other(&text) || wake::strip(&text, names).is_some() {
+        return Some(text);
+    }
+    let hints: Vec<String> = meant::HINDI_STOPS.iter().map(|w| (*w).to_owned()).collect();
+    let stop = read(&hints).filter(|(_, sure)| *sure >= SURE_STOP).and_then(|(again, _)| meant::hindi_stop(&again));
+    if let Some(stop) = stop {
+        log::info!("agent: \"{text}\" read again with stops as hints: \"{stop}\"");
+    }
+    Some(stop.map_or(text, str::to_owned))
 }
 
 /// What it takes to hear the user's "stop" while whisp works in silence.
@@ -4070,6 +4098,47 @@ mod tests {
         assert!(others.talk());
         assert_eq!(call_it(true, "fn", "send it"), "say \"Hey Wisp, send it\"");
         assert_eq!(call_it(false, "fn", ""), "hold fn");
+    }
+
+    #[test]
+    fn a_short_sound_that_means_nothing_is_read_again_for_a_hindi_stop() {
+        let names = ["wisp".to_owned()];
+        // What the model wrote without hints and with them: gives what whisp takes, and how often it read.
+        let sure_reads = |plain: &str, hinted: &str, sure: f32, secs: f32, voice: Is, over: bool| {
+            let times = std::cell::Cell::new(0);
+            let read = |hints: &[String]| {
+                times.set(times.get() + 1);
+                Some(if hints.is_empty() { (plain.to_owned(), 0.4) } else { (hinted.to_owned(), sure) })
+            };
+            let said = Said { sound: vec![0.1; (secs * 16_000.0) as usize], voice, over };
+            (read_unasked(&said, &names, &read).unwrap(), times.get())
+        };
+        let reads = |plain: &str, hinted: &str, secs: f32, voice: Is, over: bool| sure_reads(plain, hinted, 0.75, secs, voice, over);
+        // "रुक जाओ" and "बस करो" over a colleague at 2 m, by whisp's own model.
+        for (plain, hinted, stop) in [
+            ("My database.", "Ruko.", "Ruko."),
+            ("For a second.", "Ruk jao.", "Ruko."),
+            ("Good job.", "Ruko. Ruko.", "Ruko."),
+            ("Busker.", "Bas karo..", "Bas karo."),
+        ] {
+            for voice in [Is::Them, Is::Unsure] {
+                assert_eq!(reads(plain, hinted, 1.4, voice, true), (stop.to_owned(), 2));
+            }
+            assert_eq!(reads(plain, hinted, 1.4, Is::Another, true), (plain.to_owned(), 1), "a colleague's voice is not worth it");
+            assert_eq!(reads(plain, hinted, 3.0, Is::Unsure, true), (plain.to_owned(), 1), "a sentence is no lone stop");
+            assert_eq!(reads(plain, hinted, 1.4, Is::Unsure, false), (plain.to_owned(), 1), "they are still talking");
+        }
+        // A colleague's "छोड़ो ना": the hint, but Whisper was not sure of it.
+        assert_eq!(sure_reads("Chulu na.", "Ruko. Ruko.", 0.49, 1.4, Is::Unsure, true), ("Chulu na.".to_owned(), 2));
+        assert_eq!(sure_reads("My database.", "Ruko.", 0.58, 1.4, Is::Unsure, true).0, "Ruko.");
+        // Nothing but a stop is taken from the second reading.
+        for hinted in ["My database.", "Ruko wala.", "Stop.", "Haan.", "Okay.", "", "I said ruko to him."] {
+            assert_eq!(reads("My database.", hinted, 1.4, Is::Unsure, true), ("My database.".to_owned(), 2), "{hinted}");
+        }
+        // Words that mean something already are read once.
+        for plain in ["Stop.", "Ruko.", "No, the other file.", "Okay.", "Haan.", "", "Wisp, open Slack."] {
+            assert_eq!(reads(plain, "Ruko.", 1.4, Is::Them, true), (plain.to_owned(), 1), "{plain}");
+        }
     }
 
     #[test]
