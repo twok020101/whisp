@@ -605,6 +605,8 @@ const WAIT: &[&str] = &[
     "wait", "wait a minute", "wait a second", "hold on", "hold on a second", "hold on a minute", "hang on", "hang on a second", "one second",
     "one minute", "one moment", "just a second", "just a minute", "just a moment", "give me a second", "give me a minute", "ek minute",
     "ek second", "zara ruko", "thoda ruko", "ek minute ruko", "ek second ruko",
+    // What whisp's own model writes for "एक minute रुको" with English set.
+    "one minute wait", "one minute ruko",
 ];
 
 /// Drops the running task for what follows.
@@ -863,6 +865,11 @@ mod tests {
             assert!(matches!(working(way, THEM), Meant::Stop | Meant::Wait), "{way}: {:?}", working(way, THEM));
         }
         assert_eq!(working("The rook takes the bishop.", THEM), Meant::NeedsName);
+        for way in ["1 minute, wait.", "1 minute Ruko.", "1 minute, Ruko."] {
+            assert_eq!(working(way, THEM), Meant::Wait, "{way}");
+            assert_eq!(working(way, UNSURE), Meant::Perhaps, "{way}");
+        }
+        assert_eq!(working("1 minute before.", THEM), Meant::NeedsName);
     }
 
     #[test]
