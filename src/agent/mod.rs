@@ -912,7 +912,8 @@ impl VoiceFront {
             let begin = Begin { from: rec.buffer.len(), patience_s: Some(ANSWER_S), ..begin(&hearing, &rec.buffer) };
             (hearing.clone(), Listen::new(begin, Arc::new(move |sound| hearing.words(sound, hearing.whose(sound))), Box::new(|text| Some(text.to_owned()))))
         };
-        let (mut hearing, mut heard) = listen(Kind::FollowUp);
+        // The key at a question that stood silent already is what opened this microphone.
+        let (mut hearing, mut heard) = listen(if question.by_key() { Kind::Key } else { Kind::FollowUp });
         let (mut levels, mut started, mut held, mut ended) = (Vec::new(), Instant::now(), false, None);
         while ended.is_none() {
             std::thread::sleep(Duration::from_millis(100));

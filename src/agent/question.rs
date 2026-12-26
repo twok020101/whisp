@@ -158,6 +158,11 @@ impl Question {
         self.state().down.is_some()
     }
 
+    /// Whether what is being heard now is said with the key.
+    pub fn by_key(&self) -> bool {
+        self.state().pressed
+    }
+
     /// Whether what was just heard was said with the key, so it is them.
     pub fn pressed(&self) -> bool {
         std::mem::take(&mut self.state().pressed)
@@ -261,7 +266,7 @@ mod tests {
         assert!(q.key(Down, t));
         assert!(q.wants_to_speak() && q.held());
         assert_eq!(q.wait(LONG, &AtomicBool::new(false)), Told::Speak);
-        assert!(!q.wants_to_speak(), "listened to once per press");
+        assert!(!q.wants_to_speak() && q.by_key(), "listened to once per press, as theirs");
         // Held: letting go ends the answer. Tapped: a pause does.
         assert!(q.key(Up, t + Duration::from_secs(1)));
         assert!(q.said() && !q.said() && !q.held());
