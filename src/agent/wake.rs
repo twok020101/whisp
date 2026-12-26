@@ -443,6 +443,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     pending.clear();
                     heads.reset();
                     lately.clear();
+                    looks.clear();
                 }
                 if busy.load(Ordering::Relaxed) {
                     heads.reset();
