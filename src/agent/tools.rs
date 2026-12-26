@@ -1082,7 +1082,7 @@ mod tests {
     #[test]
     fn only_a_clear_yes_goes_ahead() {
         let b = bench("unclear", true, Arc::new(NoScreen));
-        let file = b.dir.join("home/old.txt");
+        let file = b.dir.join("home/Projects/old.txt");
         std::fs::write(&file, "").unwrap();
         let delete = || b.tools.call("run", &json!({"command": format!("rm {}", file.display())}));
         let answers = |answer, said, whose| *b.front.answer.lock().unwrap() = (answer, said, whose);

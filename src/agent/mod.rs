@@ -3849,7 +3849,8 @@ mod tests {
     fn asked_to_delete(name: &str) -> (Desk, PathBuf) {
         let d = Desk::new(name, "clean up");
         d.s.quiet.store(true, Ordering::Relaxed);
-        let file = std::env::temp_dir().join(format!("whisp-yes-{name}-{}", std::process::id()));
+        // Not `temp_dir()`: a Mac's is a folder whisp may not delete in, so it wouldn't even ask.
+        let file = PathBuf::from(format!("/tmp/whisp-yes-{name}-{}", std::process::id()));
         std::fs::write(&file, "").unwrap();
         d.order(Order::Step(Box::leak(format!("rm {}", file.display()).into_boxed_str())));
         let started = Instant::now();
