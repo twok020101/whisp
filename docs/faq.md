@@ -40,6 +40,20 @@ them off in Settings → Meetings. WhatsApp and FaceTime are off until you switc
 names work on Teams only today; other apps get `Speaker 1`, `Speaker 2`. Names for other apps are the most wanted contribution: see
 [CONTRIBUTING.md](../CONTRIBUTING.md).
 
+## Does the voice agent work in a noisy office?
+
+Better than it did, not perfectly. It goes by the voice of whoever said the name or pressed the key,
+cuts other people out, and no longer waits for the room to go quiet. So far that is tested in a
+simulated office only, where about half of all requests came out right, against a fifth before. The
+key is surer than the name in a loud room, and holding it is surest. [How it hears only
+you](hearing-you.md) says what colleagues' talk can and cannot do, and what doesn't work yet.
+
+## The agent misheard me. What can I send?
+
+`whisp logs --bundle --recordings` puts the last three days of logs, your settings and your last ten
+requests, as sound, into a zip on the Desktop. Your colleagues may be in those recordings, so listen
+before you attach it to a bug report. Without `--recordings` it holds no sound.
+
 ## How much memory does it use?
 
 About 160 MB when idle, for Whisp.app and the engine together, with the agent on and listening for
