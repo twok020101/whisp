@@ -4,14 +4,15 @@
 //! about 30 MB between uses instead of about 1 GB.
 
 use std::ffi::{c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+    WhisperVadContextParams, WhisperVadParams,
 };
 
 use crate::audio::WHISPER_RATE;
@@ -239,7 +240,15 @@ impl Transcriber {
             if text.is_empty() || seg.no_speech_probability() > 0.8 {
                 continue;
             }
-            if is_hallucination(&text) && !(opts.i_use && is_goodbye(&text) && confidence >= SURE_GOODBYE) {
+            // Whisper writes "Thank you." over silence, and now and then "Okay." or "Yes." over
+            // noise, and is about as sure of them as of real ones: the voice detector decides.
+            let voice = || has_voice(&self.vad_model, samples);
+            let doubtful = if is_hallucination(&text) {
+                !(opts.i_use && is_goodbye(&text) && voice() == Some(true))
+            } else {
+                !opts.vad && confidence < UNSURE && plain_words(&text).len() == 1 && voice() == Some(false)
+            };
+            if doubtful {
                 log::debug!("left out \"{text}\" ({confidence:.2} sure): Whisper writes that over silence");
                 continue;
             }
@@ -461,8 +470,23 @@ fn plain_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
-/// How sure Whisper must be of a "Thank you" or "Bye" for whisp to believe you dictated it.
-const SURE_GOODBYE: f32 = 0.8;
+/// A lone word Whisper is less sure of than this counts only when a voice is heard with it.
+const UNSURE: f32 = 0.8;
+
+/// Whether anyone speaks in `samples`, says the voice detector (the one meetings use). None when
+/// it can't be asked: its file isn't there.
+fn has_voice(vad_model: &Path, samples: &[f32]) -> Option<bool> {
+    let path = vad_model.to_str().filter(|_| vad_model.exists())?;
+    let louder = crate::audio::leveled(samples); // it misses whispers otherwise
+    let mut on_cpu = WhisperVadContextParams::new();
+    on_cpu.set_use_gpu(false);
+    let mut params = WhisperVadParams::new();
+    params.set_min_speech_duration(100); // "Bye" is short
+    WhisperVadContext::new(path, on_cpu)
+        .and_then(|mut vad| vad.segments_from_samples(params, &louder))
+        .ok()
+        .map(|speech| speech.num_segments() > 0)
+}
 
 /// All there is to a short reply, but also what Whisper writes over silence.
 fn is_goodbye(text: &str) -> bool {
@@ -616,6 +640,7 @@ mod tests {
     fn a_dictated_goodbye_can_be_told_apart() {
         assert!(is_goodbye("Thank you.") && is_goodbye("Bye!"));
         assert!(!is_goodbye("Thank you for watching.") && !is_goodbye("you"));
+        assert_eq!(has_voice(Path::new("/no/such/model"), &[0.0; 16_000]), None);
     }
 
     #[test]

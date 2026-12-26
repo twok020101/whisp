@@ -15,18 +15,20 @@ your dictionary where nobody said them. The average keeps most of the gain and l
 
 ## What it changes
 
-Words written wrong, on a MacBook Air (M3, 16 GB), each with the window described below:
+Words written wrong, on a MacBook Air (M3, 16 GB), whisp's model with the windows described below:
 
 | | Whisper large-v3-turbo | whisp's model |
 |---|---|---|
 | Indian English, 256 recordings | 4.1% | 2.9% |
 | English in accents from around the world, 240 recordings | 19.0% | 13.7% |
-| Hindi (all with the full window) | 34.1% | 16.2% |
+| Hindi, 100 recordings | 34.1% | 17.0% |
+| Hindi with the language on automatic, 60 of them | 40.5% (8 written as English) | 15.3% (none) |
 | Names from a names list, 49 spoken by computer voices | 42 right | 44 right |
 
 It is not better at everything. With a names list, an everyday word that is also a name on it gets
-a capital more often ("The Cursor is stuck"): in 6 of 40 sentences made to provoke that, against 1
-before.
+a capital more often ("Family is the Bedrock of a good life"): in 2 of 40 sentences made to provoke
+that, against 1 before. English after a stretch of Hindi was once written in Hindi letters, in 1 of
+60 recordings that took turns.
 
 ## Short dictations
 
@@ -48,6 +50,12 @@ audio it is; it has to be squeezed to the shorter window instead, or the model r
 changes that while it is built ([`patches/whisper.cmake`](../patches/whisper.cmake)). And the model
 writes its time marks as if the window were still 30 seconds, so whisper.cpp could take the end of
 a sentence for the end of the clip and drop the next one. Short windows run without time marks.
+
+## Silence
+
+Whisper writes "Thank you." over silence, and is as sure of it as when someone says it. So whisp
+believes a lone "Thank you" or "Bye" only when the voice detector that meetings use hears someone
+speak. A lone word Whisper is unsure of ("Okay." over a fan) is checked the same way.
 
 ## Using another model
 
