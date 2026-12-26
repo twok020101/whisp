@@ -196,8 +196,8 @@ fn perhaps(said: Said, text: &str, now: Now) -> Meant {
         Said::Stop { plain: true } if !to_somebody(text) => Meant::Stop,
         Said::StopThen => Meant::Stop,
         Said::Stop { .. } => twice(Meant::Stop),
-        Said::Quiet { plain: true } => Meant::Quiet { all: true },
-        Said::Quiet { .. } => twice(Meant::Quiet { all: false }),
+        Said::Quiet { plain: true } if !to_somebody(text) => Meant::Quiet { all: true },
+        Said::Quiet { plain } => twice(Meant::Quiet { all: plain }),
         Said::Wait => twice(Meant::Wait),
         Said::No => twice(Meant::No),
         // Only a voice whisp knows may throw work away for other work.
@@ -1058,6 +1058,9 @@ mod tests {
         assert_eq!(meant("Okay, thanks.", now(Doing::Working, THEM)), Meant::Nothing);
         assert_eq!(working("Got it.", THEM), Meant::Quiet { all: false }, "the voice ends, the work does not");
         assert_eq!(working("Be quiet.", UNSURE), Meant::Quiet { all: true });
+        for said in ["Shut up, yaar.", "चुप रहो यार।"] {
+            assert_eq!(working(said, UNSURE), Meant::Perhaps, "{said:?} names who it is for");
+        }
         assert_eq!(working("Got it.", UNSURE), Meant::Perhaps);
     }
 

@@ -2391,7 +2391,9 @@ impl Session {
             }
             w.doubts += 1;
         }
-        if !self.core.tools.meanwhile.add(&text, sure) {
+        let meanwhile = &self.core.tools.meanwhile;
+        let told = if sure || kind != Kind::More { meanwhile.add(&text, sure) } else { meanwhile.add_rest(&text) };
+        if !told {
             self.ask(kind, text, (!sure).then_some(whose), by);
             return;
         }
@@ -3472,7 +3474,8 @@ mod tests {
             d.order(Order::Step("echo mailing"));
             d.told_nothing();
             d.hears(Kind::More, rest, Is::Unsure);
-            assert!(d.told().contains(&format!("The user just said: \"{rest}\"")), "the name was said before it");
+            let told = d.told();
+            assert!(told.contains(rest) && told.contains("Most likely it is the rest"), "the name was said before it: {told}");
             assert!(!d.s.speaker.held(Hold::Waiting));
             // And when nothing comes, it goes on.
             d.hears(Kind::Wake, first, Is::Them);

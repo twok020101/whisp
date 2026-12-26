@@ -343,6 +343,17 @@ fn a_task_that_is_carried_on_is_still_its_askers() {
     assert!(o.d.told().contains("open Chess"));
     assert_eq!(o.asker(), Some(ANA));
     o.d.s.on_escape();
+    // The colleague's own request in between.
+    let mut o = Office::at_work("carry-on-later", true);
+    o.asks(Kind::Wake, ANA, "Hey Wisp, stop.");
+    o.asks(Kind::Wake, ANA, "Hey Wisp, what's the score?");
+    assert!(o.d.told().contains("the score"));
+    o.answers("Two nil.");
+    assert_eq!(o.asker(), Some(ANA));
+    o.takes(Event::CarryOn);
+    assert!(o.d.told().contains(ASKED));
+    assert_eq!(o.asker(), Some(OWNER));
+    o.d.s.on_escape();
 }
 
 #[test]
@@ -539,7 +550,7 @@ fn what_a_colleague_says_while_it_waits_for_the_rest_is_no_order() {
         } else {
             // It may be the asker's own "the March one", so the task hears of it, with the doubt.
             let told = o.d.told();
-            assert!(told.contains(said) && told.contains("may be meant for someone else"), "{told}");
+            assert!(told.contains(said) && told.contains("others talk in this room"), "{told}");
         }
         o.d.s.on_escape();
     }
