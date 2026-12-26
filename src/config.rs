@@ -191,7 +191,7 @@ pub struct Dictation {
     /// Hands-free dictation (a tap of the key) finishes by itself after this many seconds of
     /// silence once you have said something. 0 turns it off (then the next press finishes it).
     pub auto_stop_seconds: f32,
-    /// Show the words as you speak (re-transcribes the recent audio about once a second).
+    /// Show the words as you speak (re-transcribes the recent audio every few seconds).
     pub live_preview: bool,
     /// A small floating panel at the bottom of the screen while you dictate: the level, the
     /// words so far, the pause countdown, then what was pasted.

@@ -160,6 +160,19 @@ pub fn fetch_in_background() {
     });
 }
 
+/// How much freed GPU memory MLX may keep for reuse. Left alone it keeps nearly all of it: each
+/// piece of a sentence needs buffers of new sizes, so whisp grew to several GB while speaking.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const KEEP_FOR_REUSE: usize = 256 << 20;
+
+/// Sets that limit. Call after `use_metallib` and before the model loads.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub fn limit_memory() {
+    if let Err(e) = mlx_rs::memory::set_cache_limit(KEEP_FOR_REUSE) {
+        log::warn!("natural voice: limiting its memory: {e}");
+    }
+}
+
 /// Points MLX at the downloaded GPU kernels. Call before the first MLX operation.
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn use_metallib() {
@@ -241,6 +254,7 @@ impl Voice {
         }
         if st.engine.is_none() {
             use_metallib();
+            limit_memory();
             let t = std::time::Instant::now();
             match Engine::load(&model_dir()) {
                 Ok(e) => {
@@ -308,6 +322,10 @@ impl Voice {
             let st = &mut self.state;
             if st.engine.is_some() && st.last_spoke.is_none_or(|t| t.elapsed() > self.idle) {
                 st.engine = None;
+                // What the engine used is only freed for reuse: hand it back to the system.
+                if let Err(e) = mlx_rs::memory::clear_cache() {
+                    log::warn!("natural voice: freeing its memory: {e}");
+                }
                 log::info!("natural voice unloaded after {} idle minutes", self.idle.as_secs() / 60);
             }
         }

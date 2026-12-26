@@ -4681,6 +4681,7 @@ dependencies = [
  "futures-util",
  "hound",
  "log",
+ "mlx-rs",
  "objc2",
  "objc2-app-kit",
  "objc2-core-audio",

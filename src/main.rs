@@ -1097,6 +1097,7 @@ fn say_natural(text: &str, out: Option<&std::path::Path>) -> Result<()> {
         anyhow::bail!("the natural voice isn't downloaded yet: run `whisp voice download`");
     }
     voice::use_metallib();
+    voice::limit_memory();
     let t = std::time::Instant::now();
     let engine = voice::Engine::load(&voice::model_dir())?;
     println!("  loaded in {:.1}s", t.elapsed().as_secs_f32());
