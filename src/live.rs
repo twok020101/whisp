@@ -266,7 +266,7 @@ fn meter(
         };
         status::set_auto_stop_in(countdown);
         if show_overlay {
-            overlay::show(&overlay::State {
+            overlay::show_unless(&stop, &overlay::State {
                 phase: overlay::Phase::Listening,
                 text: partial.lock().map(|p| p.clone()).unwrap_or_default(),
                 levels: levels.clone(),

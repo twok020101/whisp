@@ -7,6 +7,7 @@
 
 use std::io::Write;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,10 @@ pub struct State {
     pub seconds: f32,
     /// What is being recorded (captions only: the call's title).
     pub title: String,
+    /// Other people are talking while the agent listens, so a pause may not end it.
+    pub crowded: bool,
+    /// One short line on what to do now ("Tap right ⌘ to send").
+    pub hint: String,
 }
 
 struct Proc {
@@ -107,9 +112,6 @@ fn spawn() -> Option<Proc> {
 }
 
 fn send(state: &State) {
-    if let Ok(mut l) = LAST.lock() {
-        *l = Some(state.clone());
-    }
     if crate::serve::serving() {
         // Whisp.app draws the pill, captions and agent panel itself.
         crate::serve::overlay(state);
@@ -139,69 +141,106 @@ fn send(state: &State) {
     }
 }
 
+/// What there is to show, in layers: a recording, a dictation or a moment's message covers a
+/// call's captions, and they come back when it goes.
+struct Screen {
+    top: Option<State>,
+    /// Counts the changes to `top`, so that a moment's message takes down only itself.
+    turn: u64,
+    /// Live captions while a call is recorded.
+    captions: Option<State>,
+    /// You are sharing your screen: the captions stay off it until you stop. (macOS no longer
+    /// keeps windows out of screen shares itself; Teams records everything on screen.)
+    sharing: bool,
+    /// What the panel was told last.
+    shown: Option<State>,
+}
+
+static SCREEN: Mutex<Screen> = Mutex::new(Screen::new());
+
+impl Screen {
+    const fn new() -> Self {
+        Screen { top: None, turn: 0, captions: None, sharing: false, shown: None }
+    }
+
+    fn put(&mut self, top: Option<State>) -> u64 {
+        self.top = top;
+        self.turn += 1;
+        self.turn
+    }
+
+    fn now(&self) -> State {
+        match &self.top {
+            Some(top) => top.clone(),
+            None if self.sharing => State::default(),
+            None => self.captions.clone().unwrap_or_default(),
+        }
+    }
+}
+
+/// Makes a change and shows what comes of it. One at a time, so that the panel never gets an
+/// older state after a newer one.
+fn change<R>(how: impl FnOnce(&mut Screen) -> R) -> R {
+    let mut screen = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+    let r = how(&mut screen);
+    let now = screen.now();
+    if screen.shown.as_ref() != Some(&now) {
+        send(&now);
+        screen.shown = Some(now);
+    }
+    r
+}
+
+/// What the panel shows now, for an app that has just connected.
+pub fn now() -> State {
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner()).now()
+}
+
 /// Shows (or updates) the overlay.
 pub fn show(state: &State) {
-    send(state);
+    change(|s| s.put(Some(state.clone())));
+}
+
+/// Shows a recording, unless it is `over`: the thread that draws it is a moment behind, and a
+/// "Listening" drawn after the microphone closed would stay up until something else came.
+pub fn show_unless(over: &AtomicBool, state: &State) {
+    change(|s| {
+        if !over.load(Ordering::Relaxed) {
+            s.put(Some(state.clone()));
+        }
+    });
 }
 
 /// Live captions while a call is recorded (`None` when it ends). A dictation in progress keeps
 /// the panel; the captions come back when it is done.
 pub fn meeting(state: Option<State>) {
-    if let Ok(mut m) = MEETING.lock() {
-        *m = state.clone();
-    }
-    let dictating = LAST.lock().map(|l| l.as_ref().is_some_and(|s| !matches!(s.phase, Phase::Hidden | Phase::Meeting))).unwrap_or(false);
-    if !dictating {
-        send(&captions(state));
-    }
+    change(|s| s.captions = state);
 }
-
-/// You are sharing your screen: the captions stay off it until you stop. (macOS no longer keeps
-/// windows out of screen shares itself; Teams records everything on screen.)
-static SHARING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_sharing(on: bool) {
-    if SHARING.swap(on, std::sync::atomic::Ordering::Relaxed) == on {
-        return;
-    }
-    if on {
+    if change(|s| std::mem::replace(&mut s.sharing, on)) != on && on {
         log::info!("you are sharing your screen: captions hidden until you stop");
     }
-    let back = MEETING.lock().ok().and_then(|m| m.clone());
-    meeting(back);
 }
-
-/// The captions to show, or nothing while the screen is shared.
-fn captions(state: Option<State>) -> State {
-    if SHARING.load(std::sync::atomic::Ordering::Relaxed) {
-        return State::default();
-    }
-    state.unwrap_or_default()
-}
-
-/// The captions to go back to when a dictation's panel closes.
-static MEETING: Mutex<Option<State>> = Mutex::new(None);
 
 /// Shows a last state for a moment, then hides the overlay.
 pub fn flash(state: State, for_how_long: Duration) {
-    send(&state);
+    let mine = change(|s| s.put(Some(state)));
     std::thread::spawn(move || {
         std::thread::sleep(for_how_long);
         // Only hide it if nothing newer (a new dictation) has been shown since.
-        if LAST.lock().map(|l| *l == Some(state.clone())).unwrap_or(false) {
-            hide();
-        }
+        change(|s| {
+            if s.turn == mine {
+                s.put(None);
+            }
+        });
     });
 }
 
 /// Hides the panel, or goes back to the call's captions if one is being recorded.
 pub fn hide() {
-    let back = MEETING.lock().ok().and_then(|m| m.clone());
-    send(&captions(back));
+    change(|s| s.put(None));
 }
-
-/// What was shown last, so `flash` knows whether to hide it.
-static LAST: Mutex<Option<State>> = Mutex::new(None);
 
 /// Shortens text to its last `max` characters, at a word boundary, so the newest words show.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -226,35 +265,40 @@ pub fn run() -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    fn shown() -> Phase {
-        LAST.lock().unwrap().as_ref().map(|s| s.phase).unwrap_or_default()
+    fn says(phase: Phase, text: &str) -> State {
+        State { phase, text: text.into(), ..State::default() }
     }
 
     #[test]
     fn captions_give_way_to_dictation_and_come_back() {
-        let captions = |text: &str| State { phase: Phase::Meeting, text: text.into(), ..State::default() };
-        meeting(Some(captions("Others: hello")));
-        assert_eq!(shown(), Phase::Meeting);
-        show(&State { phase: Phase::Listening, ..State::default() });
-        meeting(Some(captions("Others: still talking")));
-        assert_eq!(shown(), Phase::Listening, "a dictation keeps the panel");
-        hide();
-        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: still talking"));
-        meeting(None);
-        assert_eq!(shown(), Phase::Hidden);
-        hide();
-        assert_eq!(shown(), Phase::Hidden);
-
+        let mut s = Screen::new();
+        s.captions = Some(says(Phase::Meeting, "Others: hello"));
+        assert_eq!(s.now().phase, Phase::Meeting);
+        s.put(Some(says(Phase::Listening, "")));
+        s.captions = Some(says(Phase::Meeting, "Others: still talking"));
+        assert_eq!(s.now().phase, Phase::Listening, "a dictation keeps the panel");
+        s.put(None);
+        assert_eq!(s.now().text, "Others: still talking");
         // Sharing the screen hides the captions and they come back after.
-        meeting(Some(captions("Others: hi")));
-        set_sharing(true);
-        assert_eq!(shown(), Phase::Hidden);
-        meeting(Some(captions("Others: more")));
-        assert_eq!(shown(), Phase::Hidden, "new captions stay off the shared screen");
-        set_sharing(false);
-        assert_eq!(shown(), Phase::Meeting);
-        assert_eq!(LAST.lock().unwrap().as_ref().map(|s| s.text.clone()).as_deref(), Some("Others: more"));
-        meeting(None);
+        s.sharing = true;
+        assert_eq!(s.now().phase, Phase::Hidden);
+        s.captions = Some(says(Phase::Meeting, "Others: more"));
+        assert_eq!(s.now().phase, Phase::Hidden, "new captions stay off the shared screen");
+        s.put(Some(says(Phase::Listening, "")));
+        assert_eq!(s.now().phase, Phase::Listening, "a dictation still shows");
+        s.put(None);
+        s.sharing = false;
+        assert_eq!(s.now().text, "Others: more");
+        s.captions = None;
+        assert_eq!(s.now(), State::default());
+    }
+
+    #[test]
+    fn a_recording_that_is_over_is_not_drawn_again() {
+        let mine = says(Phase::Listening, "only this test says so");
+        let over = AtomicBool::new(true);
+        show_unless(&over, &mine);
+        assert_ne!(now(), mine);
         assert!(PROC.lock().unwrap().is_none(), "tests must never start the overlay process");
     }
 
@@ -274,11 +318,14 @@ mod tests {
             auto_stop_in: Some(1.2),
             seconds: 3.0,
             title: "Teams call".into(),
+            crowded: true,
+            hint: "Others are talking. Tap right ⌘ to send.".into(),
         };
         let line = serde_json::to_string(&s).unwrap();
         assert!(!line.contains('\n'));
         assert_eq!(serde_json::from_str::<State>(&line).unwrap(), s);
-        assert_eq!(serde_json::from_str::<State>("{}").unwrap().phase, Phase::Hidden);
+        let bare = serde_json::from_str::<State>("{}").unwrap();
+        assert_eq!((bare.phase, bare.crowded), (Phase::Hidden, false));
     }
 
     #[test]

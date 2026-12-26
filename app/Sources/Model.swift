@@ -10,6 +10,10 @@ struct OverlayState: Equatable {
     var autoStopIn: Double?
     var seconds: Double = 0
     var title = ""
+    /// Others are talking while the agent listens, so a pause may not end it.
+    var crowded = false
+    /// One short line on what to do now, written by the engine.
+    var hint = ""
 
     init() {}
     init(_ o: [String: Any]) {
@@ -20,10 +24,12 @@ struct OverlayState: Equatable {
         autoStopIn = (o["auto_stop_in"] as? NSNumber)?.doubleValue
         seconds = (o["seconds"] as? NSNumber)?.doubleValue ?? 0
         title = o["title"] as? String ?? ""
+        crowded = o["crowded"] as? Bool ?? false
+        hint = o["hint"] as? String ?? ""
     }
 
     var isAgent: Bool { ["thinking", "acting", "speaking", "asking"].contains(phase) }
-    /// The agent's, also while it listens in the same pill as dictation: its button stops the agent.
+    /// The agent's, also while it listens in the same pill as dictation.
     var fromAgent: Bool { isAgent || title == "whisp" }
 }
 
@@ -376,6 +382,10 @@ final class AppModel: ObservableObject {
     func recordRoom() { engine.request("meeting", ["room": true], done: report) }
     func agentListen() { engine.request("agent_listen", done: report) }
     func agentStop() { engine.request("agent_stop") }
+    /// Sends what is being said now, without waiting for a pause.
+    func agentSend() { engine.request("agent_send") }
+    /// Forgets what is being said. What the agent is working on goes on.
+    func agentDiscard() { engine.request("agent_discard") }
     func setAgent(_ on: Bool) {
         engine.request("agent", ["on": on]) { r in
             self.report(r)

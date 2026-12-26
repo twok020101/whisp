@@ -23,6 +23,7 @@ pub mod instant;
 pub mod mcp;
 pub mod owner;
 pub mod memory;
+mod pill;
 pub mod policy;
 pub mod projects;
 pub mod shell;
@@ -2236,6 +2237,9 @@ fn meter(
     let mut reading: Option<(f32, Instant)> = None;
     let mut said: Option<(f32, String)> = None;
     let mut wait = pause_s;
+    // For the pill: what was understood so far, and the key that sends it.
+    let mut words = String::new();
+    let key = pill::key();
     while !stop.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
         let fresh = buffer.copy_from(read);
@@ -2260,6 +2264,7 @@ fn meter(
                 reading = None;
                 let request = (reader.request)(&text);
                 (reader.open_first)(&request);
+                words = request.clone();
                 // Only when nothing was said since does it cover the whole recording.
                 if covers == spoken {
                     wait = turn::wait_after(&request, pause_s);
@@ -2287,14 +2292,9 @@ fn meter(
         let heard = pause.frame(rms, secs, hands_free.then_some(wait));
         spoke.store(pause.heard_speech(), Ordering::Relaxed);
         if show {
-            overlay::show(&overlay::State {
-                phase: overlay::Phase::Listening,
-                levels: levels.clone(),
-                hands_free,
-                seconds: started.elapsed().as_secs_f32(),
-                title: "whisp".into(),
-                ..Default::default()
-            });
+            let crowded = false; // for the end-of-turn code to say
+            let seconds = started.elapsed().as_secs_f32();
+            overlay::show_unless(&stop, &pill::listening(pill::Listening { levels: levels.clone(), seconds, hands_free, words: &words, crowded, key: &key }));
         }
         if let Some(wait) = follow_up {
             if !pause.heard_speech() && started.elapsed().as_secs_f32() > wait {
