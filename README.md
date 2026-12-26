@@ -186,10 +186,12 @@ be to count as background. `only_my_voice = false` turns it all off.
   your terminal app under System Settings → Privacy & Security → Screen & System Audio Recording
   ("System Audio Recording Only"); without it the call is silent and whisp says so after three
   minutes. Mic lines that just repeat what Teams played through your speakers are dropped.
-- **Languages:** each chunk is checked for English or Hindi (Whisper's Urdu counts as Hindi, so
-  Hindi is written in Devanagari, never Urdu script). Hinglish keeps its English words in English
-  ("कल की meeting में…"). A clip too short to tell follows the last language whisp was sure of.
-  Notes are written in English.
+- **Languages:** people may switch between English, Hindi and Hinglish from one sentence to the
+  next. Every phrase (2 to 5 seconds) is checked for English or Hindi, and each stretch in one
+  language is transcribed by itself: English in English letters, Hindi in Devanagari (Whisper's
+  Urdu counts as Hindi). English words inside a Hindi sentence come out in either. A phrase too
+  short to tell follows the last language whisp was sure of. This needs whisp's own speech model;
+  another one is asked once per chunk. Notes are written in English.
 - **Live captions:** while a call is recorded, a small floating panel shows the last line said and
   the words being said now, with who said them (about every 1.5 s; the careful pass follows every
   15 s). The Now screen shows the same. Drag the panel anywhere (it stays there
@@ -433,7 +435,7 @@ auto_record = true
 apps = ["com.microsoft.teams", "us.zoom", "com.tinyspeck.slackmacgap", "Cisco-Systems.Spark",
         "com.webex", "meet.google.com", "teams.microsoft.com"]
 my_name = "Me"
-language = "auto"            # per-chunk detection (English / Hindi)
+language = "auto"            # English or Hindi, phrase by phrase
 chunk_seconds = 15
 end_after_seconds = 20
 notes_dir = "/Users/you/Notes/whisp"

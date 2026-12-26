@@ -308,8 +308,12 @@ fn record(
             status::push_alert("No sound from the call".to_owned(), NO_CALL_SOUND.to_owned());
         }
 
-        let mic_audio = std::mem::take(&mut pending_mic);
-        let app_audio = std::mem::take(&mut pending_app);
+        // A sentence still being said waits for its end, so no word is cut in two.
+        let len = if stopping || becomes_room { len } else { focus::pause_near_end(&pending_mic, &pending_app, WAIT_FOR_PAUSE_S) };
+        let next_mic = pending_mic.split_off(len.min(pending_mic.len()));
+        let next_app = pending_app.split_off(len.min(pending_app.len()));
+        let mic_audio = std::mem::replace(&mut pending_mic, next_mic);
+        let app_audio = std::mem::replace(&mut pending_app, next_app);
         let opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: true };
         // Only sound goes to Whisper: over silence (a muted call) it invents words.
         let app_keep = focus::audible(&app_audio);
@@ -571,6 +575,8 @@ const NAMED_SHARE: f32 = 0.8;
 /// How often the live captions re-read the words being said, and how much of them.
 const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
 const PREVIEW_SECONDS: usize = 6;
+/// How much of the end of a chunk may wait for the next one, to end in a pause.
+const WAIT_FOR_PAUSE_S: f32 = 5.0;
 /// Characters of each caption line: two lines fit the floating panel.
 const CAPTION_CHARS: usize = 64;
 
@@ -646,7 +652,9 @@ fn preview(stt: &Transcriber, tracks: &Tracks, mic_focus: &Focus, cfg: &Config, 
     // Something kept in the last two seconds: someone is talking now.
     let talking = |keep: &[std::ops::Range<usize>], len: usize| keep.iter().any(|r| r.end + 2 * WHISPER_RATE as usize > len);
     let say = |audio: &[f32], keep: &[std::ops::Range<usize>]| -> Option<String> {
-        let text = crate::stt::join_text(&transcribe_kept(stt, audio, keep, opts).ok()?);
+        let mut pieces = stt.transcribe(&focus::join(audio, keep), opts).ok()?;
+        pieces.retain(|p| !stt::is_prompt_echo(&p.text, opts.words));
+        let text = crate::stt::join_text(&pieces);
         let text = crate::dictionary::apply(text.trim(), &crate::dictionary::replacements(&cfg.dictation));
         (!text.is_empty()).then_some(text)
     };
@@ -675,14 +683,25 @@ fn transcribe_kept(stt: &Transcriber, audio: &[f32], keep: &[std::ops::Range<usi
     if keep.is_empty() {
         return Ok(Vec::new());
     }
-    let joined = focus::join_mapped(audio, keep);
-    let back = |ms: u64| (joined.original(ms_index(ms)) as u64) * 1000 / u64::from(WHISPER_RATE);
-    Ok(stt
-        .transcribe(&joined.samples, opts)?
-        .into_iter()
-        .filter(|p| !stt::is_prompt_echo(&p.text, opts.words))
-        .map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p })
-        .collect())
+    let mut pieces = stt.transcribe_mixed(&focus::join_mapped(audio, keep), opts)?;
+    pieces.retain(|p| !stt::is_prompt_echo(&p.text, opts.words));
+    Ok(pieces)
+}
+
+/// A whole recording, read the way a meeting is: in chunks that end in a pause.
+pub fn transcribe_recording(stt: &Transcriber, audio: &[f32], chunk_seconds: u32, opts: &Options) -> Result<Vec<Piece>> {
+    let chunk = chunk_seconds.max(5) as usize * WHISPER_RATE as usize;
+    let (mut from, mut read, mut out) = (0, 0, Vec::new());
+    while read < audio.len() {
+        read = (read + chunk).min(audio.len());
+        let waiting = &audio[from..read];
+        let end = if read == audio.len() { waiting.len() } else { focus::pause_near_end(waiting, &[], WAIT_FOR_PAUSE_S) };
+        let at_ms = from as u64 * 1000 / u64::from(WHISPER_RATE);
+        let pieces = transcribe_kept(stt, &waiting[..end], &focus::audible(&waiting[..end]), opts)?;
+        out.extend(pieces.into_iter().map(|p| Piece { start_ms: at_ms + p.start_ms, end_ms: at_ms + p.end_ms, ..p }));
+        from += end;
+    }
+    Ok(out)
 }
 
 fn ms_index(ms: u64) -> usize {

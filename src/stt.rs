@@ -4,6 +4,7 @@
 //! about 30 MB between uses instead of about 1 GB.
 
 use std::ffi::{c_int, c_void};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -16,6 +17,7 @@ use whisper_rs::{
 };
 
 use crate::audio::WHISPER_RATE;
+use crate::focus::Joined;
 
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +31,7 @@ pub struct Piece {
     pub confidence: f32,
 }
 
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
     /// "auto" or a language code.
     pub language: &'a str,
@@ -168,7 +171,7 @@ impl Transcriber {
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples, loaded.own).to_owned()
+            self.pick_language(&mut state, samples, loaded.own, false).to_owned()
         } else {
             opts.language.to_owned()
         };
@@ -233,7 +236,7 @@ impl Transcriber {
         }
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
-            let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
+            let text = seg.to_str_lossy().map(|t| whole_letters(t.trim())).unwrap_or_default();
             let n = seg.n_tokens();
             let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
             let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
@@ -269,7 +272,38 @@ impl Transcriber {
             });
         }
         loaded.last_used = Instant::now();
-        Ok(Some(pieces))
+        Ok(Some(without_repeats(pieces)))
+    }
+
+    /// Audio in which people may change language from one sentence to the next (meetings). With
+    /// the language on "auto", every phrase is asked for its own, and each stretch in one language
+    /// is transcribed by itself: heard as one, English among Hindi came out in Hindi letters and
+    /// Hindi among English was translated or left out.
+    pub fn transcribe_mixed(&self, audio: &Joined, opts: &Options) -> Result<Vec<Piece>> {
+        let runs = if opts.language == "auto" { self.languages(&audio.samples)? } else { vec![(0..audio.samples.len(), opts.language)] };
+        let mut out = Vec::new();
+        for (run, language) in runs {
+            let part = audio.part(run);
+            let back = |ms: u64| part.original(ms as usize * WHISPER_RATE as usize / 1000) as u64 * 1000 / u64::from(WHISPER_RATE);
+            let pieces = self.transcribe(&part.samples, &Options { language, ..*opts })?;
+            out.extend(pieces.into_iter().map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p }));
+        }
+        Ok(out)
+    }
+
+    /// The stretches of `samples` in one language each.
+    fn languages(&self, samples: &[f32]) -> Result<Vec<(Range<usize>, &'static str)>> {
+        let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
+        let loaded = self.ensure_loaded(&mut guard)?;
+        loaded.last_used = Instant::now();
+        let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
+        // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.
+        let phrases = if loaded.own { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
+        let picks = phrases.into_iter().map(|r| {
+            let lang = self.pick_language(&mut state, &samples[r.clone()], loaded.own, true);
+            (r, lang)
+        });
+        Ok(runs(picks))
     }
 
     /// The language "auto" was last sure of, if that was after `since`.
@@ -316,10 +350,12 @@ const SURE_SHARE: f32 = 0.75;
 const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// English or Hindi: whichever Whisper finds likelier, counting Urdu as Hindi. Returns the pick
-/// and whether it is sure.
-fn choose(en: f32, hindi: f32, speech_seconds: f32) -> (&'static str, bool) {
+/// and whether it is sure. Of a `phrase` in a longer talk it isn't when a third language is likely
+/// too: a mumbled Hindi one was half English and a third something else, and came out as English
+/// nobody had said.
+fn choose(en: f32, hindi: f32, speech_seconds: f32, phrase: bool) -> (&'static str, bool) {
     let lang = if hindi > en { "hi" } else { "en" };
-    let total = en + hindi;
+    let total = if phrase { 1.0 } else { en + hindi };
     let share = if total > 0.0 { en.max(hindi) / total } else { 0.0 };
     (lang, speech_seconds >= SURE_SECONDS && share >= SURE_SHARE)
 }
@@ -340,7 +376,7 @@ impl Transcriber {
     /// (spoken they are nearly the same language, written in different scripts), which writes
     /// Hindi in Urdu script, and short clips come out as anything. So whisp asks Whisper how likely
     /// each language is, counts Urdu as Hindi, and lets a short clip follow the last sure pick.
-    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool) -> &'static str {
+    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool, phrase: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
         // SAFETY: it only sets a number for this thread.
@@ -357,7 +393,7 @@ impl Transcriber {
             }
         };
         let at = |code: &str| whisper_rs::get_lang_id(code).and_then(|i| p.get(i as usize)).copied().unwrap_or(0.0);
-        let pick = choose(at("en"), at("hi") + at("ur"), seconds);
+        let pick = choose(at("en"), at("hi") + at("ur"), seconds, phrase);
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let lang = settle(pick, *recent);
         if pick.1 {
@@ -366,6 +402,18 @@ impl Transcriber {
         log::debug!("language: en {:.2}, hi {:.2}, ur {:.2}, {seconds:.1}s -> {lang}", at("en"), at("hi"), at("ur"));
         lang
     }
+}
+
+/// Neighbours in the same language made one.
+fn runs(phrases: impl Iterator<Item = (Range<usize>, &'static str)>) -> Vec<(Range<usize>, &'static str)> {
+    let mut out: Vec<(Range<usize>, &'static str)> = Vec::new();
+    for (phrase, lang) in phrases {
+        match out.last_mut() {
+            Some((run, l)) if *l == lang => run.end = phrase.end,
+            _ => out.push((phrase, lang)),
+        }
+    }
+    out
 }
 
 /// The audible parts of a clip, up to the 30 s Whisper looks at, so a chunk that starts with
@@ -464,6 +512,54 @@ fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
     let (before, after) = (&said[..at], &said[at + 2..]);
     let names = after.iter().filter(|w| *w != "and").count();
     names >= 4 && before.iter().chain(after).all(|w| w == "and" || known.contains(w))
+}
+
+/// Whisper writes when a sentence ended and listens on from there. Now and then that time is wrong
+/// (fifteen seconds of talk in a sixth of a second), so it hears the same words again. What it
+/// wrote the first time is left out.
+fn without_repeats(pieces: Vec<Piece>) -> Vec<Piece> {
+    // Nobody says more letters a second than this; 19 was the most in our recordings.
+    const LETTERS_A_SECOND: u64 = 40;
+    let again: Vec<bool> = pieces
+        .windows(2)
+        .map(|w| {
+            let words = plain_words(&w[0].text);
+            let next = plain_words(&w[1].text);
+            let said_again = words.iter().filter(|x| next.contains(x)).count();
+            let room = 20 + w[0].end_ms.saturating_sub(w[0].start_ms) * LETTERS_A_SECOND / 1000;
+            w[0].text.chars().count() as u64 > room && said_again * 2 >= words.len()
+        })
+        .collect();
+    let mut again = again.into_iter().chain(std::iter::once(false));
+    pieces.into_iter().filter(|_| !again.next().unwrap_or(false)).collect()
+}
+
+/// Hindi with its letters whole. whisp's own model now and then writes a part of a letter twice
+/// ("थोडड़ा", "फ्लााइट", about 1 word in 120), half of its bytes, or a letter of a neighbouring script.
+fn whole_letters(text: &str) -> String {
+    // The vowels as signs on a letter, and standing alone.
+    const SIGNS: &str = "ािीुूृॅेैॉोौ";
+    const ALONE: &str = "आइईउऊऋऍएऐऑओऔ";
+    const VIRAMA: char = '्';
+    let hindi = text.contains(|c| ('\u{900}'..='\u{97f}').contains(&c));
+    // Bengali, Gurmukhi and Gujarati have the same letters in the same places.
+    let own_script = |c: char| match c {
+        '\u{980}'..='\u{aff}' if hindi => char::from_u32(0x900 + (c as u32 & 0x7f)).unwrap_or(c),
+        _ => c,
+    };
+    let mut out = String::with_capacity(text.len());
+    let text: String = text.chars().map(own_script).collect();
+    let text = text.replace(char::REPLACEMENT_CHARACTER, "").replace("डड़", "ड़").replace("डड\u{93c}", "ड\u{93c}");
+    for c in text.replace("ढढ़", "ढ़").replace("ढढ\u{93c}", "ढ\u{93c}").chars() {
+        let after_sign = out.chars().next_back().filter(|b| SIGNS.contains(*b));
+        match (SIGNS.chars().position(|s| s == c), after_sign) {
+            (Some(_), Some(before)) if before == c => {}
+            (Some(i), Some(_)) => out.extend(ALONE.chars().nth(i)),
+            _ if c == VIRAMA && out.ends_with(VIRAMA) => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn plain_words(text: &str) -> Vec<String> {
@@ -590,6 +686,45 @@ mod tests {
     }
 
     #[test]
+    fn hindi_letters_are_made_whole() {
+        for (wrote, meant) in [
+            ("थोडड़ा सा", "थोड़ा सा"),
+            ("थोड\u{921}\u{93c}ी", "थोड\u{93c}ी"),
+            ("फ्लााइट", "फ्लाइट"),
+            ("इनििशियली", "इनिशियली"),
+            ("सेकंड स्लािड?", "सेकंड स्लाइड?"),
+            ("मॉर्\u{fffd}्निंग", "मॉर्निंग"),
+            ("मजা\u{995}", "मजाक"),
+            ("মিটিং", "মিটিং"),
+            ("हाँ, गड्डा और लड़ाई। Let's go", "हाँ, गड्डा और लड़ाई। Let's go"),
+        ] {
+            assert_eq!(whole_letters(wrote), meant);
+        }
+    }
+
+    #[test]
+    fn words_heard_twice_are_written_once() {
+        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8 };
+        let first = piece(3060, 3220, "प्लस फिर पहले मैं सोच रही थी कि flatmates देखूँ पर flatmates में भी");
+        let again = piece(3220, 9840, "पहले मैं सोच रही थी कि flatmates देखूँ, बट flatmates में भी आगे है।");
+        let before = piece(1020, 3060, "ये समझ नहीं आ रहा।");
+        assert_eq!(without_repeats(vec![before.clone(), first.clone(), again.clone()]), [before, again.clone()]);
+        // The last words, other words, and words said twice at an ordinary speed all stay.
+        let other = piece(3220, 9840, "तो इसलिए मैंने अकेले रहने का सोचा।");
+        let slowly = piece(1000, 5000, &first.text);
+        for kept in [vec![first.clone()], vec![first, other], vec![slowly, again]] {
+            assert_eq!(without_repeats(kept.clone()), kept);
+        }
+    }
+
+    #[test]
+    fn phrases_in_one_language_stay_together() {
+        let got = runs([(0..5, "hi"), (5..9, "hi"), (9..12, "en"), (12..20, "hi")].into_iter());
+        assert_eq!(got, vec![(0..9, "hi"), (9..12, "en"), (12..20, "hi")]);
+        assert!(runs(std::iter::empty()).is_empty());
+    }
+
+    #[test]
     fn hindi_prompt_shows_hinglish() {
         assert_eq!(initial_prompt("hi", &[], false), HINGLISH_STYLE);
         let p = initial_prompt("hi", &["Bedrock".into()], false);
@@ -600,10 +735,12 @@ mod tests {
     #[test]
     fn urdu_counts_as_hindi() {
         // Whisper's own pick here would be Urdu (0.45) and write Hindi in Urdu script.
-        assert_eq!(choose(0.10, 0.40 + 0.45, 5.0), ("hi", true));
-        assert_eq!(choose(0.90, 0.05 + 0.03, 5.0), ("en", true));
-        assert_eq!(choose(0.90, 0.05, 1.0), ("en", false), "too short to be sure");
-        assert_eq!(choose(0.45, 0.40, 5.0), ("en", false), "too close to be sure");
+        assert_eq!(choose(0.10, 0.40 + 0.45, 5.0, false), ("hi", true));
+        assert_eq!(choose(0.90, 0.05 + 0.03, 5.0, false), ("en", true));
+        assert_eq!(choose(0.90, 0.05, 1.0, false), ("en", false), "too short to be sure");
+        assert_eq!(choose(0.45, 0.40, 5.0, false), ("en", false), "too close to be sure");
+        assert_eq!(choose(0.49, 0.16, 5.0, false), ("en", true));
+        assert_eq!(choose(0.49, 0.16, 5.0, true), ("en", false), "it may be a third language");
     }
 
     #[test]

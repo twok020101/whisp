@@ -1013,7 +1013,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     let dict = dictionary::replacements(&cfg.dictation);
     let words = dictionary::vocabulary(&dictionary::words(&cfg.dictation), &dict);
     let opts = Options { language, words: &words, i_use: false, vad: true };
-    let pieces = stt.transcribe(&audio, &opts)?;
+    let pieces = meeting::transcribe_recording(&stt, &audio, cfg.meeting.chunk_seconds, &opts)?;
     let mut t = transcript::Transcript::default();
     let lines = pieces
         .into_iter()

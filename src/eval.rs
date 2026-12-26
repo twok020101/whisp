@@ -430,3 +430,32 @@ fn the_wait_after_you_stop() {
     }
     stt.unload();
 }
+
+/// What every WAV in `WHISP_EVAL_DIR/meetings` comes out as, read the way a meeting is: one JSON
+/// line for each stretch of text. `WHISP_EVAL_LANGUAGE` as above, "auto" without it.
+///
+/// ```sh
+/// WHISP_EVAL_DIR=/path cargo test --release what_a_meeting_writes -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn what_a_meeting_writes() {
+    let language = std::env::var("WHISP_EVAL_LANGUAGE").unwrap_or_else(|_| "auto".into());
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("WHISP_EVAL_DIR")).join("meetings");
+    let mut calls: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    calls.sort();
+    let stt = engine();
+    let opts = Options { language: &language, words: &[], i_use: false, vad: true };
+    for call in calls {
+        let audio = decode_file(&call).unwrap();
+        let started = std::time::Instant::now();
+        let pieces = crate::meeting::transcribe_recording(&stt, &audio, Config::default().meeting.chunk_seconds, &opts).unwrap();
+        let ms = started.elapsed().as_millis();
+        for p in pieces {
+            println!("{}", serde_json::json!({
+                "rec": call.file_stem().unwrap().to_string_lossy(), "start": p.start_ms, "end": p.end_ms, "lang": p.lang, "text": p.text, "ms": ms,
+            }));
+        }
+    }
+    stt.unload();
+}
