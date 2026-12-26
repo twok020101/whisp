@@ -20,6 +20,7 @@ pub mod claude_code;
 pub mod docs;
 pub mod instant;
 pub mod mcp;
+pub mod meant;
 pub mod owner;
 pub mod memory;
 pub mod policy;
