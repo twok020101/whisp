@@ -217,6 +217,9 @@ struct SettingsView: View {
                 Row("Flexible wait", "Reads what you said at each pause: a whole command ends sooner, “and…” waits longer") {
                     FlagSetting(section: "agent", key: "flexible_pause", fallback: true, agent: true)
                 }
+                Row("Names on screen", "Trying out: expects the people and channels in the window in front. Read on this Mac only. May write a name nobody said.") {
+                    FlagSetting(section: "agent", key: "screen_names", fallback: false, agent: true)
+                }
                 Row("Instant commands", "“Open Chrome”, “next tab” and menu commands are done at once, without the model") {
                     FlagSetting(section: "agent", key: "instant", fallback: true, agent: true)
                 }

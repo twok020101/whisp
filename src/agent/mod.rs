@@ -24,6 +24,7 @@ pub mod owner;
 pub mod memory;
 pub mod policy;
 pub mod projects;
+pub mod screen_names;
 pub mod shell;
 pub mod speech;
 pub mod tasks;
@@ -497,6 +498,8 @@ fn hear_unkept(cfg: &Config, stt: &Transcriber, audio: &[f32], trust: Trust, cal
     dictionary::add(&mut own, people, usize::MAX);
     dictionary::add(&mut words, dictionary::mac_words_first(own, &on_mac), usize::MAX);
     dictionary::add(&mut words, others, crate::profiles::MAX_HINTS);
+    // Last, so that when the prompt is full these are left out and not the user's own words.
+    dictionary::add(&mut words, screen_names::get(), usize::MAX);
     let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
     let pieces = stt.transcribe(&audio, &opts)?;
     let text = dictionary::spell_names(stt::join_text(&pieces).trim(), &on_mac);
@@ -1857,6 +1860,7 @@ impl Session {
 
     fn start_from(&mut self, kind: Kind, source: Source) {
         self.last_active = Instant::now();
+        screen_names::look(self.cfg.agent.screen_names, &self.core.tools.policy);
         if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Tink");
         }

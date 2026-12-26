@@ -47,7 +47,7 @@ const CARRIED: &[(&str, &[&str])] = &[
         "agent",
         &[
             "hotkey", "think", "speak", "voice_engine", "voice", "rate", "wake_word", "wake_words", "follow_up_seconds", "idle_minutes",
-            "quiet_in_calls", "instant", "pause_seconds", "flexible_pause",
+            "quiet_in_calls", "instant", "pause_seconds", "flexible_pause", "screen_names",
         ],
     ),
 ];
