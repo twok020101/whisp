@@ -47,6 +47,18 @@ impl Office {
         self.s.recording = Some(Recording { id: 1, kind, began: Instant::now(), source, _meter: MeterStop(Default::default()), free, spoke, hearing, listen });
     }
 
+    /// What the meter does, without waiting for it: hears `sound` as it comes in. What that came to.
+    fn hears(&mut self, sound: &[f32]) -> Step {
+        for fresh in sound.chunks(audio::WHISPER_RATE as usize / 10) {
+            self.mic.push(fresh);
+            let step = self.s.recording.as_ref().unwrap().listen.lock().unwrap().step(&self.mic, true);
+            if matches!(step, Step::Done | Step::Nobody) {
+                return step;
+            }
+        }
+        Step::Nothing
+    }
+
     /// The words of the recording that has just ended.
     fn heard(&self) -> Words {
         loop {
@@ -95,4 +107,24 @@ fn a_tap_sends_the_askers_words_and_a_hold_everything_said_while_it_was_down() {
     o.s.send_now(None, true);
     o.heard();
     assert_eq!(o.last_read(), sound);
+}
+
+#[test]
+fn a_word_of_one_syllable_is_long_enough_for_whisper() {
+    // `Transcriber::transcribe` takes anything under half a second for a click of the key.
+    for (kind, word_s) in [(Kind::Key, 0.15), (Kind::Key, 0.25), (Kind::FollowUp, 0.2), (Kind::CutIn, 0.3)] {
+        let mut sound = room(5.0);
+        talk(&mut sound, OWNER, -20.0, 0.8, 0.8 + word_s);
+        let mut o = Office::new("short", |_| "yes".into());
+        o.open(kind);
+        assert_eq!(o.hears(&sound), Step::Done);
+        let rec = o.s.recording.take().unwrap();
+        o.s.finish(rec, Ended::Itself);
+        let heard = o.heard();
+        assert_eq!(heard.text.unwrap(), "yes");
+        let read_s = o.last_read().len() as f32 / RATE;
+        assert!(read_s >= 0.5, "{kind:?}: a word of {word_s} s is read as {read_s:.2} s");
+    }
+    let short = |seconds: f32| at_least_a_second(&vec![0.1; (seconds * RATE) as usize]).len() as f32 / RATE;
+    assert_eq!((short(0.0), short(0.3), short(0.4), short(1.2)), (0.0, 0.3, 1.0, 1.2), "nothing and a click stay what they are");
 }

@@ -312,6 +312,7 @@ impl Hearing {
 
     /// What it says (16 kHz, only words that are to be read).
     fn words(&self, sound: &[f32], whose: Is) -> String {
+        let sound = &*at_least_a_second(sound);
         #[cfg(test)]
         if let Some(text) = tests::reads(&self.stt, sound) {
             return text;
@@ -333,6 +334,19 @@ impl Hearing {
     fn request(&self, text: &str) -> Option<String> {
         if self.kind == Kind::Wake { wake::request(text, &self.cfg.agent.wake_words) } else { Some(text.to_owned()) }
     }
+}
+
+/// "No" is over in a fifth of a second, and only what was said is read; but Whisper needs a second
+/// of sound, and `Transcriber` takes less than half of one for a click. A click itself (0.3 s with
+/// what is around it) stays one.
+fn at_least_a_second(sound: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    const WHOLE: usize = audio::WHISPER_RATE as usize;
+    if sound.len() <= WHOLE * 3 / 10 || sound.len() >= WHOLE {
+        return sound.into();
+    }
+    let mut out = vec![0.0; WHOLE];
+    out[(WHOLE - sound.len()) / 2..][..sound.len()].copy_from_slice(sound);
+    out.into()
 }
 
 /// What there is to know of a recording like this as it begins.
