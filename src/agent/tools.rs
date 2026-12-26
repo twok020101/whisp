@@ -15,8 +15,12 @@ use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
 
 use super::appmap::AppMap;
+use super::meant::Answer;
+use super::meanwhile::Meanwhile;
 use super::memory::Memory;
+use super::owner::Is;
 use super::policy::{Policy, Verdict};
+use super::question::{self, Question, Reply};
 use super::tasks::{Asked, Tasks, Until};
 use super::uiplan::{self, Act, Find, Scope, Screen, Step};
 use super::{docs, projects, shell};
@@ -66,7 +70,9 @@ pub struct Spec {
 /// How the tools reach the person: a line saying what is happening, and a yes/no question.
 pub trait Front: Send + Sync {
     fn acting(&self, what: &str);
-    fn confirm(&self, question: &str) -> bool;
+    /// Asks and waits for the answer. `open` gets the ones given with the key, the name or the
+    /// button. Anything that isn't clearly a yes or a no is `Answer::Unclear`.
+    fn confirm(&self, question: &str, open: &Question) -> Reply;
 }
 
 pub struct Toolbox {
@@ -81,6 +87,10 @@ pub struct Toolbox {
     pub front: Arc<dyn Front>,
     /// Set when the user interrupts: running tools stop.
     pub cancel: Arc<AtomicBool>,
+    /// What is said to the running task: its steps carry it to the model.
+    pub meanwhile: Meanwhile,
+    /// The yes/no question asked last.
+    pub question: Question,
 }
 
 impl Toolbox {
@@ -201,17 +211,26 @@ impl Toolbox {
     /// Runs one tool. Never panics and never returns an error type: what went wrong is text for
     /// the model to deal with.
     pub fn call(&self, name: &str, input: &Value) -> ToolOutput {
+        let said = self.meanwhile.before_step(&self.cancel);
         if self.cancel.load(Ordering::Relaxed) {
             return ToolOutput::err("stopped by the user");
         }
+        if let Some(said) = said {
+            return ToolOutput::err(said);
+        }
         let name = name.rsplit("__").next().unwrap_or(name);
-        let out = self.call_tool(name, input);
+        let mut out = self.call_tool(name, input);
+        let what = super::activity::describe_call(name, input);
+        let said = self.meanwhile.after_step(if out.error { "" } else { &what });
         let mut detail = serde_json::to_string(input).unwrap_or_default();
         if !out.text.is_empty() {
             detail.push_str("\n→ ");
             detail.push_str(&out.text);
         }
-        super::activity::log().add(super::activity::Kind::Step, &super::activity::describe_call(name, input), &detail, out.error);
+        super::activity::log().add(super::activity::Kind::Step, &what, &detail, out.error);
+        if let Some(said) = said {
+            out.text = format!("{}\n{said}", out.text);
+        }
         out
     }
 
@@ -236,11 +255,21 @@ impl Toolbox {
         }
     }
 
-    /// Asks the user yes or no, and keeps the question and the answer in the activity.
-    fn confirm(&self, question: &str) -> bool {
-        let yes = self.front.confirm(question);
-        super::activity::log().add(super::activity::Kind::Asked, question, if yes { "yes" } else { "no" }, false);
-        yes
+    /// Asks the user yes or no, and keeps the question and the answer in the activity. Only a
+    /// clear yes goes ahead.
+    fn confirm(&self, what: &str) -> Answer {
+        let reply = self.front.confirm(what, &self.question);
+        let kept = match reply.answer {
+            Answer::Yes => "yes",
+            Answer::No => "no",
+            Answer::Unclear => "no clear answer",
+        };
+        super::activity::log().add(super::activity::Kind::Asked, what, kept, false);
+        // "No, make it Thursday": the model hears the rest too.
+        if reply.answer == Answer::No && reply.said.split_whitespace().count() > 2 && !self.cancel.load(Ordering::Relaxed) {
+            self.meanwhile.add(&reply.said, reply.whose == Is::Them);
+        }
+        reply.answer
     }
 
     /// Applies the policy to something about to happen. `Ok(())` means go ahead.
@@ -248,13 +277,11 @@ impl Toolbox {
         match verdict {
             Verdict::Allow => Ok(()),
             Verdict::Deny(why) => bail!("Not allowed: {why}. This is a fixed safety rule; tell the user, and do not look for another way to do it."),
-            Verdict::Ask(what) => {
-                if self.confirm(&what) {
-                    Ok(())
-                } else {
-                    bail!("The user did not say yes to: {what}. It was not done.")
-                }
-            }
+            Verdict::Ask(what) => match self.confirm(&what) {
+                Answer::Yes => Ok(()),
+                Answer::No => bail!("The user did not say yes to: {what}. It was not done."),
+                Answer::Unclear => bail!("{}", question::not_answered(&what)),
+            },
         }
     }
 
@@ -387,9 +414,20 @@ impl Toolbox {
             bail!("the plan has no steps");
         }
         self.front.acting(&format!("Working in {app}"));
-        let confirm = |q: &str| self.confirm(q);
+        let unanswered = std::cell::RefCell::new(None);
+        let confirm = |q: &str| {
+            let answer = self.confirm(q);
+            if answer == Answer::Unclear {
+                *unanswered.borrow_mut() = Some(q.to_owned());
+            }
+            answer == Answer::Yes
+        };
         let report = uiplan::run(self.screen.as_ref(), &self.policy, &app, &steps, &confirm, &self.cancel);
-        Ok(ToolOutput { text: format!("{}{swapped}", report.text), image: None, error: !report.done })
+        let mut text = format!("{}{swapped}", report.text);
+        if let Some(what) = unanswered.take() {
+            text = format!("{text}\n{}", question::not_answered(&what));
+        }
+        Ok(ToolOutput { text, image: None, error: !report.done })
     }
 
     fn look(&self, input: &Value) -> Result<ToolOutput> {
@@ -956,7 +994,7 @@ pub mod testing {
 
     /// Records what the tools said and answers every question the same way.
     pub struct ScriptedFront {
-        pub answer: bool,
+        pub answer: Mutex<(Answer, &'static str, Is)>,
         pub asked: Mutex<Vec<String>>,
         pub acted: Mutex<Vec<String>>,
     }
@@ -965,9 +1003,10 @@ pub mod testing {
         fn acting(&self, what: &str) {
             self.acted.lock().unwrap().push(what.to_owned());
         }
-        fn confirm(&self, question: &str) -> bool {
+        fn confirm(&self, question: &str, _: &Question) -> Reply {
             self.asked.lock().unwrap().push(question.to_owned());
-            self.answer
+            let (answer, said, whose) = *self.answer.lock().unwrap();
+            Reply { answer, said: said.into(), whose }
         }
     }
 
@@ -985,6 +1024,7 @@ pub mod testing {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("home/Projects")).unwrap();
         let (tx, notes) = std::sync::mpsc::channel();
+        let answer = Mutex::new((if answer { Answer::Yes } else { Answer::No }, "", Is::Them));
         let front = Arc::new(ScriptedFront { answer, asked: Mutex::new(Vec::new()), acted: Mutex::new(Vec::new()) });
         let home = dir.join("home");
         let tools = Arc::new(Toolbox {
@@ -998,6 +1038,8 @@ pub mod testing {
             screenshots: false,
             front: front.clone(),
             cancel: Arc::new(AtomicBool::new(false)),
+            meanwhile: Meanwhile::default(),
+            question: Question::default(),
         });
         Bench { tools, front, _notes: notes, dir }
     }
@@ -1034,6 +1076,29 @@ mod tests {
         assert_eq!(b.front.asked.lock().unwrap().len(), 1);
         let watch = b.tools.call("watch", &json!({"name":"w","command":"git push","until":"succeeds"}));
         assert!(watch.error && watch.text.contains("may only check"), "{watch:?}");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_clear_yes_goes_ahead() {
+        let b = bench("unclear", true, Arc::new(NoScreen));
+        let file = b.dir.join("home/old.txt");
+        std::fs::write(&file, "").unwrap();
+        let delete = || b.tools.call("run", &json!({"command": format!("rm {}", file.display())}));
+        let answers = |answer, said, whose| *b.front.answer.lock().unwrap() = (answer, said, whose);
+        b.tools.meanwhile.open(1, Vec::new());
+        answers(Answer::Unclear, "", Is::Unsure);
+        let out = delete();
+        assert!(out.error && out.text.starts_with("Not done: nobody answered") && file.exists(), "{out:?}");
+        answers(Answer::No, "No.", Is::Unsure);
+        assert!(delete().text.contains("did not say yes"));
+        answers(Answer::Yes, "", Is::Them);
+        assert!(!delete().error && !file.exists());
+        std::fs::write(&file, "").unwrap();
+        answers(Answer::No, "No, the other folder.", Is::Them);
+        let out = delete();
+        assert!(out.text.contains("did not say yes") && out.text.contains("The user just said: \"No, the other folder.\""), "{out:?}");
+        assert!(file.exists());
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 

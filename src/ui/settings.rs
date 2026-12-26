@@ -9,6 +9,7 @@ use super::{move_sel, short_model, App, Input, Msg, Tone};
 use crate::config::Config;
 use crate::diarize::Diarizer;
 use crate::llm::{ModelInfo, Role};
+use crate::samples::State;
 use crate::shortcut::{Action, Shortcut};
 use crate::status;
 use crate::theme::{self, ACCENT, ACCENT2, DIM, OK, WARN};
@@ -136,47 +137,8 @@ impl Row {
     }
 }
 
-/// `⌃⌥M`, `Right ⌥`, `F5`: a shortcut the way macOS writes it.
 pub(crate) fn key_label(s: &Shortcut) -> String {
-    match s {
-        Shortcut::Hold(m) => match m.name() {
-            "right_option" => "Right ⌥".into(),
-            "right_command" => "Right ⌘".into(),
-            "right_control" => "Right ⌃".into(),
-            "right_shift" => "Right ⇧".into(),
-            "fn" => "fn".into(),
-            other => other.into(),
-        },
-        Shortcut::Combo { .. } => {
-            let text = s.to_string();
-            let mut out = String::new();
-            let parts: Vec<&str> = text.split('+').collect();
-            for (i, p) in parts.iter().enumerate() {
-                if i + 1 == parts.len() {
-                    let mut c = p.chars();
-                    match (c.next(), c.next()) {
-                        (Some(ch), None) => out.push(ch.to_ascii_uppercase()),
-                        _ => {
-                            let mut k = p.to_string();
-                            if let Some(first) = k.get_mut(0..1) {
-                                first.make_ascii_uppercase();
-                            }
-                            out.push_str(&k);
-                        }
-                    }
-                } else {
-                    out.push_str(match *p {
-                        "ctrl" => "⌃",
-                        "option" => "⌥",
-                        "shift" => "⇧",
-                        "cmd" => "⌘",
-                        other => other,
-                    });
-                }
-            }
-            out
-        }
-    }
+    s.label()
 }
 
 /// 1.5 → "1.5", 2.0 → "2".
@@ -357,17 +319,13 @@ impl App {
                         Act::CatchUp,
                     ),
                 ];
-                let mine = match &self.voices.me {
-                    Some(v) => vec![
-                        Span::styled("● ", theme::fg(OK)),
-                        theme::label(&format!(
-                            "learned from {} sample{}",
-                            v.samples,
-                            if v.samples == 1 { "" } else { "s" }
-                        )),
-                    ],
-                    None if d.only_my_voice => vec![theme::dim("learned from your next dictations")],
-                    None => vec![theme::dim("not learned: Only my voice is off")],
+                let known = &self.my_voice;
+                let mine = match known.state {
+                    State::Sure => vec![Span::styled("● ", theme::fg(OK)), theme::label("known")],
+                    State::Likely => vec![theme::label(&format!("nearly known: {} of {} recordings agree", known.agree, known.heard))],
+                    State::Learning => vec![theme::dim("learning: a few more dictations, at different times")],
+                    State::None if d.only_my_voice => vec![theme::dim("learned from your next dictations")],
+                    State::None => vec![theme::dim("not learned: Only my voice is off")],
                 };
                 rows.push(
                     Row::new(
@@ -845,15 +803,12 @@ impl App {
     }
 
     fn forget_my_voice(&mut self) {
-        // Read the file again: dictations may have taught it more since this screen loaded it.
-        let mut fresh = crate::voices::Voices::load();
-        fresh.me = None;
-        fresh.me_more.clear();
-        match fresh.save() {
+        match crate::myvoice::forget() {
             Ok(()) => self.notify_tone("Forgot your voice: whisp learns it again from your next dictations", Tone::Good),
             Err(e) => self.notify_tone(format!("Could not save: {e:#}"), Tone::Bad),
         }
-        self.voices = fresh;
+        self.voices = crate::voices::Voices::load();
+        self.my_voice = crate::myvoice::known();
     }
 
     fn forget_voice(&mut self, name: &str) {

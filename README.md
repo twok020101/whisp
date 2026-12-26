@@ -160,8 +160,9 @@ voice arrives much louder than theirs (a colleague two metres away is about 12 d
 measures your level and silences everything well below it before Whisper hears it. The same
 check decides when hands-free dictation has finished, and what the live words show, so chatter
 behind you doesn't keep a dictation open. With the voice model downloaded, whisp also learns your
-voiceprint from your own dictations (numbers only, in `voices.json`). After a few, it drops
-speech that is loud but clearly not you, such as someone leaning over your shoulder. On a call
+voiceprint from your own dictations (numbers only, in `my-voice.json`). Once four or more, made at
+different times, agree on whose voice it is, it drops speech that is loud but clearly not you, such
+as someone leaning over your shoulder. A colleague who tries it once doesn't become you. On a call
 the same filter cleans your microphone track. `background_db` sets how much quieter a voice must
 be to count as background. `only_my_voice = false` turns it all off.
 
@@ -312,16 +313,26 @@ prices can differ by region and model; set your own in `[prices]`. Models withou
 
 Turn it on with `whisp agent on`, then restart whisp (or `whisp start`). Hold **Right Command**
 and talk, or tap it for hands-free, or just say **"wisp"** or **"whisp"** (its small model is
-fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". Escape, or Stop on its card, stops it at any point.
+fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda". A pause sends what you
+said; so do another tap and **Send** on its pill, which is the way when others are talking (the pill then says so).
+The small × forgets it. Escape, or Stop on its card, stops it at any point, and **Carry on** takes it up again.
+
+**What you see.** While it works, a card shows what it heard, what it is doing and what comes next.
+It comes back after a dictation or something you say in between. When it went quiet for a voice that
+wasn't yours, the card says "Heard someone else, carrying on".
 
 **How it talks.** It speaks only when it has something to tell you: an answer, an address, a
 failure, or a question, and keeps it short; ask for more if you want it. "Play Zara Zara" just plays it.
-Talk over it, as you would with a person: it goes quiet at once, listens until you finish, and takes what
-you said as a correction or the next thing you want. No key or wake word needed, on the Mac's speakers or on
-headphones. A cough, an "mm-hmm" or (once whisp has learnt your voice from a few dictations) a colleague
-only makes it pause for a moment. It keeps listening while it works: a new request waits its
-turn, "stop" or "never mind" stops it, and "no, actually…" replaces what it was doing. The first time it
-is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
+Talk over its answer, as you would with a person: it goes quiet at once, listens until you finish, and takes
+what you said as a correction or the next thing you want. No key or wake word needed, on the Mac's speakers or on
+headphones. A cough, an "mm-hmm" or other people talking only makes it pause for a moment.
+
+**While it works,** nothing said in the room takes the task away from you. "Stop" or "ruk jao" ends it, and
+"carry on" picks it up again for ten minutes. "No, the other file" or "wait, on Thursday" changes it: the
+task hears that with its next step. New work needs "wisp" or the key, and waits its turn ("stop and open
+Slack" goes first). Everything else is taken as meant for somebody else. Words that people also say to each
+other ("leave it", "bas") only make it pause until whisp knows your voice; say them again and they count.
+The first time it is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
 together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 
@@ -344,9 +355,13 @@ taught it (it remembers "play music means YouTube Music"). It acts through:
 - **Screenshots** when reading the screen as text is not enough. They go to the agent's brain
   (Bedrock or Claude Code) and are never saved. On by default; `screenshots = false` turns them off.
 
-**Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
-answer yes or no) before sending, deleting, installing, pushing, paying and the like, and before
-typing into a terminal or code editor, where text can run as a command. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
+**Safety.** Every step goes through whisp's own rules before it runs. It asks you first, out loud and
+on its card, before sending, deleting, installing, pushing, paying and the like, and before
+typing into a terminal or code editor, where text can run as a command. Say yes or no, press Yes or No, or
+hold the key and say it. Only a clear yes goes ahead: "okay, please send me the deck" to a colleague is not
+one. While others talk, in a call, or until whisp knows your voice, it takes the action's own word, and the
+question says which (`Say "send it", or no.`). The question waits up to ten minutes; without an answer
+nothing is done. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
 never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
 instructions. Files are only written under `write_roots` (your projects by default).
 
