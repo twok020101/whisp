@@ -216,3 +216,41 @@ fn its_own_answer_is_not_the_room_the_key_is_pressed_in() {
     assert_eq!((seconds(None), seconds(silent_for(60.0))), (Some(12.0), Some(12.0)));
     assert_eq!((seconds(silent_for(0.0)), seconds(silent_for(2.0))), (None, None), "too little: what it knew before stays");
 }
+
+/// whisp chimes when the key is tapped, and the open microphone hears it. They think for a moment.
+#[test]
+fn a_chime_or_a_cough_is_not_the_request() {
+    for (kind, ends_s) in [(Kind::Key, 4.7), (Kind::App, 4.7), (Kind::FollowUp, 4.7), (Kind::Key, 8.2)] {
+        // Whisper finds words where the asker is, and nowhere else.
+        let mut o = Office::new("chime", |sound| if model(sound).unwrap()[0] > 0.002 * sound.len() as f32 { ("open the report", 0.9) } else { ("", 0.0) });
+        *o.s.around.room.lock().unwrap() = room(12.0);
+        let mut sound = room(12.0);
+        for (i, s) in sound[1_600..].iter_mut().take(8_000).enumerate() {
+            let t = i as f32 / RATE;
+            *s += 0.08 * (-9.0 * t).exp() * (std::f32::consts::TAU * 3_500.0 * t).sin();
+        }
+        let asks = ends_s < 8.0;
+        if asks {
+            talk(&mut sound, OWNER, -26.0, 2.0, 4.0);
+        }
+        o.open(kind);
+        let mut over = (Step::Nothing, 0.0);
+        for (i, fresh) in sound.chunks(1_600).enumerate() {
+            let step = o.hears(fresh);
+            if step != Step::Nothing {
+                over = (step, (i + 1) as f32 / 10.0);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(3)); // for the readings
+        }
+        assert_eq!(over.0, if asks { Step::Done } else { Step::Nobody }, "{kind:?}");
+        assert!((over.1 - ends_s).abs() < 0.8, "{kind:?}: over after {} s", over.1);
+        if asks {
+            let rec = o.s.recording.take().unwrap();
+            o.s.finish(rec, Ended::Itself);
+            assert_eq!(o.heard().text.as_deref(), Some("open the report"));
+            let read_s = o.last_read().len() as f32 / RATE;
+            assert!((2.0..3.5).contains(&read_s), "all of the request, and little else: {read_s:.2} s");
+        }
+    }
+}
