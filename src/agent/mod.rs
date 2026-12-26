@@ -17,6 +17,7 @@
 pub mod activity;
 pub mod appmap;
 pub mod brain;
+pub mod called;
 pub mod claude_code;
 pub mod docs;
 mod floor;

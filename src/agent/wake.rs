@@ -2,8 +2,10 @@
 //!
 //! A level gate finds where you start saying something, and the first two seconds of it go to a
 //! small Whisper model (base.en, about 60 MB) on the Mac, which is asked whether they start
-//! with the name. An idle room costs next to nothing, and talk costs one short check per
-//! sentence. Nothing leaves the Mac.
+//! with the name. In an office nobody waits for quiet before they say it, so the name is also
+//! looked for by its shape in running talk (`called.rs`): the second that ends with a vowel, a
+//! hiss and a stop. An idle room costs next to nothing, talk costs one short check per sentence,
+//! and an office that talks all day at most one in two seconds. Nothing leaves the Mac.
 //!
 //! A keyword model (sherpa-onnx's 3.3 M English spotter) did this before. It heard test voices
 //! well but caught "hey wisp" from Kshitij's voice twice in ten tries, where Whisper's base
@@ -18,7 +20,9 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 
+use super::called::{Budget, Found, Hiss, Levels};
 use super::overhear::{Around, Overhear, Said};
+use super::owner::{Is, Owner, Print};
 use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::models::ModelFile;
 use crate::stt::{self, Options, Transcriber};
@@ -133,14 +137,16 @@ impl Heads {
 pub struct Capture {
     buffer: SharedBuffer,
     on: Arc<AtomicBool>,
-    /// The room before the name, and the name itself: a sample of the caller's voice (16 kHz).
+    /// The room before the name (16 kHz, up to 12 s): who else was talking.
     pub before: Vec<f32>,
+    /// The name itself, from its first sound to its end (16 kHz): a sample of the caller's voice.
     pub name: Vec<f32>,
 }
 
 impl Capture {
     /// Sound that comes from no microphone, for tests.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn of(buffer: SharedBuffer) -> Self {
         Capture { buffer, on: Arc::default(), before: Vec::new(), name: Vec::new() }
     }
@@ -166,20 +172,29 @@ impl Drop for Capture {
 struct Ring {
     rate: u32,
     sound: VecDeque<f32>,
+    /// Samples heard since the microphone opened: where `sound` ends.
+    end: usize,
 }
 
 impl Ring {
     fn push(&mut self, fresh: &[f32]) {
         self.sound.extend(fresh);
+        self.end += fresh.len();
         let keep = (self.rate as f32 * KEPT_S) as usize;
         self.sound.drain(..self.sound.len().saturating_sub(keep));
     }
 
-    /// Up to `BEFORE_S` that ended `ago` samples before now (16 kHz).
-    fn before(&self, ago: usize) -> Vec<f32> {
-        let end = self.sound.len().saturating_sub(ago);
-        let from = end.saturating_sub((self.rate as f32 * BEFORE_S) as usize);
-        audio::resample(&self.sound.range(from..end).copied().collect::<Vec<f32>>(), self.rate, WHISPER_RATE)
+    /// The sound between two moments (samples since the microphone opened), as far as it is kept.
+    fn between(&self, from: usize, to: usize) -> Vec<f32> {
+        let first = self.end - self.sound.len();
+        let (a, b) = (from.clamp(first, self.end) - first, to.clamp(first, self.end) - first);
+        self.sound.range(a..b.max(a)).copied().collect()
+    }
+
+    /// Up to `BEFORE_S` that ended at `to`, at 16 kHz.
+    fn before(&self, to: usize) -> Vec<f32> {
+        let long = (self.rate as f32 * BEFORE_S) as usize;
+        audio::resample(&self.between(to.saturating_sub(long), to), self.rate, WHISPER_RATE)
     }
 }
 
@@ -190,9 +205,11 @@ pub struct Listener {
 }
 
 impl Listener {
-    /// The last seconds its microphone heard (16 kHz): the room, for a request that starts with the key.
+    /// The last 12 s its microphone heard (16 kHz): the room, for a request that starts with
+    /// the key. It goes on while whisp listens or speaks.
     pub fn room(&self) -> Vec<f32> {
-        self.ring.lock().unwrap_or_else(|e| e.into_inner()).before(0)
+        let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
+        ring.before(ring.end)
     }
 }
 
@@ -210,12 +227,17 @@ impl Drop for Listener {
     }
 }
 
-/// The room before a request, for telling its voices apart, and what is kept for it: also the
+/// The room before a request, for telling its voices apart; and what is kept for it: also the
 /// name's sentence, and what came while it was being checked.
 const BEFORE_S: f32 = 12.0;
 const KEPT_S: f32 = 16.0;
-/// The name takes about this long from its first sound.
+/// The name takes about this long from its first sound, when its end cannot be found.
 const NAME_S: f32 = 0.7;
+/// A look at sound that ended longer ago than this is dropped: the model was busy, and a name
+/// said back then is no call any more.
+const STALE_S: f32 = 1.5;
+/// Less of the name than this tells nothing about whose voice it is.
+const TELLS_S: f32 = 0.5;
 /// Audio from before the gate opened that the check still gets, so a word's start is whole.
 const LEAD_IN: f32 = 0.3;
 /// How much of a sentence's start is checked for the name.
@@ -223,10 +245,13 @@ const HEAD: f32 = 2.0;
 /// A start shorter than this is a cough or a click, not worth a check.
 const SHORTEST: f32 = 0.4;
 
-/// Whether this text starts with the name: the configured words or the ways Whisper spells
-/// "wisp". Stricter than `strip`, since it runs on everything said near the Mac ("West Bengal",
-/// "whisper it" are not calls).
+/// Whether the name is called in this text: a sentence starts with the configured words or the
+/// ways Whisper spells "wisp", or "hey wisp" stands anywhere in it. Stricter than `strip`, since
+/// it runs on everything said near the Mac ("West Bengal", "whisper it" are not calls).
 pub fn is_called(text: &str, phrases: &[String]) -> bool {
+    if greeted(text).is_some() {
+        return true;
+    }
     let squash = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
     let mut names: Vec<String> = phrases.iter().map(|p| squash(p)).collect();
     for extra in ["wisp", "whisp", "wispr", "whispr", "wisps"] {
@@ -243,51 +268,134 @@ pub fn is_called(text: &str, phrases: &[String]) -> bool {
 /// `whisp agent wake-test` prints each check.
 pub static SHOW_CHECKS: AtomicBool = AtomicBool::new(false);
 
-/// Asks the checker whether this sentence start (at `rate`) begins with the name.
-fn check(stt: &Transcriber, phrases: &[String], head: &[f32], rate: u32) -> Option<String> {
-    let audio = audio::resample(head, rate, WHISPER_RATE);
+/// What the checker writes for some sound (16 kHz), with the name as a hint or without.
+fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<String> {
     // The name as a hint, so Whisper spells it the way it is listened for. A whisper is
     // brought up to speaking level first.
-    let hint = vec!["Hey Wisp".to_owned()];
+    let words = if hint { vec!["Hey Wisp".to_owned()] } else { Vec::new() };
     let opts = Options {
         language: "en",
-        words: &hint,
+        words: &words,
         i_use: false,
         vad: false,
     };
-    let text = stt::join_text(&stt.transcribe(&audio::leveled(&audio), &opts).ok()?);
-    log::debug!("wake check: {text:?}");
-    if SHOW_CHECKS.load(Ordering::Relaxed) {
-        println!("    heard at a sentence start: \"{}\"", text.trim());
-    }
-    if !is_called(&text, phrases) {
-        return None;
-    }
-    // Someone said the name. Anyone else's voice saying it is not a call: no chime, no pop-up.
-    if let Some(score) = someone_else(&audio) {
-        log::info!(
-            "wake word heard ({}), but not in your voice (likeness {score:.2}): ignored",
-            text.trim()
-        );
-        if SHOW_CHECKS.load(Ordering::Relaxed) {
-            println!("    ✗ the name, but not your voice (likeness {score:.2})");
-        }
-        return None;
-    }
-    Some(text)
+    Some(stt::join_text(&stt.transcribe(&audio::leveled(sound), &opts).ok()?))
 }
 
-/// The likeness of a sentence start to the user's voiceprint when it is clearly someone else:
-/// voiced speech that doesn't match. `None` when it is them, a whisper, or cannot be told (no
-/// trusted voiceprint yet, "only my voice" off).
-fn someone_else(head: &[f32]) -> Option<f32> {
+/// Asks the checker whether the name is called in this sound (at `rate`): a sentence start, or
+/// `in_talk` a second of running talk that ends the way the name does.
+fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Checked {
+    let audio = audio::resample(sound, rate, WHISPER_RATE);
+    let Some(text) = read(stt, &audio, true) else { return Checked::Unsure };
+    log::debug!("wake check: {text:?}");
+    if SHOW_CHECKS.load(Ordering::Relaxed) {
+        println!("    heard {}: \"{}\"", if in_talk { "in running talk" } else { "at a sentence start" }, text.trim());
+    }
+    if !is_called(&text, phrases) {
+        return Checked::No;
+    }
+    if in_talk {
+        // With the hint Whisper also writes the name over a second of somebody's Hindi. Without
+        // it, it writes what is there.
+        let Some(plain) = read(stt, &audio, false) else { return Checked::Unsure };
+        if !sounds_called(&plain) {
+            log::info!("wake word heard in running talk ({}), but a second look wrote \"{}\": ignored", text.trim(), plain.trim());
+            if SHOW_CHECKS.load(Ordering::Relaxed) {
+                println!("    ✗ a second look without the hint wrote \"{}\"", plain.trim());
+            }
+            return Checked::Unsure;
+        }
+    }
+    Checked::Called(text)
+}
+
+/// What a check came to.
+enum Checked {
+    /// The name is called: what Whisper wrote.
+    Called(String),
+    /// It wrote something else.
+    No,
+    /// It wrote the name with the hint and not without, or could not read: no call, and the
+    /// sentence start that may follow is still worth its own check.
+    Unsure,
+}
+
+/// Whether a sentence start was read already: a look in running talk that found no name began
+/// by the sentence's start and ended well into it, which is where its name would be.
+fn read_already(head: &Look, read: &VecDeque<(usize, usize)>, rate: u32) -> bool {
+    let (by, into) = ((0.4 * rate as f32) as usize, (0.7 * rate as f32) as usize);
+    read.iter().any(|(from, to)| *from <= head.from + by && *to >= head.from + into)
+}
+
+/// Whether what Whisper wrote without the hint could be the name. It writes "Hey, Whis.",
+/// "Hey, Wiz!", "Hey, wait.", in a loud room "Hey, Liz." or "Okay, listen." for it: a greeting
+/// will do, or the name. For the "बस दो minute" it took for the name with the hint, it writes
+/// "That was the one."
+fn sounds_called(text: &str) -> bool {
+    let words: Vec<String> = text.split_whitespace().map(squash).filter(|w| !w.is_empty()).collect();
+    words.iter().any(|w| NAMES.contains(&w.as_str()) || GREETINGS[..5].contains(&w.as_str())) || words.windows(2).any(|w| w[0] == "a" && sounds_like_name(&w[1]))
+}
+
+/// How unlike the user's voiceprint the name's own sound is (16 kHz), when that can be told:
+/// half a second of it with a voice in it, and clearly another's. `None` when it is them, may be
+/// them, is a whisper, or cannot be told (no trusted voiceprint yet, "only my voice" off): in
+/// doubt it is a call, and whoever says what follows is judged by that, with more to go by.
+/// Only the name is compared, so a colleague talking before or after it doesn't count.
+fn someone_else(name: &[f32]) -> Option<f32> {
     if crate::config::live().is_some_and(|c| !c.dictation.only_my_voice) {
         return None;
     }
+    let secs = name.len() as f32 / WHISPER_RATE as f32;
+    let voiced = crate::whose::voicing(&crate::focus::high_passed(name)).into_iter().filter(|v| *v > VOICED).count();
+    if secs < TELLS_S || voiced < VOICED_FRAMES {
+        return None;
+    }
     let prints = crate::myvoice::trusted_prints()?;
-    match crate::myvoice::get()?.now(&prints, head)? {
-        (crate::whose::Who::Other, score) => Some(score.unwrap_or(0.0)),
-        _ => None,
+    not_theirs(&crate::myvoice::get()?.voice(name)?, secs, prints)
+}
+
+/// A frame (20 ms) that repeats itself this well has a pitch; a name with fewer such frames is
+/// whispered, and a whisper is like nobody's print.
+const VOICED: f32 = 0.6;
+const VOICED_FRAMES: usize = 6;
+
+/// The likeness of a voice heard for `secs` to the user's prints, when it is clearly not theirs.
+fn not_theirs(voice: &[f32], secs: f32, prints: Vec<Vec<f32>>) -> Option<f32> {
+    // Learnt over many recordings: as good as half a minute of speech.
+    let owner = Owner { them: prints.into_iter().map(|voice| Print { voice, speech_s: 30.0 }).collect(), room: Vec::new() };
+    (owner.is(voice, secs) == Is::Another).then(|| owner.compare(voice, secs).0.unwrap_or(0.0))
+}
+
+/// Sound that may have the name in it, worth a run of the model (samples since the microphone opened).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Look {
+    from: usize,
+    to: usize,
+    /// Where the name is, when it was found by its shape in running talk. A sentence start has none.
+    name: Option<(usize, usize)>,
+}
+
+impl Look {
+    /// `tenth`: samples in 10 ms.
+    fn in_talk(found: Found, tenth: usize) -> Self {
+        Self { from: found.look.0 * tenth, to: found.look.1 * tenth, name: Some((found.name.0 * tenth, found.name.1 * tenth)) }
+    }
+
+    /// Where the name is in it. A sentence start has it at its front (after the lead-in) when
+    /// the text starts with it, `first`, and else at its end; its hiss places it better, when one
+    /// was found there (`lately`: where the last few names may have been).
+    fn name(&self, first: bool, lately: &[(usize, usize)], rate: u32) -> (usize, usize) {
+        if let Some(name) = self.name {
+            return name;
+        }
+        let secs = |s: f32| (s * rate as f32) as usize;
+        let mut inside = lately.iter().filter(|n| n.0 >= self.from.saturating_sub(secs(0.1)) && n.1 <= self.to);
+        let by_hiss = if first { inside.find(|n| n.0 <= self.from + secs(LEAD_IN + 0.3)) } else { inside.last() };
+        match by_hiss {
+            Some(name) => *name,
+            None if first => ((self.from + secs(LEAD_IN - 0.1)).min(self.to), (self.from + secs(LEAD_IN + NAME_S)).min(self.to)),
+            None => (self.to.saturating_sub(secs(NAME_S + 0.3)).max(self.from), self.to.saturating_sub(secs(0.3)).max(self.from)),
+        }
     }
 }
 
@@ -304,8 +412,8 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
     let phrases = phrases.to_vec();
     let stop = Arc::new(AtomicBool::new(false));
     let mic = mic.to_owned();
+    let ring = Arc::new(Mutex::new(Ring { rate: WHISPER_RATE, sound: VecDeque::new(), end: 0 }));
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<()>>();
-    let ring = Arc::new(Mutex::new(Ring { rate: WHISPER_RATE, sound: VecDeque::new() }));
     {
         let (stop, ring) = (stop.clone(), ring.clone());
         std::thread::Builder::new().name("whisp-wake".into()).spawn(move || {
@@ -329,6 +437,13 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
             let frame = (rate / 10) as usize;
             let mut pending: Vec<f32> = Vec::new();
             let mut overhear = Overhear::new(rate);
+            // The levels see every sample the ring gets, so a frame of theirs is a place in it.
+            let (mut levels, mut hiss, mut budget) = (Levels::new(rate), Hiss::new(), Budget::default());
+            let tenth = levels.frame();
+            // Where the last few names may have been, looked at or not.
+            let mut lately: VecDeque<(usize, usize)> = VecDeque::new();
+            // The looks in running talk that found no name, for a few seconds.
+            let mut read: VecDeque<(usize, usize)> = VecDeque::new();
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
                 let fresh = raw.drain();
@@ -336,6 +451,9 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     continue;
                 }
                 ring().push(&fresh);
+                budget.earn(fresh.len() as f32 / rate as f32);
+                let mut looks = Vec::new();
+                levels.push(&fresh, &mut |level| looks.extend(hiss.push(level).map(|f| Look::in_talk(f, tenth))));
                 if let Some(buffer) = &capture {
                     if capturing.load(Ordering::Relaxed) {
                         buffer.push(&fresh);
@@ -345,14 +463,24 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     capture = None;
                     pending.clear();
                     heads.reset();
+                    lately.clear();
+                    looks.clear();
                 }
                 if busy.load(Ordering::Relaxed) {
                     heads.reset();
                     pending.clear();
+                    looks.clear();
                 } else {
                     pending.extend_from_slice(&fresh);
                 }
-                let mut ready = Vec::new();
+                let end = ring().end;
+                lately.extend(looks.iter().filter_map(|l| l.name));
+                while lately.front().is_some_and(|n| end - n.1 > (KEPT_S * rate as f32 / 4.0) as usize) {
+                    lately.pop_front();
+                }
+                while read.front().is_some_and(|r| end - r.1 > (KEPT_S * rate as f32 / 4.0) as usize) {
+                    read.pop_front();
+                }
                 let aside = aside.as_ref().filter(|a| !busy.load(Ordering::Relaxed) && (a.on)());
                 if aside.is_none() {
                     overhear.reset();
@@ -360,43 +488,69 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 let mut said = None;
                 while pending.len() >= frame {
                     let f: Vec<f32> = pending.drain(..frame).collect();
-                    // With how much was heard since, to find it again.
-                    ready.extend(heads.push(&f).map(|h| (h, pending.len())));
+                    // `pending` ends where the ring does, so this is where the sentence start is.
+                    let to = end - pending.len();
+                    looks.extend(heads.push(&f).map(|h| Look { from: to.saturating_sub(h.len()), to, name: None }));
                     if let Some(a) = aside {
                         said = overhear.push(&f, &mut |sound| a.around.look(sound)).or(said);
                     }
                 }
+                // One at a time, the oldest first. What the model has no time for is dropped
+                // (it ran long, or the room is over its budget), never kept for later.
+                looks.sort_by_key(|l| l.to);
                 let mut called = None;
-                for (h, since) in ready {
-                    if called.is_none() {
-                        called = check(&stt, &phrases, &h, rate).map(|text| (text, h, since));
+                for look in looks {
+                    let keep = if look.name.is_some() { 0.0 } else { 1.0 };
+                    let known = look.name.is_none() && read_already(&look, &read, rate);
+                    if called.is_some() || known || end - look.to > (STALE_S * rate as f32) as usize || !budget.spend(keep) {
+                        continue;
                     }
+                    let sound = ring().between(look.from, look.to);
+                    let text = match check(&stt, &phrases, &sound, rate, look.name.is_some()) {
+                        Checked::Called(text) => text,
+                        Checked::No => {
+                            if look.name.is_some() {
+                                read.push_back((look.from, look.to));
+                            }
+                            continue;
+                        }
+                        Checked::Unsure => continue,
+                    };
+                    // Whose voice the name is in, by the name alone.
+                    let lately: Vec<(usize, usize)> = lately.iter().copied().collect();
+                    let (from, to) = look.name(starts_with_name(&text, &phrases), &lately, rate);
+                    let name = audio::resample(&ring().between(from, to), rate, WHISPER_RATE);
+                    if let Some(score) = someone_else(&name) {
+                        log::info!("wake word heard ({}), but not in your voice (likeness {score:.2}): ignored", text.trim());
+                        if SHOW_CHECKS.load(Ordering::Relaxed) {
+                            println!("    ✗ the name, but not your voice (likeness {score:.2})");
+                        }
+                        continue;
+                    }
+                    called = Some((text, from, to, name));
                 }
                 // With the name in it, it goes the usual way.
                 if let (Some(a), Some(said), None) = (aside, said, &called) {
                     let _ = a.said.send(said);
                 }
-                if let Some((text, head, since)) = called {
+                if let Some((text, from, to, name)) = called {
                     log::info!("wake word heard ({})", text.trim());
                     let buffer = SharedBuffer::new(rate);
-                    // The name starts where the gate opened, a frame earlier at most.
-                    let at = |s: f32| ((s * rate as f32) as usize).min(head.len());
-                    let (from, to) = (at(LEAD_IN - 0.1), at(LEAD_IN + NAME_S));
-                    let before = ring().before(head.len() - from + since);
-                    buffer.push(&head[to..]);
-                    // What was said after it, also while the check ran.
+                    // What was said after the name, also while the checks ran, is in the ring
+                    // and in `raw` still: "Hey Wisp, open Slack" in one breath loses nothing.
                     let later = raw.drain();
+                    levels.push(&later, &mut |level| {
+                        hiss.push(level);
+                    });
                     let mut ring = ring();
-                    let all = ring.sound.len();
-                    buffer.push(&ring.sound.range(all.saturating_sub(since)..).copied().collect::<Vec<f32>>());
-                    buffer.push(&later);
                     ring.push(&later);
+                    buffer.push(&ring.between(to, ring.end));
+                    let before = ring.before(from);
                     drop(ring);
                     capturing.store(true, Ordering::Relaxed);
                     capture = Some(buffer.clone());
                     heads.reset();
                     pending.clear();
-                    let name = audio::resample(&head[from..to], rate, WHISPER_RATE);
                     if heard.send(Capture { buffer, on: capturing.clone(), before, name }).is_err() {
                         break;
                     }
@@ -407,6 +561,12 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
     ready_rx.recv().map_err(|_| anyhow!("the wake word's thread ended"))??;
     LISTENING.store(true, Ordering::Relaxed);
     Ok(Listener { stop, ring })
+}
+
+/// Whether what the checker wrote starts with the name, so the name is at the sound's front.
+fn starts_with_name(text: &str, phrases: &[String]) -> bool {
+    let first = text.split_inclusive(['.', '?', '!', '।']).next().unwrap_or(text);
+    is_called(first, phrases) && greeted(first).is_none_or(|(at, _)| first[..at].trim().is_empty())
 }
 
 /// Takes the wake word off the front of what was heard ("Wisp, play some music"). `None` when
@@ -434,7 +594,30 @@ pub fn strip(text: &str, phrases: &[String]) -> Option<String> {
             }
         }
     }
-    None
+    // After a colleague's words: "…the report on Monday hey wisp open Slack".
+    greeted(text).map(|(_, end)| text[end..].trim_start_matches([',', '.', '!', '?', ' ']).to_owned())
+}
+
+/// What is said to the name to call it, and how the checker spells the name itself.
+const CALLS: [&str; 4] = ["hey", "hi", "ok", "okay"];
+const NAMES: [&str; 5] = ["wisp", "whisp", "wispr", "whispr", "wisps"];
+
+/// Where "hey wisp" stands in what was written, wherever that is: where it begins and where
+/// the words after it do (byte offsets). With a colleague's words before it Whisper writes no
+/// full stop: "…the report on Monday hey wisp open Slack". The name without its greeting in
+/// the middle is talk about it ("so wisp handles it"), and "he whispered", "West Bengal" and
+/// "a wasp" are not the name at all.
+fn greeted(text: &str) -> Option<(usize, usize)> {
+    let mut words: Vec<(usize, usize, String)> = Vec::new();
+    let mut start = None;
+    for (i, c) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
+        if !c.is_whitespace() {
+            start.get_or_insert(i);
+        } else if let Some(s) = start.take() {
+            words.push((s, i, squash(&text[s..i])));
+        }
+    }
+    words.windows(2).find(|w| CALLS.contains(&w[0].2.as_str()) && NAMES.contains(&w[1].2.as_str())).map(|w| (w[0].0, w[1].1))
 }
 
 /// The request after a wake the name check already confirmed. The whole sentence goes through
@@ -493,8 +676,19 @@ fn near_name(text: &str) -> Option<String> {
     None
 }
 
+/// The request without a greeting at its front ("Hey, on Teams send …" → "on Teams send …"),
+/// for when the voice filter cut the name but left the rest.
+pub fn without_greeting(text: &str) -> String {
+    let t = text.trim();
+    match t.split_once(char::is_whitespace) {
+        Some((first, rest)) if GREETINGS[..5].contains(&squash(first).as_str()) => rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned(),
+        _ => t.to_owned(),
+    }
+}
+
 /// Where each sentence in `text` starts (byte offsets): the start, and after each ". ", "? ",
-/// "! ". The name often comes right after something else said ("What time is it? Hey Wisp").
+/// "! " and the Hindi "। ". The name often comes right after something else said ("What time
+/// is it? Hey Wisp").
 fn sentence_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0];
     let mut after_end = false;
@@ -502,7 +696,7 @@ fn sentence_starts(text: &str) -> Vec<usize> {
         if after_end && c.is_whitespace() {
             starts.push(i);
         }
-        after_end = matches!(c, '.' | '?' | '!');
+        after_end = matches!(c, '.' | '?' | '!' | '।' | '॥');
     }
     starts
 }
@@ -570,6 +764,8 @@ mod tests {
         assert_eq!(request("Please whisper it to me slowly", &words), None);
         assert_eq!(request("Hey, can you check this?", &words), None);
         assert_eq!(request("On Teams send Asha hi", &words), None);
+        assert_eq!(without_greeting("Hey, on Teams send Asha hi"), "on Teams send Asha hi");
+        assert_eq!(without_greeting("on Teams send Asha hi"), "on Teams send Asha hi");
     }
 
     #[test]
@@ -581,6 +777,113 @@ mod tests {
         for no in ["West Bengal is far.", "Whisper it to me", "A wasp flew in", "Avis, can you set an alarm?", "So wisp handles it", ""] {
             assert!(!is_called(no, &words), "{no}");
         }
+    }
+
+    #[test]
+    fn the_name_after_a_colleagues_words_counts_with_its_greeting() {
+        let words = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        // Whisper writes no full stop between a colleague's words and the name said over them.
+        let said = "and send me the report on Monday hey wisp open Slack";
+        assert!(is_called(said, &words));
+        assert_eq!(strip(said, &words).as_deref(), Some("open Slack"));
+        assert_eq!(strip("the budget, Hey, Wisp! What time is it?", &words).as_deref(), Some("What time is it?"));
+        assert_eq!(request("so I told him okay whisp, play music", &words).as_deref(), Some("play music"));
+        // Talk about it, and words that only sound like it.
+        for no in [
+            "he whispered something and then left",
+            "they went to West Bengal, hey, what a trip",
+            "there was a wasp, hey Chris, look",
+            "so wisp handles it and then we wait",
+            "they wisp around the lamp",
+            "oh hey, with a bit of luck",
+            "say hi to Wes for me",
+        ] {
+            assert!(!is_called(no, &words) && strip(no, &words).is_none(), "{no}");
+        }
+        assert!(!is_called("hey whisper it to me", &words) && !is_called("and hey whisper it to me", &words));
+        assert!(starts_with_name("Hey Wisp. What time is it?", &words) && starts_with_name("Wisp, open notes", &words));
+        assert!(!starts_with_name("What time is it? Hey Wisp.", &words) && !starts_with_name(said, &words));
+    }
+
+    #[test]
+    fn a_hindi_full_stop_ends_a_sentence_too() {
+        let words = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        assert!(is_called("ठीक है। Wisp, open notes.", &words));
+        assert_eq!(strip("बस दो मिनट। Wisp, notes खोलो।", &words).as_deref(), Some("notes खोलो।"));
+        assert_eq!(strip("हाँ जी॥ Hey Wisp", &words).as_deref(), Some(""));
+        assert!(!is_called("यह wisp नहीं है। ठीक है", &words), "the name inside a Hindi sentence");
+    }
+
+    #[test]
+    fn a_sentence_start_that_a_look_in_talk_read_is_not_read_again() {
+        let rate = 16_000;
+        let head = Look { from: 160_000, to: 160_000 + 36_800, name: None };
+        // The look began 0.3 s before the sentence and ended 0.9 s into it.
+        let read = VecDeque::from([(155_200, 174_400)]);
+        assert!(read_already(&head, &read, rate));
+        // One that ended at the sentence's first word, or began a second into it, says nothing about its start.
+        assert!(!read_already(&head, &VecDeque::from([(150_000, 166_400)]), rate));
+        assert!(!read_already(&head, &VecDeque::from([(176_000, 190_000)]), rate));
+        assert!(!read_already(&head, &VecDeque::new(), rate));
+    }
+
+    #[test]
+    fn a_second_look_without_the_hint_must_sound_like_the_name() {
+        // What base.en wrote for the name on the bench's office scenes, without the hint…
+        for yes in ["Hey, Whis.", "Hey, Wiz!", "Hey, wait.", "Hey, whiz.", "Hey, Wisp.", "Hey, Whispe!", "Hey with", "Hey, a wiz.", "Hey, what's this?", "the wisp", "Hey, Liz.", "- Hey, Chris.", "Okay, listen.", "a whisp"] {
+            assert!(sounds_called(yes), "{yes}");
+        }
+        // …and for a colleague's "बस दो minute", which it wrote as "Hey Wisp." with the hint.
+        for no in ["That was the one.", "Remember, must go!", "(speaks in foreign language)", "According to the latest.", "Anyways...", "a week", ""] {
+            assert!(!sounds_called(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_a_voice_clearly_not_the_users_is_refused() {
+        let print = vec![vec![1.0f32, 0.0, 0.0]];
+        // The name takes about 0.6 s. The same voice scores well under 1 on that little.
+        assert_eq!(not_theirs(&[0.6, 0.8, 0.0], 0.6, print.clone()), None, "like enough: theirs");
+        assert_eq!(not_theirs(&[0.25, 0.97, 0.0], 0.6, print.clone()), None, "in doubt it is a call");
+        let other = not_theirs(&[0.05, 1.0, 0.0], 0.6, print.clone());
+        assert!(other.is_some_and(|l| l < 0.4), "{other:?}");
+        // Too short or whispered never gets this far.
+        let sine: Vec<f32> = (0..4_000).map(|i| (i as f32 * 0.05).sin() * 0.1).collect();
+        assert_eq!(someone_else(&sine), None, "a quarter of a second tells nothing");
+    }
+
+    #[test]
+    fn the_ring_gives_back_any_stretch_it_still_has() {
+        let mut ring = Ring { rate: 100, sound: VecDeque::new(), end: 0 };
+        for i in 0..30 {
+            ring.push(&(0..100).map(|k| (i * 100 + k) as f32).collect::<Vec<f32>>());
+        }
+        // 16 s are kept of the 30 s heard.
+        assert_eq!((ring.end, ring.sound.len()), (3_000, 1_600));
+        assert_eq!(ring.between(2_990, 2_995), [2_990.0, 2_991.0, 2_992.0, 2_993.0, 2_994.0]);
+        assert_eq!(ring.between(1_398, 1_402), [1_400.0, 1_401.0], "what is gone is left out");
+        assert!(ring.between(2_999, 5_000).len() == 1 && ring.between(500, 400).is_empty());
+        // The room before a name that started at 28 s: the 12 s before it, at 16 kHz.
+        assert_eq!(ring.before(2_800).len(), 12 * WHISPER_RATE as usize);
+        assert_eq!(ring.before(2_000).len(), 6 * WHISPER_RATE as usize, "or as much as is kept");
+    }
+
+    #[test]
+    fn the_name_is_placed_by_its_hiss_or_by_its_usual_length() {
+        let rate = 1_000;
+        // In running talk the look knows where the name is.
+        let found = Found { look: (125, 227), name: (158, 212) };
+        let look = Look::in_talk(found, 10);
+        assert_eq!((look.from, look.to), (1_250, 2_270));
+        assert_eq!(look.name(true, &[], rate), (1_580, 2_120));
+        // A sentence start: 0.3 s of lead-in, then "hey wisp", then "open Slack".
+        let head = Look { from: 10_000, to: 12_000, name: None };
+        assert_eq!(head.name(true, &[], rate), (10_200, 11_000), "no hiss found: its usual length");
+        assert_eq!(head.name(true, &[(4_000, 4_500), (10_290, 10_840)], rate), (10_290, 10_840), "by its hiss");
+        assert_eq!(head.name(true, &[(11_200, 11_700)], rate), (10_200, 11_000), "a later hiss is another word");
+        // "What time is it? Hey Wisp.": the name is at the end.
+        assert_eq!(head.name(false, &[(10_300, 10_700), (11_100, 11_650)], rate), (11_100, 11_650));
+        assert_eq!(head.name(false, &[], rate), (11_000, 11_700));
     }
 
     /// Runs the listener's check over WAV files at the microphone's rate (WHISP_WAKE_LIVE, a
