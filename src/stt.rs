@@ -519,23 +519,42 @@ fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
 }
 
 /// Whisper writes when a sentence ended and listens on from there. Now and then that time is wrong
-/// (fifteen seconds of talk in a sixth of a second), so it hears the same words again. What it
-/// wrote the first time is left out.
+/// (fifteen seconds of talk in a sixth of a second, or in no time at all), so it hears the same
+/// words again, often as several shorter pieces. What it wrote the first time is left out.
 fn without_repeats(pieces: Vec<Piece>) -> Vec<Piece> {
     // Nobody says more letters a second than this; 19 was the most in our recordings.
     const LETTERS_A_SECOND: u64 = 40;
     let again: Vec<bool> = pieces
-        .windows(2)
-        .map(|w| {
-            let words = plain_words(&w[0].text);
-            let next = plain_words(&w[1].text);
+        .iter()
+        .enumerate()
+        .map(|(at, piece)| {
+            let words = whole_words(&piece.text);
+            let time = piece.end_ms.saturating_sub(piece.start_ms);
+            // A short word's time can be a little off, but not nothing.
+            let room = if time == 0 { 0 } else { 20 + time * LETTERS_A_SECOND / 1000 };
+            if words.is_empty() || piece.text.chars().count() as u64 <= room {
+                return false;
+            }
+            // What follows, for about as many words.
+            let mut next: Vec<String> = Vec::new();
+            for later in &pieces[at + 1..] {
+                if next.len() > words.len() * 3 / 2 {
+                    break;
+                }
+                next.extend(whole_words(&later.text));
+            }
             let said_again = words.iter().filter(|x| next.contains(x)).count();
-            let room = 20 + w[0].end_ms.saturating_sub(w[0].start_ms) * LETTERS_A_SECOND / 1000;
-            w[0].text.chars().count() as u64 > room && said_again * 2 >= words.len()
+            !next.is_empty() && said_again * 2 >= words.len()
         })
         .collect();
-    let mut again = again.into_iter().chain(std::iter::once(false));
+    let mut again = again.into_iter();
     pieces.into_iter().filter(|_| !again.next().unwrap_or(false)).collect()
+}
+
+/// The words of `text`, Hindi ones with their vowel signs, which are not letters to Rust.
+fn whole_words(text: &str) -> Vec<String> {
+    let in_word = |c: char| c.is_alphanumeric() || (('\u{900}'..='\u{97f}').contains(&c) && c != '।' && c != '॥');
+    text.split(|c: char| !in_word(c)).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
 }
 
 /// Hindi with its letters whole. whisp's own model now and then writes a part of a letter twice
@@ -716,9 +735,21 @@ mod tests {
         // The last words, other words, and words said twice at an ordinary speed all stay.
         let other = piece(3220, 9840, "तो इसलिए मैंने अकेले रहने का सोचा।");
         let slowly = piece(1000, 5000, &first.text);
-        for kept in [vec![first.clone()], vec![first, other], vec![slowly, again]] {
+        for kept in [vec![first.clone()], vec![first.clone(), other.clone()], vec![slowly, again.clone()]] {
             assert_eq!(without_repeats(kept.clone()), kept);
         }
+        // Written in no time at all, and then again in several pieces: a sentence, and a few words.
+        let all = piece(5000, 5000, "इसलिए मेरे को ये समझ नहीं आ रहा। प्लस फिर पहले मैं सोच रही थी कि फ्लैटमेट देखो");
+        let parts = [piece(5100, 7600, "इसलिए मेरे को ये समझ नहीं आ रहा। प्लस फिर"), piece(7600, 9500, "पहले मैं सोच रही थी कि फ्लैटमेट देखो,")];
+        let cut = piece(9500, 9500, "मेरा फ्रेंड र");
+        let whole = piece(9500, 13300, "मेरा फ्रेंड रहने आ रहे हैं या पेरेंट्स आ रहे हैं");
+        let heard = vec![all, parts[0].clone(), parts[1].clone(), cut.clone(), whole.clone()];
+        assert_eq!(without_repeats(heard), [parts[0].clone(), parts[1].clone(), whole]);
+        // A word in no time that is not said again stays.
+        assert_eq!(without_repeats(vec![cut.clone(), other.clone()]), [cut, other]);
+        let yes = piece(9500, 9500, "हाँ");
+        let is = piece(9500, 11000, "है ना, यही तो है।");
+        assert_eq!(without_repeats(vec![yes.clone(), is.clone()]), [yes, is]);
     }
 
     #[test]
