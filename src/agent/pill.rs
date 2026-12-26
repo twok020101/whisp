@@ -1,5 +1,5 @@
-//! What the agent's pill says. Pure, so that the words are tested, and so that both things that
-//! draw it (Whisp.app and the terminal's overlay) say the same.
+//! What the agent's pill and card say. Pure, so that the words are tested, and so that both
+//! things that draw them (Whisp.app and the terminal's overlay) say the same.
 
 use crate::config;
 use crate::overlay::{Phase, State};
@@ -51,6 +51,71 @@ pub fn listening(l: Listening) -> State {
     }
 }
 
+fn card(phase: Phase, text: &str, hint: String) -> State {
+    State { phase, text: text.trim().replace('\n', " "), title: "whisp".into(), hint, ..State::default() }
+}
+
+/// Between the end of what was said and the words of it.
+pub fn reading() -> State {
+    card(Phase::Transcribing, "", String::new())
+}
+
+/// whisp works on `asked`. It shows the words as they were heard: a mistake is seen before it
+/// is acted on.
+pub fn thinking(asked: &str, key: &str) -> State {
+    let asked = if asked.is_empty() { String::new() } else { format!("“{asked}”") };
+    card(Phase::Thinking, &asked, silent_hint(key))
+}
+
+/// What it is doing right now.
+pub fn acting(what: &str, key: &str) -> State {
+    card(Phase::Acting, what, silent_hint(key))
+}
+
+/// Its answer. `aloud`: it is being said too, so it also hears "stop".
+pub fn speaking(text: &str, aloud: bool, key: &str) -> State {
+    card(Phase::Speaking, text, if aloud { "Say “stop” or press Esc".into() } else { silent_hint(key) })
+}
+
+/// While it works without talking it doesn't listen either.
+fn silent_hint(key: &str) -> String {
+    match key {
+        "" => "Press Esc to stop".into(),
+        key => format!("Press Esc to stop, or hold {key} to talk"),
+    }
+}
+
+/// A yes/no question. `listening`: the microphone is open for the answer.
+pub fn asking(question: &str, listening: bool, key: &str) -> State {
+    let hint = match (listening, key) {
+        (true, _) => "Say yes or no".into(),
+        (false, "") => "Press a button to answer".into(),
+        (false, key) => format!("Press a button, or hold {key} and answer"),
+    };
+    State { hands_free: listening, ..card(Phase::Asking, question, hint) }
+}
+
+/// Stopped by the user: it can be gone on with.
+pub fn stopped(asked: &str) -> State {
+    card(Phase::Stopped, &format!("“{asked}”"), String::new())
+}
+
+/// The requests that wait for this one to be done.
+pub fn next<'a>(mut waiting: impl ExactSizeIterator<Item = &'a str>) -> String {
+    let more = match waiting.len() {
+        0 | 1 => String::new(),
+        n => format!(" (and {} more)", n - 1),
+    };
+    waiting.next().map(|first| format!("Next: {}{more}", short(first.trim(), 80))).unwrap_or_default()
+}
+
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    format!("{}…", text.chars().take(max - 1).collect::<String>().trim_end())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,5 +144,35 @@ mod tests {
         assert_eq!(crowd(true, "").hint, "Others are talking. Press Send when you are done.");
         // Letting go of the key sends it, whoever talks.
         assert_eq!((crowd(false, "right ⌘").hint.as_str(), crowd(false, "right ⌘").crowded), ("", false));
+    }
+
+    #[test]
+    fn the_card_only_offers_what_works() {
+        // "Stop" is heard while it talks. While it works in silence the microphone is closed.
+        assert_eq!(speaking("It is two.", true, "right ⌘").hint, "Say “stop” or press Esc");
+        for silent in [speaking("It is two.", false, "right ⌘"), acting("open Slack", "right ⌘"), thinking("open Slack", "right ⌘")] {
+            assert_eq!(silent.hint, "Press Esc to stop, or hold right ⌘ to talk", "{silent:?}");
+        }
+        assert_eq!(acting("open Slack", "").hint, "Press Esc to stop");
+        assert_eq!(asking("Send it?", true, "right ⌘").hint, "Say yes or no");
+        assert_eq!(asking("Send it?", false, "right ⌘").hint, "Press a button, or hold right ⌘ and answer");
+        assert_eq!(asking("Send it?", false, "right ⌘").text, "Send it?", "the question stays on the card");
+    }
+
+    #[test]
+    fn what_was_heard_is_shown_in_quotes() {
+        assert_eq!(thinking("open Slack", "").text, "“open Slack”");
+        assert_eq!(thinking("", "").text, "", "news of a background task was not said by anyone");
+        assert_eq!(stopped("open Slack").text, "“open Slack”");
+    }
+
+    #[test]
+    fn requests_that_wait_are_named() {
+        let line = |waiting: &[&str]| next(waiting.iter().copied());
+        assert_eq!(line(&[]), "");
+        assert_eq!(line(&["and open Slack"]), "Next: and open Slack");
+        assert_eq!(line(&["and open Slack", "then mail", "and tea"]), "Next: and open Slack (and 2 more)");
+        let long = line(&["word ".repeat(60).as_str()]);
+        assert!(long.ends_with("word…") && long.chars().count() < 90, "{long}");
     }
 }

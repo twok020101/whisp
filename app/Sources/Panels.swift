@@ -227,8 +227,18 @@ struct PillView: View {
         }
     }
 
-    private var stopAgent: some View {
-        Button("Stop") { m.agentStop() }.buttonStyle(PrimaryButton())
+    /// At the right end is always what does least, since the card changes under the mouse: a
+    /// click meant for Stop must not say yes, nor start again what it stopped.
+    @ViewBuilder private func cardButtons(_ o: OverlayState) -> some View {
+        switch o.phase {
+        case "asking":
+            Button("Yes") { m.agentAnswer(true) }.buttonStyle(PrimaryButton())
+            Button("No") { m.agentAnswer(false) }.buttonStyle(GhostButton())
+        case "stopped":
+            SignButton(sign: "xmark", help: "Leave it") { m.agentDiscard() }
+        default:
+            Button("Stop") { m.agentStop() }.buttonStyle(PrimaryButton())
+        }
     }
 
     private var agentCard: some View {
@@ -238,7 +248,7 @@ struct PillView: View {
                 mark
                 Text(heading(o)).font(Night.font(13)).foregroundStyle(Night.head)
                 Spacer(minLength: 8)
-                if o.phase == "asking" || o.phase == "thinking" {
+                if o.phase == "thinking" || (o.phase == "asking" && o.handsFree) { // listening for the answer
                     Bars(levels: o.levels.isEmpty ? [0.2, 0.5, 0.3, 0.6, 0.25] : o.levels, count: 5, color: Night.listenBars)
                 }
             }
@@ -246,10 +256,17 @@ struct PillView: View {
                 Text(o.text).font(Night.font(12)).foregroundStyle(Night.agentReply)
                     .lineLimit(6).fixedSize(horizontal: false, vertical: true)
             }
-            HStack {
-                Text(o.phase == "asking" ? "Say yes or no" : "Say “stop” or press Esc").font(Night.font(10)).foregroundStyle(Night.innerMeta)
-                Spacer()
-                stopAgent
+            if !o.next.isEmpty {
+                Text(o.next).font(Night.font(11)).foregroundStyle(Night.innerMeta).lineLimit(1)
+            }
+            HStack(spacing: 8) {
+                if o.phase == "stopped" {
+                    Button("Carry on") { m.agentCarryOn() }.buttonStyle(PrimaryButton())
+                } else {
+                    Text(o.hint).font(Night.font(10)).foregroundStyle(Night.innerMeta).lineLimit(2)
+                }
+                Spacer(minLength: 8)
+                cardButtons(o)
             }
         }
         .padding(16)
@@ -270,6 +287,7 @@ struct PillView: View {
         case "thinking": return "Thinking…"
         case "acting": return "Working on it"
         case "asking": return "Waiting for your answer"
+        case "stopped": return "Stopped"
         default: return "whisp"
         }
     }

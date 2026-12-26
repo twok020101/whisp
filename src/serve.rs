@@ -432,6 +432,16 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             engine()?.agent.discard();
             json!(true)
         }
+        // The card's buttons: a yes/no question, and what was stopped.
+        "agent_answer" => {
+            let yes = req.get("yes").and_then(Value::as_bool).context("yes is true or false")?;
+            engine()?.agent.answer(yes);
+            json!(true)
+        }
+        "agent_carry_on" => {
+            engine()?.agent.carry_on();
+            json!(true)
+        }
         "agent_activity" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             let words = req.get("q").and_then(Value::as_str).map(agent::activity::query_words).unwrap_or_default();

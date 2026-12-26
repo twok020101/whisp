@@ -14,6 +14,8 @@ struct OverlayState: Equatable {
     var crowded = false
     /// One short line on what to do now, written by the engine.
     var hint = ""
+    /// What the agent does after this ("Next: open Slack").
+    var next = ""
 
     init() {}
     init(_ o: [String: Any]) {
@@ -26,9 +28,10 @@ struct OverlayState: Equatable {
         title = o["title"] as? String ?? ""
         crowded = o["crowded"] as? Bool ?? false
         hint = o["hint"] as? String ?? ""
+        next = o["next"] as? String ?? ""
     }
 
-    var isAgent: Bool { ["thinking", "acting", "speaking", "asking"].contains(phase) }
+    var isAgent: Bool { ["thinking", "acting", "speaking", "asking", "stopped"].contains(phase) }
     /// The agent's, also while it listens in the same pill as dictation.
     var fromAgent: Bool { isAgent || title == "whisp" }
 }
@@ -386,6 +389,10 @@ final class AppModel: ObservableObject {
     func agentSend() { engine.request("agent_send") }
     /// Forgets what is being said. What the agent is working on goes on.
     func agentDiscard() { engine.request("agent_discard") }
+    /// Answers its yes/no question.
+    func agentAnswer(_ yes: Bool) { engine.request("agent_answer", ["yes": yes]) }
+    /// Goes on with what was stopped.
+    func agentCarryOn() { engine.request("agent_carry_on") }
     func setAgent(_ on: Bool) {
         engine.request("agent", ["on": on]) { r in
             self.report(r)

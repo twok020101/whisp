@@ -26,7 +26,9 @@ pub mod memory;
 mod pill;
 pub mod policy;
 pub mod projects;
+mod question;
 pub mod shell;
+mod stopped;
 pub mod speech;
 pub mod tasks;
 pub mod tools;
@@ -58,7 +60,9 @@ use claude_code::{ClaudeCode, NotSignedIn};
 use gesture::Do;
 use memory::Memory;
 use policy::{Mode, Policy};
+use question::{Question, Told};
 use speech::{Hold, Speaker, Splitter};
+use stopped::Stopped;
 use tasks::{Note, Tasks};
 use tools::{Front, Toolbox};
 
@@ -236,19 +240,26 @@ pub fn yes_or_no(text: &str) -> Option<bool> {
 
 /// Records from an open microphone until a pause after speech, or until `limit` seconds. Only
 /// what comes after this call counts (the microphone was opened before the question, so a
-/// headset has switched over by now; the question itself is left out).
-fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool) -> Vec<f32> {
+/// headset has switched over by now; the question itself is left out). With the key held it goes
+/// on until they let go; a button ends it.
+fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool, question: &Question) -> Vec<f32> {
     // A moment for the end of the question to fade from the room.
     std::thread::sleep(Duration::from_millis(120));
-    let from = rec.buffer.len();
+    question.listen();
+    let mut from = rec.buffer.len();
     let mut pause = Pause::for_whispers();
     let mut read = from;
     let mut levels = Vec::new();
-    let started = Instant::now();
+    let mut started = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(100));
-        if cancel.load(Ordering::Relaxed) || started.elapsed().as_secs_f32() > limit {
+        let held = question.held();
+        if cancel.load(Ordering::Relaxed) || question.answered().is_some() || question.said() || question.dropped() || (!held && started.elapsed().as_secs_f32() > limit) {
             break;
+        }
+        if question.listen() {
+            // They pressed the key to answer: what the room said before that is not it.
+            (from, pause, started) = (read, Pause::for_whispers(), Instant::now());
         }
         let fresh = rec.buffer.copy_from(read);
         read += fresh.len();
@@ -258,10 +269,8 @@ fn record_answer(rec: &MicRecorder, limit: f32, cancel: &AtomicBool) -> Vec<f32>
         }
         let rms = audio::rms(&fresh);
         push_level(&mut levels, display_level(rms));
-        if overlay_on() {
-            overlay::show(&overlay::State { phase: overlay::Phase::Asking, levels: levels.clone(), hands_free: true, ..Default::default() });
-        }
-        if pause.frame(rms, secs, Some(1.0)) == Heard::Done && pause.heard_speech() {
+        overlay::work_levels(&levels);
+        if pause.frame(rms, secs, Some(1.0)) == Heard::Done && pause.heard_speech() && !held {
             break;
         }
     }
@@ -272,6 +281,13 @@ fn push_level(levels: &mut Vec<f32>, level: f32) {
     levels.push(level);
     if levels.len() > overlay::LEVELS {
         levels.remove(0);
+    }
+}
+
+/// Puts what whisp is doing on its card.
+fn show_work(card: overlay::State) {
+    if overlay_on() {
+        overlay::work(Some(card));
     }
 }
 
@@ -910,6 +926,8 @@ struct VoiceFront {
     cancel: Arc<AtomicBool>,
     /// Set while a yes/no question is asked and answered, so talking over it is the answer.
     asking: Arc<AtomicBool>,
+    /// The question itself, for the buttons and the key.
+    question: Arc<Question>,
 }
 
 /// Clears a flag when dropped.
@@ -924,8 +942,9 @@ impl Drop for Clear<'_> {
 impl Front for VoiceFront {
     fn acting(&self, what: &str) {
         log::info!("agent: {what}");
-        if overlay_on() {
-            overlay::show(&overlay::State { phase: overlay::Phase::Acting, text: what.to_owned(), ..Default::default() });
+        // Stopped: its last step is not shown as work going on.
+        if !self.cancel.load(Ordering::Relaxed) {
+            show_work(pill::acting(what, &pill::key()));
         }
     }
 
@@ -933,63 +952,89 @@ impl Front for VoiceFront {
         log::info!("agent asks: {question}");
         self.asking.store(true, Ordering::Relaxed);
         let _asking = Clear(&self.asking);
-        if overlay_on() {
-            overlay::show(&overlay::State { phase: overlay::Phase::Asking, text: question.to_owned(), hands_free: true, ..Default::default() });
-        }
+        let _standing = self.question.put();
+        let card = |listening| show_work(pill::asking(question, listening, &pill::key()));
+        card(true);
         // Whatever it was saying first, then the question.
-        while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(40));
-        }
+        self.hear_out();
         // The microphone opens before the question, so a headset (AirPods) has switched over
         // by the time the answer comes; opened after, it would cut off a quick "Send."
-        let rec = match MicRecorder::start_ready() {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("agent: could not hear the answer: {e:#}");
-                return false;
+        let mut mic = self.answer_mic();
+        self.ask_aloud(question);
+        let mut tries = 0;
+        loop {
+            if let Some(rec) = &mic {
+                tries += 1;
+                self.hear_yes_or_no(rec);
             }
-        };
-        if self.cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        if !self.quiet.load(Ordering::Relaxed) {
-            self.speaker.say(question);
-            while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        for attempt in 0..2 {
-            if self.cancel.load(Ordering::Relaxed) {
-                return false;
-            }
-            let heard = hear_answer(&self.cfg, &self.stt, &record_answer(&rec, ANSWER_S, &self.cancel));
             // Stopped while answering: even a "yes" just before it no longer counts.
             if self.cancel.load(Ordering::Relaxed) {
                 return false;
             }
-            if let Ok(text) = &heard {
-                log::info!("agent: the answer was \"{text}\"");
+            if let Some(yes) = self.question.answered() {
+                log::info!("agent: the answer is {}", if yes { "yes" } else { "no" });
+                return yes;
             }
-            match heard.as_deref().map(yes_or_no) {
-                Ok(Some(answer)) => {
-                    log::info!("agent heard {}", if answer { "yes" } else { "no" });
-                    return answer;
-                }
-                Ok(None) if attempt == 0 => {
-                    if !self.quiet.load(Ordering::Relaxed) {
-                        self.speaker.say("Sorry, yes or no?");
-                        self.speaker.wait();
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    log::warn!("agent: could not hear the answer: {e:#}");
-                    break;
+            if mic.is_some() && tries == 1 && !self.question.dropped() {
+                self.ask_aloud("Sorry, yes or no?");
+                continue;
+            }
+            // Silence, or not clear. That is not a no: the question stands on the card, with the
+            // microphone closed, until they press a button or the key, or say its name and yes.
+            mic = None;
+            card(false);
+            match self.question.wait(question::STANDS, &self.cancel) {
+                Told::Answer(_) => {}
+                Told::Nothing => return false,
+                Told::Speak => {
+                    card(true);
+                    mic = self.answer_mic();
+                    tries = 0;
                 }
             }
         }
-        // Silence, or not clear: the safe answer.
-        false
+    }
+}
+
+impl VoiceFront {
+    /// Waits until whisp has finished talking. The key or a button cuts it short: they know what
+    /// it is about.
+    fn hear_out(&self) {
+        while self.speaker.speaking() && !self.cancel.load(Ordering::Relaxed) {
+            if self.question.wants_to_speak() || self.question.answered().is_some() {
+                self.speaker.stop();
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    /// Asks out loud, unless they are in a call or answering already.
+    fn ask_aloud(&self, question: &str) {
+        let answering = self.question.wants_to_speak() || self.question.answered().is_some() || self.cancel.load(Ordering::Relaxed);
+        if !answering && !self.quiet.load(Ordering::Relaxed) {
+            self.speaker.say(question);
+            self.hear_out();
+        }
+    }
+
+    fn answer_mic(&self) -> Option<MicRecorder> {
+        MicRecorder::start_ready().map_err(|e| log::warn!("agent: could not hear the answer: {e:#}")).ok()
+    }
+
+    /// Listens once, and answers the question if that was a yes or a no.
+    fn hear_yes_or_no(&self, rec: &MicRecorder) {
+        let said = record_answer(rec, ANSWER_S, &self.cancel, &self.question);
+        if self.cancel.load(Ordering::Relaxed) || self.question.answered().is_some() || self.question.dropped() {
+            return;
+        }
+        match hear_answer(&self.cfg, &self.stt, &said) {
+            Ok(text) => {
+                log::info!("agent: the answer was \"{text}\"");
+                self.question.answer(yes_or_no(&text));
+            }
+            Err(e) => log::warn!("agent: could not hear the answer: {e:#}"),
+        }
     }
 }
 
@@ -1096,6 +1141,10 @@ enum Event {
     Send,
     /// Forget what is being said; what whisp was doing goes on.
     Discard,
+    /// The answer to its yes/no question (the card's buttons).
+    Answer(bool, Instant),
+    /// Go on with what was stopped.
+    CarryOn,
     Wake(wake::Capture),
     Note(Note),
     /// The recording with this id heard a pause after speech. With what it said, when that
@@ -1140,6 +1189,14 @@ impl Handle {
 
     pub fn discard(&self) {
         let _ = self.tx.send(Event::Discard);
+    }
+
+    pub fn answer(&self, yes: bool) {
+        let _ = self.tx.send(Event::Answer(yes, Instant::now()));
+    }
+
+    pub fn carry_on(&self) {
+        let _ = self.tx.send(Event::CarryOn);
     }
 
     pub fn listen(&self) {
@@ -1236,6 +1293,20 @@ impl Switch {
     pub fn discard(&self) {
         if let Some(h) = self.handle().as_ref() {
             h.discard();
+        }
+    }
+
+    /// Answers its yes/no question.
+    pub fn answer(&self, yes: bool) {
+        if let Some(h) = self.handle().as_ref() {
+            h.answer(yes);
+        }
+    }
+
+    /// Goes on with what was stopped last.
+    pub fn carry_on(&self) {
+        if let Some(h) = self.handle().as_ref() {
+            h.carry_on();
         }
     }
 
@@ -1429,6 +1500,10 @@ impl Drop for MeterStop {
 struct Working {
     id: u64,
     cancel: Arc<AtomicBool>,
+    /// What the user asked for, as heard, and how it came in. None for news of a background task.
+    asked: Option<(Kind, String)>,
+    /// The work is done, and only the answer is still being said.
+    done: Arc<AtomicBool>,
 }
 
 /// What a request is made of.
@@ -1436,6 +1511,17 @@ enum Input {
     /// `over`: what whisp was saying when they talked over it.
     Heard { kind: Kind, text: String, call: Option<&'static str>, over: Option<String> },
     Note(Note),
+    /// Go on with a request that was stopped.
+    CarryOn(Stopped),
+}
+
+/// What the user stopped last.
+struct LeftOff {
+    what: Stopped,
+    /// What waited behind it.
+    queue: std::collections::VecDeque<(Kind, String)>,
+    /// Its card, for as long as it shows.
+    card: u64,
 }
 
 struct Session {
@@ -1472,6 +1558,9 @@ struct Session {
     stops: u64,
     /// What whisp was saying when the user took the floor, until it is clear what they want.
     cut_off: Option<String>,
+    /// The yes/no question that stands, if one does.
+    question: Arc<Question>,
+    left_off: Option<LeftOff>,
 }
 
 /// Starts the voice agent on its own threads.
@@ -1483,7 +1572,16 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     // One flag for the life of the session: each request clears it as it starts.
     let cancel = Arc::new(AtomicBool::new(false));
     let asking = Arc::new(AtomicBool::new(false));
-    let front = Arc::new(VoiceFront { cfg: cfg.clone(), stt: stt.clone(), speaker: speaker.clone(), quiet: quiet.clone(), cancel: cancel.clone(), asking: asking.clone() });
+    let question = Arc::new(Question::default());
+    let front = Arc::new(VoiceFront {
+        cfg: cfg.clone(),
+        stt: stt.clone(),
+        speaker: speaker.clone(),
+        quiet: quiet.clone(),
+        cancel: cancel.clone(),
+        asking: asking.clone(),
+        question: question.clone(),
+    });
     let core = Core::new(cfg.clone(), front, notes_tx, cancel.clone(), rt)?;
     shell::warm();
     crate::mac_words::get(&cfg); // found by the time of the first request
@@ -1573,6 +1671,8 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         hearing: 0,
         stops: 0,
         cut_off: None,
+        question,
+        left_off: None,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
     Ok(Handle { tx })
@@ -1608,6 +1708,8 @@ impl Session {
                 Event::Escape => self.on_escape(),
                 Event::Send => self.send_now(None),
                 Event::Discard => self.discard(),
+                Event::Answer(yes, at) => self.question.click(yes, at),
+                Event::CarryOn => self.carry_on(),
                 Event::Wake(capture) => {
                     // whisp saying the word itself is not the user calling it.
                     let own_voice = self.speaker.speaking() && sounds_like_wake_word(&self.speaker.saying());
@@ -1643,7 +1745,7 @@ impl Session {
                         if rec.is_some_and(|r| matches!(r.kind, Kind::Key | Kind::App)) {
                             sorry("No speech heard");
                         } else {
-                            overlay::hide();
+                            self.pill_down(None);
                         }
                         self.give_floor_back();
                     } else if let Some(rec) = rec {
@@ -1664,8 +1766,6 @@ impl Session {
                             self.begin(Input::Heard { kind, text, call, over: None });
                         } else if listen && self.hearing == 0 && self.cfg.agent.follow_up_seconds > 0.0 && self.recording.is_none() && !self.quiet.load(Ordering::Relaxed) && self.call == Call::None {
                             self.start_recording(Kind::FollowUp, None);
-                        } else if self.recording.is_none() {
-                            overlay::hide();
                         }
                         self.pass_on_notes();
                     }
@@ -1685,6 +1785,11 @@ impl Session {
                 }
                 Event::WakeOn(listener) => self._wake = Some(listener),
             }
+            // The card shows the work for as long as there is any, and what comes after it.
+            if self.working.is_none() && self.recording.is_none() && self.hearing == 0 {
+                overlay::work(None);
+            }
+            overlay::next(pill::next(self.queue.iter().map(|(_, text)| text.as_str())));
             // The wake word stays on while whisp works and talks, and in calls: only a recording
             // turns it off.
             let busy = self.recording.is_some();
@@ -1710,8 +1815,15 @@ impl Session {
     fn give_floor_back(&mut self) {
         self.cut_off = None;
         self.speaker.release(Hold::Listening);
-        if self.recording.is_none() && self.speaker.speaking() && overlay_on() {
-            overlay::show(&overlay::State { phase: overlay::Phase::Speaking, text: self.speaker.saying(), title: "whisp".into(), ..Default::default() });
+    }
+
+    /// The microphone is closed: the work's card shows again, or `then` when there is none.
+    fn pill_down(&self, then: Option<overlay::State>) {
+        let other = then.is_none() && self.hearing > 0; // something else that was said is being read
+        if self.working.is_some() || other || !overlay_on() {
+            overlay::hide();
+        } else {
+            overlay::hand_over(then);
         }
     }
 
@@ -1727,7 +1839,8 @@ impl Session {
         self.current.store(0, Ordering::SeqCst);
         self._wake = None;
         self.busy.store(false, Ordering::Relaxed);
-        overlay::hide();
+        overlay::hand_over(None);
+        overlay::next(String::new());
         let core = self.core.clone();
         std::thread::spawn(move || core.brain.lock().unwrap_or_else(|e| e.into_inner()).shutdown());
         log::info!("agent off");
@@ -1743,6 +1856,10 @@ impl Session {
     }
 
     fn on_key(&mut self, k: KeyEvent, at: Instant) {
+        // whisp asked something: the key is for the answer.
+        if self.recording.is_none() && self.question.key(k, at) {
+            return;
+        }
         match self.key.on(k, at, self.open()) {
             Do::Listen => {
                 // Cut in: it falls silent at once. The work goes on until the new request is in.
@@ -1784,17 +1901,35 @@ impl Session {
         self.finish(rec, None);
     }
 
-    /// Forgets what is being said, and nothing else: an answer or a task goes on.
+    /// Forgets what is being said, and nothing else: an answer or a task goes on. On the card of
+    /// something stopped it is the way to say "leave it".
     fn discard(&mut self) {
         if self.recording.take().is_some() {
             log::info!("agent: not sent");
-            overlay::hide();
+            self.pill_down(None);
+        } else if let Some(left) = &self.left_off {
+            overlay::take_down(left.card);
         }
+    }
+
+    /// Goes on with what the user stopped, and with what waited behind it.
+    fn carry_on(&mut self) {
+        let Some(left) = self.left_off.take().filter(|l| l.what.at.elapsed() < stopped::KEPT) else {
+            sorry("Nothing to carry on with");
+            return;
+        };
+        log::info!("agent: goes on with \"{}\"", left.what.asked);
+        overlay::take_down(left.card);
+        for (i, waiting) in left.queue.into_iter().enumerate() {
+            self.queue.insert(i, waiting);
+        }
+        self.begin(Input::CarryOn(left.what));
     }
 
     fn on_escape(&mut self) {
         let anything = self.recording.is_some() || self.working.is_some() || self.hearing > 0 || self.speaker.speaking();
         if !anything {
+            self.discard();
             return;
         }
         log::info!("agent stopped");
@@ -1805,9 +1940,9 @@ impl Session {
         self.stop_work();
     }
 
-    /// Stops talking and working, and forgets what was waiting.
+    /// Stops talking and working, and what was waiting with it. The card offers to go on with it.
     fn stop_work(&mut self) {
-        self.queue.clear();
+        let queue = std::mem::take(&mut self.queue);
         self.stops += 1;
         // Nobody's turn any more: a request still waiting for the brain sees it and never starts.
         self.current.store(0, Ordering::SeqCst);
@@ -1816,19 +1951,19 @@ impl Session {
         }
         self.speaker.stop();
         self.give_floor_back();
-        overlay::hide();
+        overlay::hand_over(None);
+        // Taken, so that a second stop while it winds down puts the card away.
+        let asked = self.working.as_mut().filter(|w| !w.done.load(Ordering::Relaxed)).and_then(|w| w.asked.take());
+        if let Some((kind, asked)) = asked {
+            let card = if overlay_on() { overlay::flash(pill::stopped(&asked), stopped::OFFERED) } else { 0 };
+            self.left_off = Some(LeftOff { what: Stopped { kind, asked, at: Instant::now() }, queue, card });
+        }
     }
 
     /// What a recording said, once transcribed. Heard while another request runs, it waits
     /// its turn, unless it says to stop or to do something else instead.
     fn on_heard(&mut self, kind: Kind, text: Option<String>) {
-        let idle = self.working.is_none() && self.recording.is_none();
-        let Some(text) = text else {
-            if idle {
-                overlay::hide();
-            }
-            return;
-        };
+        let Some(text) = text else { return };
         let mut text = text.trim().to_owned();
         let mut called = kind == Kind::Wake;
         if kind == Kind::CutIn {
@@ -1858,8 +1993,6 @@ impl Session {
                 self.start_recording(Kind::FollowUp, None);
             } else if self.recording.is_none() && matches!(kind, Kind::Key | Kind::App) {
                 sorry("No speech heard");
-            } else if idle {
-                overlay::hide();
             }
             return;
         }
@@ -1871,13 +2004,12 @@ impl Session {
                 }
                 self.stop_work();
             }
+            // "Wisp, yes": the answer to what it asked.
+            _ if self.question.answer(question::plain(&text)) => {}
             // Said over the answer: they have heard enough of it, so this comes next, now.
             Intent::Another if self.working.is_some() && self.cut_off.is_none() => {
                 log::info!("agent: after this one: {text}");
-                if overlay_on() {
-                    overlay::flash(overlay::State { phase: overlay::Phase::Thinking, text: format!("Next: {text}"), ..Default::default() }, Duration::from_millis(1_500));
-                }
-                self.queue.push_back((kind, text));
+                self.queue.push_back((kind, text)); // its card says so
             }
             _ => {
                 let call = self.call.note(kind);
@@ -1998,9 +2130,7 @@ impl Session {
         }
         let audio = source.finish();
         // Transcribed on its own thread, so whisp keeps listening (and working) meanwhile.
-        if self.working.is_none() && overlay_on() {
-            overlay::show(&overlay::State { phase: overlay::Phase::Transcribing, title: "whisp".into(), ..Default::default() });
-        }
+        self.pill_down(Some(pill::reading()));
         let (cfg, stt, tx, stops) = (self.cfg.clone(), self.stt.clone(), self.tx.clone(), self.stops);
         let hearing = std::thread::Builder::new()
             .name("whisp-agent-hear".into())
@@ -2061,9 +2191,15 @@ impl Session {
             cancel: cancel.clone(),
             tx: self.tx.clone(),
             current: self.current.clone(),
+            done: Arc::default(),
             id,
         };
-        self.working = Some(Working { id, cancel });
+        let asked = match &input {
+            Input::Heard { kind, text, .. } => Some((*kind, text.clone())),
+            Input::CarryOn(left) => Some((left.kind, left.asked.clone())),
+            Input::Note(_) => None,
+        };
+        self.working = Some(Working { id, cancel, asked, done: work.done.clone() });
         std::thread::Builder::new().name("whisp-agent-turn".into()).spawn(move || work.run(input)).ok();
     }
 
@@ -2324,6 +2460,8 @@ struct Worker {
     cancel: Arc<AtomicBool>,
     tx: Sender<Event>,
     current: Arc<AtomicU64>,
+    /// Set once the brain is done with it.
+    done: Arc<AtomicBool>,
     id: u64,
 }
 
@@ -2351,14 +2489,12 @@ impl Worker {
         let _ = self.tx.send(Event::Done(self.id, listen));
     }
 
-    fn show(&self, phase: overlay::Phase, text: &str) {
-        if overlay_on() {
-            overlay::show(&overlay::State { phase, text: text.to_owned(), title: "whisp".into(), ..Default::default() });
-        }
+    fn show_answer(&self, text: &str, aloud: bool) {
+        show_work(pill::speaking(text, aloud, &pill::key()));
     }
 
     fn say_now(&self, text: &str) {
-        self.show(overlay::Phase::Speaking, text);
+        self.show_answer(text, !self.quiet.load(Ordering::Relaxed) && self.cfg.agent.speak);
         if !self.quiet.load(Ordering::Relaxed) && self.cfg.agent.speak {
             self.speaker.say(&speech::speakable(text));
             self.wait_speaking();
@@ -2401,6 +2537,12 @@ impl Worker {
             return Ok(false);
         }
         let asked = matches!(&input, Input::Heard { text, .. } if asks_for_answer(text));
+        // As it was heard, for the card.
+        let heard = match &input {
+            Input::Heard { text, .. } => text.clone(),
+            Input::CarryOn(left) => left.asked.clone(),
+            Input::Note(_) => String::new(),
+        };
         // A plain command ("open Chrome", "next tab") is done by rule, with no wait for the
         // model. Not in a meeting and not when it was said over an answer: those need thought.
         if let Input::Heard { kind, text, call: None, over: None } = &input {
@@ -2433,11 +2575,16 @@ impl Worker {
                 let how = if note.answer { ANSWER_NOTE } else { STATUS_NOTE };
                 format!("{}<background>{}</background>\n{how}", self.core.context(), note.text)
             }
+            Input::CarryOn(left) => {
+                let before = activity::group(activity::log().load());
+                activity::log().begin(left.kind.source(), &left.asked);
+                format!("{}{}", self.core.context(), left.note(&before))
+            }
         };
         if !self.still_wanted() {
             return Ok(false);
         }
-        self.show(overlay::Phase::Thinking, "");
+        show_work(pill::thinking(&heard, &pill::key()));
         let speak = self.cfg.agent.speak && !self.quiet.load(Ordering::Relaxed);
         let mut splitter = Splitter::default();
         let mut shown = String::new();
@@ -2458,7 +2605,7 @@ impl Worker {
                     self.speaker.say(&speech::speakable(&sentence));
                 }
             }
-            self.show(overlay::Phase::Speaking, &shown.replace('\n', " "));
+            self.show_answer(&shown, speak);
         };
         let mut said = self.core.turn(&request, &mut out, &self.cancel)?;
         if asked && said.trim().is_empty() && !self.cancel.load(Ordering::Relaxed) && self.still_wanted() {
@@ -2467,6 +2614,7 @@ impl Worker {
             log::info!("agent: a question got no answer; asking the brain for one");
             said = self.core.turn(UNANSWERED_NOTE, &mut out, &self.cancel)?;
         }
+        self.done.store(true, Ordering::Relaxed);
         let stopped = over();
         if !stopped {
             activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
@@ -2489,7 +2637,7 @@ impl Worker {
         } else if speak {
             self.wait_speaking();
         } else {
-            self.show(overlay::Phase::Speaking, &said);
+            self.show_answer(&said, false);
             std::thread::sleep(Duration::from_millis(1_500 + 40 * said.len().min(200) as u64));
         }
         // A reply is likely after a question; after a plain report it is still welcome.
@@ -2694,6 +2842,8 @@ mod tests {
             hearing: 0,
             stops: 0,
             cut_off: None,
+            question: Default::default(),
+            left_off: None,
         };
         (session, rx, asked)
     }
@@ -2775,6 +2925,57 @@ mod tests {
         // Escape is still the way to stop all of it.
         s.on_escape();
         assert!(s.working.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn what_was_stopped_can_be_carried_on() {
+        let (mut s, rx, asked) = silent_session("carry-on");
+        s.begin(request("send Anna the report"));
+        asked.recv_timeout(SOON).unwrap();
+        s.queue.push_back((Kind::Key, "and then this".into()));
+        s.on_escape();
+        s.on_escape(); // pressed twice, as people do
+        assert!(s.queue.is_empty());
+        assert!(matches!(rx.recv_timeout(SOON), Ok(Event::Done(_, false))));
+        s.working = None;
+        // Something else in between doesn't lose it.
+        s.begin(request("what time is it?"));
+        assert!(asked.recv_timeout(SOON).unwrap().contains("what time"));
+        s.carry_on();
+        let told = asked.recv_timeout(SOON).unwrap();
+        assert!(told.contains("send Anna the report") && told.contains("go on with it"), "{told}");
+        assert_eq!(s.queue.len(), 1, "what waited behind it waits again");
+        assert!(s.left_off.is_none(), "carried on once");
+    }
+
+    #[test]
+    fn a_stop_that_only_cuts_the_voice_short_leaves_nothing_to_carry_on() {
+        let (mut s, _rx, asked) = silent_session("stop-voice");
+        s.begin(request("what time is it?"));
+        asked.recv_timeout(SOON).unwrap();
+        s.working.as_ref().unwrap().done.store(true, Ordering::Relaxed);
+        s.on_escape();
+        assert!(s.left_off.is_none());
+    }
+
+    #[test]
+    fn gesture_a_question_is_answered_by_key_button_or_name_and_starts_nothing_new() {
+        let (mut s, _rx, asked) = silent_session("question");
+        s.begin(request("send it to Anna"));
+        asked.recv_timeout(SOON).unwrap();
+        let question = s.question.clone();
+        let standing = question.put();
+        let at = Instant::now();
+        s.on_key(KeyEvent::Down, at);
+        s.on_key(KeyEvent::Up, at + Duration::from_secs(1));
+        assert!(s.recording.is_none() && question.wants_to_speak(), "the key is for the answer");
+        s.on_heard(Kind::Wake, Some("Please open Slack.".into()));
+        assert_eq!((question.answered(), s.queue.len()), (None, 1), "that is the next request");
+        drop(standing);
+        let _standing = question.put();
+        s.on_heard(Kind::Wake, Some("Yes, please.".into()));
+        assert_eq!((question.answered(), s.queue.len()), (Some(true), 1));
+        assert!(!s.working.as_ref().unwrap().cancel.load(Ordering::Relaxed), "the task goes on");
     }
 
     #[test]

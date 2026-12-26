@@ -366,6 +366,7 @@ impl Ui {
             Phase::Acting => ("Working…", NSColor::systemIndigoColor()),
             Phase::Speaking => ("whisp", NSColor::systemTealColor()),
             Phase::Asking => ("Yes or no?", NSColor::systemOrangeColor()),
+            Phase::Stopped => ("Stopped", NSColor::systemGrayColor()),
         };
         set_color(&self.dot, &color);
         self.title.setStringValue(&NSString::from_str(title));

@@ -89,7 +89,13 @@ pub fn watch(speaker: &Speaker, mic: &str, only_me: bool, asking: &AtomicBool, s
             }
         };
         let prints = only_me.then(crate::myvoice::trusted_prints).flatten();
-        let mut who = |sound: &[f32]| -> Option<Who> { crate::myvoice::get()?.now(prints.as_ref()?, sound).map(|(w, _)| w) };
+        // The last voice looked at was somebody else's.
+        let other = std::cell::Cell::new(false);
+        let mut who = |sound: &[f32]| -> Option<Who> {
+            let who = crate::myvoice::get()?.now(prints.as_ref()?, sound).map(|(w, _)| w);
+            other.set(who == Some(Who::Other));
+            who
+        };
         let mut pairing = Pairing { queue: speaker.audio(), mic_at: 0, played_at: None };
         let mut guard = Guard::default();
         let mut lead = None;
@@ -112,10 +118,16 @@ pub fn watch(speaker: &Speaker, mic: &str, only_me: bool, asking: &AtomicBool, s
             }
             match guard.step(ears, frames, &mut who) {
                 Act::Nothing => {}
-                Act::Hold => speaker.hold(Hold::Checking),
+                Act::Hold => {
+                    other.set(false);
+                    speaker.hold(Hold::Checking);
+                }
                 Act::GoOn => {
                     log::info!("agent: paused for a sound that wasn't you, and goes on");
                     speaker.release(Hold::Checking);
+                    if other.get() {
+                        crate::overlay::note("Heard someone else, carrying on");
+                    }
                 }
                 Act::Listen(said) => lead = Some(said),
             }

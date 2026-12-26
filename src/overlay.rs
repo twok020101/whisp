@@ -38,8 +38,11 @@ pub enum Phase {
     Acting,
     /// The agent is answering aloud: `text` is the answer so far.
     Speaking,
-    /// The agent asks a yes/no question and is listening for the answer.
+    /// The agent asks a yes/no question: `text` is the question. It is listening for the answer
+    /// while `hands_free`.
     Asking,
+    /// You stopped the agent: `text` is what it was doing, which it can go on with.
+    Stopped,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -60,6 +63,8 @@ pub struct State {
     pub crowded: bool,
     /// One short line on what to do now ("Tap right ⌘ to send").
     pub hint: String,
+    /// What the agent does after this ("Next: open Slack").
+    pub next: String,
 }
 
 struct Proc {
@@ -141,11 +146,18 @@ fn send(state: &State) {
     }
 }
 
-/// What there is to show, in layers: a recording, a dictation or a moment's message covers a
-/// call's captions, and they come back when it goes.
+/// What there is to show, in layers: a recording, a dictation or a moment's message covers what
+/// the agent is doing, that covers a call's captions, and each comes back when the one above goes.
 struct Screen {
     top: Option<State>,
-    /// Counts the changes to `top`, so that a moment's message takes down only itself.
+    /// What the agent is doing, for as long as it does it.
+    work: Option<State>,
+    /// What it does after that.
+    next: String,
+    /// Said on the work's card for a moment, in place of its hint.
+    note: Option<String>,
+    /// Counts the changes to `top` and `note`, so that what is shown for a moment takes down
+    /// only itself.
     turn: u64,
     /// Live captions while a call is recorded.
     captions: Option<State>,
@@ -160,7 +172,7 @@ static SCREEN: Mutex<Screen> = Mutex::new(Screen::new());
 
 impl Screen {
     const fn new() -> Self {
-        Screen { top: None, turn: 0, captions: None, sharing: false, shown: None }
+        Screen { top: None, work: None, next: String::new(), note: None, turn: 0, captions: None, sharing: false, shown: None }
     }
 
     fn put(&mut self, top: Option<State>) -> u64 {
@@ -169,11 +181,19 @@ impl Screen {
         self.turn
     }
 
+    /// Only if nothing newer (a new dictation) has been shown since.
+    fn take_down(&mut self, turn: u64) {
+        if self.turn == turn {
+            self.put(None);
+        }
+    }
+
     fn now(&self) -> State {
-        match &self.top {
-            Some(top) => top.clone(),
-            None if self.sharing => State::default(),
-            None => self.captions.clone().unwrap_or_default(),
+        match (&self.top, &self.work) {
+            (Some(top), _) => top.clone(),
+            (None, Some(work)) => State { next: self.next.clone(), hint: self.note.as_ref().unwrap_or(&work.hint).clone(), ..work.clone() },
+            _ if self.sharing => State::default(),
+            _ => self.captions.clone().unwrap_or_default(),
         }
     }
 }
@@ -223,21 +243,68 @@ pub fn set_sharing(on: bool) {
     }
 }
 
-/// Shows a last state for a moment, then hides the overlay.
-pub fn flash(state: State, for_how_long: Duration) {
-    let mine = change(|s| s.put(Some(state)));
-    std::thread::spawn(move || {
-        std::thread::sleep(for_how_long);
-        // Only hide it if nothing newer (a new dictation) has been shown since.
-        change(|s| {
-            if s.turn == mine {
-                s.put(None);
-            }
-        });
+/// What the agent is doing (`None` when it is done). A recording, a dictation or a moment's
+/// message covers it, and it comes back after them.
+pub fn work(state: Option<State>) {
+    change(|s| s.work = state);
+}
+
+/// The recording is over and `work` takes its place, in one go.
+pub fn hand_over(work: Option<State>) {
+    change(|s| {
+        s.put(None);
+        s.work = work;
     });
 }
 
-/// Hides the panel, or goes back to the call's captions if one is being recorded.
+/// The bars on the work's card, while it listens for an answer.
+pub fn work_levels(levels: &[f32]) {
+    change(|s| {
+        if let Some(w) = &mut s.work {
+            w.levels = levels.to_vec();
+        }
+    });
+}
+
+/// What the agent does after this (empty: nothing). Shown on the work's card.
+pub fn next(line: String) {
+    change(|s| s.next = line);
+}
+
+/// Says something on the work's card for a moment.
+pub fn note(text: &str) {
+    let mine = change(|s| {
+        s.note = Some(text.to_owned());
+        s.turn += 1;
+        s.turn
+    });
+    later(Duration::from_secs(4), move |s| {
+        if s.turn == mine {
+            s.note = None;
+        }
+    });
+}
+
+fn later(wait: Duration, how: impl FnOnce(&mut Screen) + Send + 'static) {
+    std::thread::spawn(move || {
+        std::thread::sleep(wait);
+        change(how);
+    });
+}
+
+/// Shows a last state for a moment, then hides the overlay. The number is for `take_down`.
+pub fn flash(state: State, for_how_long: Duration) -> u64 {
+    let mine = change(|s| s.put(Some(state)));
+    later(for_how_long, move |s| s.take_down(mine));
+    mine
+}
+
+/// Takes a flash down before its time.
+pub fn take_down(flash: u64) {
+    change(|s| s.take_down(flash));
+}
+
+/// Hides the panel, or goes back to the agent's work or the call's captions.
 pub fn hide() {
     change(|s| s.put(None));
 }
@@ -294,6 +361,38 @@ mod tests {
     }
 
     #[test]
+    fn the_work_comes_back_after_whatever_covered_it() {
+        let mut s = Screen::new();
+        s.captions = Some(says(Phase::Meeting, "Others: hello"));
+        s.work = Some(State { hint: "Press Esc to stop".into(), ..says(Phase::Acting, "open Slack") });
+        s.next = "Next: then mail".into();
+        assert_eq!((s.now().phase, s.now().next.as_str()), (Phase::Acting, "Next: then mail"));
+        // The user says something while it works. The work goes on underneath.
+        s.put(Some(says(Phase::Listening, "")));
+        assert_eq!((s.now().phase, s.now().next.as_str()), (Phase::Listening, ""));
+        s.work = Some(says(Phase::Acting, "find the report"));
+        assert_eq!(s.now().phase, Phase::Listening);
+        s.put(None);
+        assert_eq!(s.now().text, "find the report");
+        s.note = Some("Heard someone else, carrying on".into());
+        assert_eq!((s.now().text.as_str(), s.now().hint.as_str()), ("find the report", "Heard someone else, carrying on"));
+        s.work = None;
+        assert_eq!(s.now(), says(Phase::Meeting, "Others: hello"), "nothing of the work is left on the captions");
+    }
+
+    #[test]
+    fn a_moments_message_takes_down_only_itself() {
+        let mut s = Screen::new();
+        let flash = s.put(Some(says(Phase::Done, "")));
+        s.put(Some(says(Phase::Listening, "")));
+        s.take_down(flash);
+        assert_eq!(s.now().phase, Phase::Listening);
+        let flash = s.put(Some(says(Phase::Done, "")));
+        s.take_down(flash);
+        assert_eq!(s.now(), State::default());
+    }
+
+    #[test]
     fn a_recording_that_is_over_is_not_drawn_again() {
         let mine = says(Phase::Listening, "only this test says so");
         let over = AtomicBool::new(true);
@@ -320,6 +419,7 @@ mod tests {
             title: "Teams call".into(),
             crowded: true,
             hint: "Others are talking. Tap right ⌘ to send.".into(),
+            next: "Next: open Slack".into(),
         };
         let line = serde_json::to_string(&s).unwrap();
         assert!(!line.contains('\n'));
