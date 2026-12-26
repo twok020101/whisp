@@ -192,8 +192,10 @@ be to count as background. `only_my_voice = false` turns it all off.
   Notes are written in English.
 - **Live captions:** while a call is recorded, a small floating panel shows the last line said and
   the words being said now, with who said them (about every 1.5 s; the careful pass follows every
-  15 s). The Now screen shows the same. whisp asks macOS to keep the panel out of screen shares;
-  check once before you present. `captions = false` turns the panel off.
+  15 s). The Now screen shows the same. Drag the panel anywhere (it stays there
+  for the next calls), shrink it with –, or close it with × until the next call. whisp asks macOS to
+  keep the panel out of screen shares; check once before you present. `captions = false` turns the
+  panel off.
 - **Only sound is transcribed:** silent stretches of either track (a muted call) never reach
   Whisper, which otherwise invents words over silence. Your own name is never among Whisper's hints
   in meetings, and a name alert needs the name in audible call audio.

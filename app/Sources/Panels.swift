@@ -4,7 +4,15 @@ import SwiftUI
 /// A borderless panel that floats over every app without taking focus, and stays out of
 /// screenshots and screen shares.
 final class FloatingPanel: NSPanel {
-    init<V: View>(_ view: V, movable: Bool) {
+    /// Called when a drag ends.
+    var onDragged: (() -> Void)?
+    private let draggable: Bool
+    /// Where the mouse and the panel were when the button went down, and whether it is a drag yet.
+    private var drag: (mouse: NSPoint, origin: NSPoint, moved: Bool)?
+    var dragging: Bool { drag?.moved == true }
+
+    init<V: View>(_ view: V, draggable: Bool) {
+        self.draggable = draggable
         super.init(contentRect: NSRect(x: 0, y: 0, width: 400, height: 60),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
         isFloatingPanel = true
@@ -15,13 +23,52 @@ final class FloatingPanel: NSPanel {
         hasShadow = false
         sharingType = .none
         hidesOnDeactivate = false
-        isMovableByWindowBackground = movable
-        let host = NSHostingView(rootView: view)
+        isMovable = false // moved in sendEvent
+        let host = PanelHost(rootView: view)
         host.sizingOptions = [.intrinsicContentSize]
         contentView = host
     }
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    /// Drags the panel from anywhere on it, buttons included. AppKit's dragging by the background
+    /// counts SwiftUI's buttons as background, and says nothing until the drag is over, so an
+    /// update in the middle of one would put the panel back.
+    override func sendEvent(_ event: NSEvent) {
+        guard draggable else { return super.sendEvent(event) }
+        switch event.type {
+        case .leftMouseDown:
+            drag = (NSEvent.mouseLocation, frame.origin, false)
+            super.sendEvent(event)
+        case .leftMouseDragged:
+            guard let d = drag else { return super.sendEvent(event) }
+            let now = NSEvent.mouseLocation
+            let (dx, dy) = (now.x - d.mouse.x, now.y - d.mouse.y)
+            // Less than this is a click with an unsteady hand.
+            guard d.moved || abs(dx) > 3 || abs(dy) > 3 else { return }
+            drag?.moved = true
+            setFrameOrigin(NSPoint(x: d.origin.x + dx, y: d.origin.y + dy))
+        case .leftMouseUp:
+            let moved = dragging
+            drag = nil
+            guard moved else { return super.sendEvent(event) }
+            // A drag that began on a button must not press it: let go far outside.
+            if let away = NSEvent.mouseEvent(with: .leftMouseUp, location: NSPoint(x: -10_000, y: -10_000), modifierFlags: event.modifierFlags,
+                                             timestamp: event.timestamp, windowNumber: windowNumber, context: nil,
+                                             eventNumber: event.eventNumber, clickCount: event.clickCount, pressure: 0) {
+                super.sendEvent(away)
+            }
+            onDragged?()
+        default:
+            super.sendEvent(event)
+        }
+    }
+}
+
+/// The panels never become the key window, and AppKit may keep the first click on such a window
+/// from its views unless they ask for it.
+private final class PanelHost<V: View>: NSHostingView<V> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// The pill (dictation and agent) and the captions widget.
@@ -29,43 +76,68 @@ final class Panels {
     static let shared = Panels()
     private var pill: FloatingPanel?
     private var captions: FloatingPanel?
-    private var captionsMoved = false
-    private var captionsHidden = false
-    private var placing = false
+    /// The captions' top left corner once dragged, kept for the next calls.
+    private var captionsSpot: NSPoint? = UserDefaults.standard.string(forKey: "captionsSpot").map(NSPointFromString)
+    /// How far into the call the captions were closed; they stay closed for the rest of it.
+    private var closedAt: Double?
 
     func update(_ m: AppModel) {
         let showPill = m.overlay.phase != "hidden" && m.overlay.phase != "meeting"
         if showPill {
-            if pill == nil { pill = FloatingPanel(PillView().environmentObject(m), movable: false) }
+            if pill == nil { pill = FloatingPanel(PillView().environmentObject(m), draggable: false) }
             place(pill!, bottom: 64)
             pill!.orderFrontRegardless()
         } else {
             pill?.orderOut(nil)
         }
-        if m.captions != nil && !captionsHidden {
+        // A call that is less far along than the one they were closed in is another call.
+        if let at = closedAt, let now = m.captions?.seconds, now < at { closedAt = nil }
+        if m.captions != nil && closedAt == nil {
             if captions == nil {
-                captions = FloatingPanel(CaptionsView(onHide: { [weak self] in self?.hideCaptions() }).environmentObject(m), movable: true)
-                NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: captions, queue: .main) { [weak self] _ in
-                    if self?.placing == false { self?.captionsMoved = true }
-                }
+                let p = FloatingPanel(CaptionsView(onResize: { [weak self] in self?.placeCaptions() },
+                                                   onClose: { [weak self] in self?.closeCaptions(m) }).environmentObject(m), draggable: true)
+                p.onDragged = { [weak self] in self?.captionsDragged() }
+                captions = p
             }
-            if !captionsMoved, let screen = NSScreen.main {
-                let f = captions!.frame
-                placing = true
-                captions!.setFrameOrigin(NSPoint(x: screen.visibleFrame.maxX - f.width - 24, y: screen.visibleFrame.minY + 24))
-                placing = false
-            }
+            placeCaptions()
             captions!.orderFrontRegardless()
         } else {
             captions?.orderOut(nil)
-            if m.captions == nil { captionsHidden = false }
         }
     }
 
     /// The captions stay off until the next call.
-    func hideCaptions() {
-        captionsHidden = true
+    private func closeCaptions(_ m: AppModel) {
+        closedAt = m.captions?.seconds ?? 0
         captions?.orderOut(nil)
+    }
+
+    private func captionsDragged() {
+        guard let f = captions?.frame else { return }
+        captionsSpot = NSPoint(x: f.minX, y: f.maxY)
+        UserDefaults.standard.set(NSStringFromPoint(captionsSpot!), forKey: "captionsSpot")
+        placeCaptions()
+    }
+
+    /// Fits the captions to what they show: where they were dragged, else at the bottom right.
+    private func placeCaptions() {
+        guard let p = captions, !p.dragging else { return }
+        p.layoutIfNeeded()
+        let size = p.contentView?.fittingSize ?? p.frame.size
+        // The dragged spot counts only while the screen it is on is connected.
+        let spot = captionsSpot.flatMap { s in
+            NSScreen.screens.first { $0.frame.contains(NSPoint(x: s.x + size.width / 2, y: s.y - 20)) }.map { (s, $0.visibleFrame) }
+        }
+        var origin: NSPoint
+        if let (s, area) = spot {
+            // Growing by a line near the bottom moves them up rather than off the screen.
+            origin = NSPoint(x: s.x, y: max(s.y - size.height, area.minY))
+        } else {
+            guard let area = NSScreen.main?.visibleFrame else { return }
+            origin = NSPoint(x: area.maxX - size.width - 24, y: area.minY + 24)
+        }
+        let frame = NSRect(origin: origin, size: size)
+        if p.frame != frame { p.setFrame(frame, display: true) }
     }
 
     private func place(_ p: NSPanel, bottom: CGFloat) {
@@ -193,12 +265,13 @@ extension Night {
     static let agentReply = Color(hex: 0x969299)
 }
 
-/// Live captions of a call being recorded: drag it anywhere, "–" shrinks it, "×" hides it until
-/// the next call.
+/// Live captions of a call being recorded: drag it anywhere, "–" shrinks it to its title (and "+"
+/// brings the words back), "×" closes it until the next call.
 struct CaptionsView: View {
     @EnvironmentObject var m: AppModel
-    var onHide: () -> Void
-    @State private var small = false
+    var onResize: () -> Void
+    var onClose: () -> Void
+    @AppStorage("captionsSmall") private var small = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -208,10 +281,14 @@ struct CaptionsView: View {
                     .font(Night.font(12)).foregroundStyle(Night.head).lineLimit(1)
                 Spacer()
                 Text(clock(m.captions?.seconds ?? 0)).font(Night.font(10).monospacedDigit()).foregroundStyle(Night.innerMeta)
-                Button { small.toggle() } label: { Image(systemName: "minus").font(.system(size: 9)) }
-                    .buttonStyle(.plain).foregroundStyle(Night.innerMeta)
-                Button(action: onHide) { Image(systemName: "xmark").font(.system(size: 9)) }
-                    .buttonStyle(.plain).foregroundStyle(Night.innerMeta)
+                HStack(spacing: 0) {
+                    button(small ? "plus" : "minus", small ? "Show the captions" : "Shrink") {
+                        small.toggle()
+                        DispatchQueue.main.async(execute: onResize) // once SwiftUI has the new size
+                    }
+                    button("xmark", "Close until the next call", onClose)
+                }
+                .padding(.vertical, -4).padding(.trailing, -7) // the room around the signs is for the mouse
             }
             if !small {
                 ForEach(Array(m.captionLines.enumerated()), id: \.offset) { _, line in
@@ -230,6 +307,15 @@ struct CaptionsView: View {
         .shadow(color: .black.opacity(0.45), radius: 10, y: 6)
         .padding(8)
         .fixedSize()
+    }
+
+    private func button(_ sign: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: sign).font(.system(size: 10, weight: .medium))
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(Night.innerMeta).help(help).accessibilityLabel(help)
     }
 
     private func clock(_ s: Double) -> String {
