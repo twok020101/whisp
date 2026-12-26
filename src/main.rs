@@ -51,6 +51,8 @@ mod voice;
 mod voices;
 mod watch;
 mod whose;
+#[cfg(test)]
+mod window_check;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -752,6 +754,9 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     let (stt, llm) = engines(cfg)?;
     let quit = Arc::new(AtomicBool::new(false));
     runtime().spawn(update::background(cfg.update.clone()));
+    if config_file.is_none() && cfg.update.auto.trim() != "off" && config::waits_for_speech_model(&cfg.models) {
+        runtime().spawn(models::change_over(cfg.models.clone(), stt.clone()));
+    }
     setup::in_background(config_file);
     if cfg.update.auto.trim() != "off" {
         prices::refresh_in_background();

@@ -3,15 +3,16 @@
 //! The model loads on first use and is freed after the configured idle time, so the tool holds
 //! about 30 MB between uses instead of about 1 GB.
 
-use std::ffi::c_void;
-use std::path::PathBuf;
+use std::ffi::{c_int, c_void};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
 use whisper_rs::{
-    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadParams,
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperVadContext,
+    WhisperVadContextParams, WhisperVadParams,
 };
 
 use crate::audio::WHISPER_RATE;
@@ -59,7 +60,7 @@ pub fn unload_all() {
 }
 
 pub struct Transcriber {
-    model: PathBuf,
+    model: Mutex<PathBuf>,
     vad_model: PathBuf,
     idle_unload: Option<Duration>,
     state: Mutex<Option<Loaded>>,
@@ -71,6 +72,8 @@ pub struct Transcriber {
 
 struct Loaded {
     ctx: WhisperContext,
+    /// It is whisp's own model (docs/speech-model.md), which takes short windows too (`window`).
+    own: bool,
     last_used: Instant,
 }
 
@@ -78,7 +81,7 @@ impl Transcriber {
     pub fn new(model: PathBuf, vad_model: PathBuf, unload_after_minutes: u32) -> Self {
         let idle_unload = (unload_after_minutes > 0)
             .then(|| Duration::from_secs(u64::from(unload_after_minutes) * 60));
-        Self { model, vad_model, idle_unload, state: Mutex::new(None), closed: Default::default(), recent: Mutex::new(None) }
+        Self { model: Mutex::new(model), vad_model, idle_unload, state: Mutex::new(None), closed: Default::default(), recent: Mutex::new(None) }
     }
 
     /// Loads the model now, so the first dictation does not wait for it.
@@ -86,6 +89,13 @@ impl Transcriber {
         let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
         self.ensure_loaded(&mut guard)?;
         Ok(())
+    }
+
+    /// Uses another model file from the next transcription on.
+    pub fn change_model(&self, model: PathBuf) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *self.model.lock().unwrap_or_else(|e| e.into_inner()) = model;
+        *guard = None;
     }
 
     /// Frees the model when it has been idle long enough. Called from a timer.
@@ -113,20 +123,22 @@ impl Transcriber {
             if self.closed.load(Ordering::Relaxed) {
                 bail!("whisp is quitting");
             }
-            if !self.model.exists() {
+            let model = self.model.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if !model.exists() {
                 bail!(
                     "speech model not found at {}. Run `whisp models pull` first.",
-                    self.model.display()
+                    model.display()
                 );
             }
             let started = Instant::now();
-            let path = self.model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
+            let path = model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
             let mut params = WhisperContextParameters::default();
             params.flash_attn(true);
             let ctx = WhisperContext::new_with_params(path, params)
                 .map_err(|e| anyhow!("loading the speech model: {e}"))?;
             log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
-            *guard = Some(Loaded { ctx, last_used: Instant::now() });
+            let own = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
+            *guard = Some(Loaded { ctx, own, last_used: Instant::now() });
         }
         Ok(guard.as_mut().expect("loaded above"))
     }
@@ -156,7 +168,7 @@ impl Transcriber {
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples).to_owned()
+            self.pick_language(&mut state, samples, loaded.own).to_owned()
         } else {
             opts.language.to_owned()
         };
@@ -173,12 +185,23 @@ impl Transcriber {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_n_threads(threads());
+        let short = if loaded.own && !opts.vad { window(samples.len()) } else { 0 };
+        if short > 0 {
+            params.set_audio_ctx(short);
+            // The model writes its times as if the window were 30 seconds, so a sentence that ends
+            // half way looked like the end of the clip, and Whisper left out the rest.
+            params.set_no_timestamps(true);
+        }
+        let written = |w: &[String]| {
+            let lead = if loaded.own && opts.i_use && lang == "en" { lead_in(w) } else { "" };
+            format!("{lead}{}", initial_prompt(&lang, w, opts.i_use))
+        };
         let fits = |w: &[String]| {
-            let prompt = initial_prompt(&lang, w, opts.i_use);
+            let prompt = written(w);
             // Room for one token per byte: whisper-rs doesn't catch a list that is too short.
             loaded.ctx.tokenize(&prompt, prompt.len() + 8).map_or(true, |t| t.len() <= PROMPT_TOKENS)
         };
-        let prompt = initial_prompt(&lang, hints_that_fit(opts.words, fits), opts.i_use);
+        let prompt = written(hints_that_fit(opts.words, fits));
         if !prompt.is_empty() {
             params.set_initial_prompt(&prompt);
         }
@@ -211,19 +234,36 @@ impl Transcriber {
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
-            if text.is_empty() || is_hallucination(&text) || seg.no_speech_probability() > 0.8 {
+            let n = seg.n_tokens();
+            let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
+            let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
+            if text.is_empty() || seg.no_speech_probability() > 0.8 {
+                continue;
+            }
+            // Whisper writes "Thank you." over silence, and now and then "Okay." or "Yes." over
+            // noise, and is about as sure of them as of real ones: the voice detector decides.
+            let voice = || has_voice(&self.vad_model, samples);
+            let doubtful = if is_hallucination(&text) {
+                !(opts.i_use && is_goodbye(&text) && voice() == Some(true))
+            } else {
+                !opts.vad && confidence < UNSURE && plain_words(&text).len() == 1 && voice() == Some(false)
+            };
+            if doubtful {
+                log::debug!("left out \"{text}\" ({confidence:.2} sure): Whisper writes that over silence");
                 continue;
             }
             if opts.i_use && is_sentence_echo(&text, opts.words) {
                 continue;
             }
-            let n = seg.n_tokens();
-            let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
-            let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
+            let (start_ms, end_ms) = if short > 0 {
+                (0, samples.len() as u64 * 1000 / u64::from(WHISPER_RATE)) // one piece, no times
+            } else {
+                (seg.start_timestamp().max(0) as u64 * 10, seg.end_timestamp().max(0) as u64 * 10)
+            };
             pieces.push(Piece {
                 confidence,
-                start_ms: (seg.start_timestamp().max(0) as u64) * 10,
-                end_ms: (seg.end_timestamp().max(0) as u64) * 10,
+                start_ms,
+                end_ms,
                 text,
                 lang: lang.clone(),
             });
@@ -243,6 +283,25 @@ impl Transcriber {
 unsafe extern "C" fn is_set(stop: *mut c_void) -> bool {
     // SAFETY: `transcribe_unless` passes a live `AtomicBool`.
     unsafe { &*stop.cast::<AtomicBool>() }.load(Ordering::Relaxed)
+}
+
+/// Whisper listens to 30 seconds however short the clip is, which is most of the wait. A model
+/// trained on shorter windows too can listen to just enough of them: up to so many seconds of
+/// audio, so many steps of 20 ms. The Metal backend needs a multiple of 256. With less room than
+/// this after the last word, more words went wrong (docs/speech-model.md).
+const WINDOWS: &[(f32, c_int)] = &[(8.0, 512), (14.0, 768), (19.0, 1024)];
+
+/// The window for a clip, as whisper.cpp's `audio_ctx`: 0 is all 30 seconds.
+fn window(samples: usize) -> c_int {
+    let seconds = samples as f32 / WHISPER_RATE as f32;
+    WINDOWS.iter().find(|(up_to, _)| seconds <= *up_to).map_or(0, |(_, steps)| *steps)
+}
+
+extern "C" {
+    /// The window language detection listens to, on this thread from now on. Added to whisper.cpp
+    /// by patches/whisper.cmake, which also makes short windows work: when this one is "undefined"
+    /// at the end of a build, run `cargo clean -p whisper-rs-sys` and build in whisp's own folder.
+    pub(crate) fn whisp_set_lang_audio_ctx(audio_ctx: c_int);
 }
 
 fn threads() -> i32 {
@@ -281,9 +340,11 @@ impl Transcriber {
     /// (spoken they are nearly the same language, written in different scripts), which writes
     /// Hindi in Urdu script, and short clips come out as anything. So whisp asks Whisper how likely
     /// each language is, counts Urdu as Hindi, and lets a short clip follow the last sure pick.
-    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32]) -> &'static str {
+    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
+        // SAFETY: it only sets a number for this thread.
+        unsafe { whisp_set_lang_audio_ctx(if own { window(speech.len()) } else { 0 }) };
         let probs = state
             .pcm_to_mel(&speech, threads() as usize)
             .and_then(|_| state.lang_detect(0, threads() as usize))
@@ -380,11 +441,25 @@ fn listed(words: &[&str]) -> String {
     }
 }
 
+/// Said before the names when "Codex" is one of them. Without it whisp's own model wrote every
+/// "codecs" as "Codex"; with it none, and "Codex" stayed right. The same trick with "cloud" is not
+/// used: it costs "Claude", which is said more.
+const CODECS: &str = "Audio and video codecs. ";
+
+fn lead_in(words: &[String]) -> &'static str {
+    let wake = words.first().is_some_and(|w| w == WAKE_HINT);
+    if !wake && words.iter().any(|w| w.trim().eq_ignore_ascii_case("codex")) { CODECS } else { "" }
+}
+
 /// "I use Claude, Codex, Cursor and Warp.": the prompt read back over silence. Someone who names
 /// one or two of them that way is left alone.
 fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
     let said = plain_words(text);
-    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).collect();
+    let lead = plain_words(lead_in(hints));
+    if !said.is_empty() && said == lead {
+        return true;
+    }
+    let known: Vec<String> = hints.iter().flat_map(|h| plain_words(h)).chain(lead).collect();
     let Some(at) = said.windows(2).position(|w| w[0] == "i" && w[1] == "use") else { return false };
     let (before, after) = (&said[..at], &said[at + 2..]);
     let names = after.iter().filter(|w| *w != "and").count();
@@ -393,6 +468,29 @@ fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
 
 fn plain_words(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// A lone word Whisper is less sure of than this counts only when a voice is heard with it.
+const UNSURE: f32 = 0.8;
+
+/// Whether anyone speaks in `samples`, says the voice detector (the one meetings use). None when
+/// it can't be asked: its file isn't there.
+fn has_voice(vad_model: &Path, samples: &[f32]) -> Option<bool> {
+    let path = vad_model.to_str().filter(|_| vad_model.exists())?;
+    let louder = crate::audio::leveled(samples); // it misses whispers otherwise
+    let mut on_cpu = WhisperVadContextParams::new();
+    on_cpu.set_use_gpu(false);
+    let mut params = WhisperVadParams::new();
+    params.set_min_speech_duration(100); // "Bye" is short
+    WhisperVadContext::new(path, on_cpu)
+        .and_then(|mut vad| vad.segments_from_samples(params, &louder))
+        .ok()
+        .map(|speech| speech.num_segments() > 0)
+}
+
+/// All there is to a short reply, but also what Whisper writes over silence.
+fn is_goodbye(text: &str) -> bool {
+    ["thank you", "bye"].contains(&plain_words(text).join(" ").as_str())
 }
 
 /// Phrases Whisper is known to invent over silence or noise.
@@ -467,6 +565,18 @@ mod tests {
         assert!(!is_sentence_echo("I use Claude and Codex.", &hints), "someone may say that");
         assert!(!is_sentence_echo("I use Claude, Codex and Cursor for work every day.", &hints));
         assert!(!is_sentence_echo("Open Claude.", &hints));
+        let dictation = &hints[1..];
+        assert!(is_sentence_echo("Audio and video codecs.", dictation));
+        assert!(is_sentence_echo("Audio and video codecs. I use Claude, Claude Code, Codex and Cursor.", dictation));
+        assert!(!is_sentence_echo("Audio and video codecs.", &["Claude".into()]), "not in that prompt");
+    }
+
+    #[test]
+    fn codecs_are_named_before_codex() {
+        let lead = |w: &[&str]| lead_in(&w.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(lead(&["Claude", "Codex"]), CODECS);
+        assert_eq!(lead(&["Claude", "Cursor"]), "");
+        assert_eq!(lead(&[WAKE_HINT, "Codex"]), "", "the wake phrase comes first");
     }
 
     #[test]
@@ -524,6 +634,23 @@ mod tests {
         assert!(is_hallucination("(music)"));
         assert!(is_hallucination("Glossary: Bedrock, Kshitij."), "its own prompt");
         assert!(!is_hallucination("Thank you for the update on the launch."));
+    }
+
+    #[test]
+    fn a_dictated_goodbye_can_be_told_apart() {
+        assert!(is_goodbye("Thank you.") && is_goodbye("Bye!"));
+        assert!(!is_goodbye("Thank you for watching.") && !is_goodbye("you"));
+        assert_eq!(has_voice(Path::new("/no/such/model"), &[0.0; 16_000]), None);
+    }
+
+    #[test]
+    fn short_clips_get_a_short_window() {
+        let seconds = |s: f32| window((s * WHISPER_RATE as f32) as usize);
+        assert_eq!([3.0, 8.0, 12.0, 14.5, 19.0].map(seconds), [512, 512, 768, 1024, 1024]);
+        assert_eq!([19.5, 31.0].map(seconds), [0, 0]);
+        for (up_to, steps) in WINDOWS {
+            assert!(steps % 256 == 0 && *steps as f32 * 0.02 > *up_to, "{up_to} s in {steps} steps");
+        }
     }
 
     #[test]

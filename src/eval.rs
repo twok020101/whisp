@@ -337,6 +337,39 @@ fn names_on_this_mac() {
     stt.unload();
 }
 
+/// What a dictation of every WAV in `WHISP_EVAL_DIR/dictations` comes out as, before the cleanup,
+/// and how long that takes: to compare speech models. `WHISP_EVAL_LANGUAGE` as below.
+///
+/// ```sh
+/// WHISP_EVAL_DIR=/path cargo test --release what_a_dictation_writes -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn what_a_dictation_writes() {
+    let cfg = Config::load(None).unwrap_or_default();
+    let language = std::env::var("WHISP_EVAL_LANGUAGE").unwrap_or_else(|_| "en".into());
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("WHISP_EVAL_DIR")).join("dictations");
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "wav")).collect();
+    clips.sort();
+    let stt = engine();
+    let words = crate::dictionary::spoken_vocabulary(&cfg);
+    let opts = Options { language: &language, words: &words, i_use: true, vad: false };
+    // The first pass over each window compiles its GPU code.
+    for seconds in [1, 10, 16, 25] {
+        let _ = stt.transcribe(&vec![0.01; RATE * seconds], &opts);
+    }
+    println!("clip\tseconds\tms\tsure\ttext");
+    for clip in clips {
+        let audio = decode_file(&clip).unwrap();
+        let started = std::time::Instant::now();
+        let pieces = stt.transcribe(&audio, &opts).unwrap();
+        let ms = started.elapsed().as_millis();
+        let sure = pieces.iter().map(|p| p.confidence).fold(1.0, f32::min);
+        println!("{}\t{:.1}\t{ms}\t{sure:.2}\t{}", clip.file_stem().unwrap().to_string_lossy(), audio.len() as f32 / RATE as f32, crate::stt::join_text(&pieces));
+    }
+    stt.unload();
+}
+
 /// How long the final text takes once you stop, with the live words on and off: every WAV in
 /// `WHISP_EVAL_DIR/dictations` is played into a fake microphone at its real speed, and the key
 /// let go 0.3 s after its end. `WHISP_EVAL_LANGUAGE` is the dictation language ("en").

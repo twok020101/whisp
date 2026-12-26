@@ -331,11 +331,16 @@ impl Default for Meeting {
     }
 }
 
+/// whisp's own speech model (docs/speech-model.md).
+pub const SPEECH_MODEL: &str = "ggml-large-v3-turbo-whisp-q5_0.bin";
+/// The one whisp used up to 2.6: OpenAI's Whisper as it is.
+pub const OLD_SPEECH_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
+
 impl Default for Models {
     fn default() -> Self {
         Self {
             dir: data_dir().join("models"),
-            whisper: "ggml-large-v3-turbo-q5_0.bin".into(),
+            whisper: SPEECH_MODEL.into(),
             vad: "ggml-silero-v5.1.2.bin".into(),
             segmentation: "sherpa-onnx-pyannote-segmentation-3-0".into(),
             speaker_embedding: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
@@ -419,10 +424,14 @@ pub fn config_path() -> PathBuf {
 
 impl Config {
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let own = path.is_none();
+        let own = path.is_none_or(|p| p == config_path());
         let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
         if !path.exists() {
-            return Ok(Self::default());
+            let mut cfg = Self::default();
+            if own {
+                speech_model_once(&path, &mut cfg.models, &speech_model_marker());
+            }
+            return Ok(cfg);
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -430,6 +439,7 @@ impl Config {
         if own {
             screenshots_on_once(&path, &mut cfg);
             more_call_apps_once(&path, &mut cfg, &data_dir().join("call-apps-default"));
+            speech_model_once(&path, &mut cfg.models, &speech_model_marker());
         }
         cfg.dictation.team = crate::dictionary::Team::load(&cfg.dictation.team_file);
         Ok(cfg)
@@ -495,6 +505,45 @@ fn more_call_apps_once(path: &Path, cfg: &mut Config, marker: &Path) {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::write(marker, "1\n");
+}
+
+/// There once whisp's own speech model is in use, or another was chosen.
+fn speech_model_marker() -> PathBuf {
+    data_dir().join("own-speech-model")
+}
+
+/// whisp got a speech model of its own after 2.6, and config files written before name the old
+/// one. A Mac that has the old one goes on with it until the new one is down
+/// (`models::change_over`), and then changes over, once: choosing the old one after that sticks.
+fn speech_model_once(path: &Path, models: &mut Models, marker: &Path) {
+    if marker.exists() {
+        return;
+    }
+    if [SPEECH_MODEL, OLD_SPEECH_MODEL].contains(&models.whisper.as_str()) {
+        let has = |name: &str| models.dir.join(name).exists();
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let named = toml::from_str::<toml::Table>(&text).ok().and_then(|t| Some(t.get("models")?.get("whisper")?.as_str()?.to_owned()));
+        if has(OLD_SPEECH_MODEL) && !has(SPEECH_MODEL) && named.as_deref() != Some(SPEECH_MODEL) {
+            models.whisper = OLD_SPEECH_MODEL.into();
+            return;
+        }
+        if named.as_deref() == Some(OLD_SPEECH_MODEL) {
+            if let Err(e) = save_setting(Some(path), "models", "whisper", SPEECH_MODEL) {
+                log::warn!("could not change the speech model: {e:#}");
+                return;
+            }
+        }
+        models.whisper = SPEECH_MODEL.into();
+    }
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(marker, "1\n");
+}
+
+/// Whether this Mac still uses the old speech model only because the new one isn't here yet.
+pub fn waits_for_speech_model(models: &Models) -> bool {
+    models.whisper == OLD_SPEECH_MODEL && !speech_model_marker().exists()
 }
 
 /// Saves one setting of a section (`[dictation]`, `[meeting]`, …), keeping everything else as written.
@@ -567,6 +616,44 @@ mod tests {
         assert_eq!(load(teams), ["com.microsoft.teams"], "put back to Teams only: stays");
         std::fs::remove_file(&marker).unwrap();
         assert_eq!(load("[meeting]\napps = [\"us.zoom.xos\"]\n"), ["us.zoom.xos"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_mac_changes_over_to_the_own_speech_model_once() {
+        let dir = std::env::temp_dir().join(format!("whisp-cfg-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (p, marker) = (dir.join("config.toml"), dir.join("marker"));
+        let named = |name: &str| format!("[models]\ndir = \"{}\"\nwhisper = \"{name}\"\n", dir.display());
+        let load = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            let mut m = Config::load(Some(&p)).unwrap().models;
+            speech_model_once(&p, &mut m, &marker);
+            m.whisper
+        };
+        let unnamed = format!("[models]\ndir = \"{}\"\n", dir.display());
+
+        // It has the old one: that stays in use until the new one is there.
+        std::fs::write(dir.join(OLD_SPEECH_MODEL), "old").unwrap();
+        assert_eq!(load(&named(OLD_SPEECH_MODEL)), OLD_SPEECH_MODEL);
+        assert_eq!(load(&unnamed), OLD_SPEECH_MODEL);
+        assert!(!marker.exists());
+        std::fs::write(dir.join(SPEECH_MODEL), "new").unwrap();
+        assert_eq!(load(&named(OLD_SPEECH_MODEL)), SPEECH_MODEL);
+        assert!(marker.exists());
+        assert_eq!(Config::load(Some(&p)).unwrap().models.whisper, SPEECH_MODEL, "saved as used");
+        assert_eq!(load(&named(OLD_SPEECH_MODEL)), OLD_SPEECH_MODEL, "chosen again: stays");
+
+        // Chosen by hand before it is there, on a new Mac, and with another model in use.
+        std::fs::remove_file(dir.join(SPEECH_MODEL)).unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(load(&named(SPEECH_MODEL)), SPEECH_MODEL);
+        std::fs::remove_file(&marker).unwrap();
+        assert_eq!(load(&named("ggml-small.bin")), "ggml-small.bin");
+        assert!(marker.exists());
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(dir.join(OLD_SPEECH_MODEL)).unwrap();
+        assert_eq!(load(&unnamed), SPEECH_MODEL);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -656,6 +743,6 @@ mod tests {
     fn defaults_round_trip() {
         let text = toml::to_string_pretty(&Config::default()).unwrap();
         let back: Config = toml::from_str(&text).unwrap();
-        assert_eq!(back.models.whisper, "ggml-large-v3-turbo-q5_0.bin");
+        assert_eq!(back.models.whisper, SPEECH_MODEL);
     }
 }

@@ -85,12 +85,32 @@ fn is_abbreviation(before: &str) -> bool {
         || (word.len() == 1 && word.chars().all(char::is_alphabetic))
 }
 
-/// Text as it should be said: no Markdown marks, no code fences, links by their words.
+/// Whether the line so far ends in a word and a space, so that a `>` next is no quote mark.
+fn follows_a_word(so_far: &str) -> bool {
+    let line = so_far.rsplit('\n').next().unwrap_or("");
+    line.ends_with(' ') && line.trim_end().ends_with(char::is_alphanumeric)
+}
+
+/// Text as it should be said: no Markdown marks, no code fences, links by their words. Marks that
+/// mean something are said: `audio_ctx` is "audio ctx", "~5" is "about 5", "load > 80" is "load over
+/// 80", and "Settings > Models" gets a pause.
 pub fn speakable(text: &str) -> String {
+    let text = text.replace("->", " to ").replace("=>", " to ").replace(">=", " at least ");
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
+        let after_word = out.ends_with(char::is_alphanumeric);
         match c {
+            '_' if after_word && chars.peek().is_some_and(|n| n.is_alphanumeric()) => out.push(' '),
+            '~' if !after_word && chars.peek().is_some_and(char::is_ascii_digit) => out.push_str("about "),
+            '>' if follows_a_word(&out) => {
+                if chars.clone().find(|n| *n != ' ').is_some_and(|n| n.is_ascii_digit()) {
+                    out.push_str("over");
+                } else {
+                    out.truncate(out.trim_end().len());
+                    out.push(',');
+                }
+            }
             '*' | '_' | '#' | '`' | '>' | '~' => {}
             '[' => {
                 // [words](link) is said as "words".
@@ -112,6 +132,7 @@ pub fn speakable(text: &str) -> String {
                     }
                 }
             }
+            '\n' => out.push('\n'),
             c if c.is_control() => out.push(' '),
             c => out.push(c),
         }
@@ -543,6 +564,18 @@ Lekha               hi_IN    # नमस्ते\n";
         assert_eq!(speakable("**Done.** See [the PR](https://x.y/z) and `cargo test`"), "Done. See the PR and cargo test");
         assert_eq!(speakable("- first item\n"), "first item");
         assert_eq!(speakable("## Heading"), "Heading");
+        assert_eq!(speakable("_Really_ __done__, ~~not~~ now"), "Really done, not now");
+        assert_eq!(speakable("> Quoted\n> twice"), "Quoted twice");
+    }
+
+    #[test]
+    fn marks_that_mean_something_are_said() {
+        assert_eq!(speakable("Set `audio_ctx` in `my_app.rs`."), "Set audio ctx in my app.rs.");
+        assert_eq!(speakable("It takes ~5 minutes."), "It takes about 5 minutes.");
+        assert_eq!(speakable("Settings -> Models"), "Settings to Models");
+        assert_eq!(speakable("when load > 80"), "when load over 80");
+        assert_eq!(speakable("when load >= 80"), "when load at least 80");
+        assert_eq!(speakable("Open Settings > Models."), "Open Settings, Models.");
     }
 
     #[test]

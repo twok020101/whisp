@@ -306,7 +306,8 @@ struct SettingsView: View {
             Group_ {
                 Row("Speech model", "Whisper, on this Mac. A new one downloads below.") {
                     ChoiceSetting(section: "models", key: "whisper", options: [
-                        ("ggml-large-v3-turbo-q5_0.bin", "Large turbo (best)"),
+                        ("ggml-large-v3-turbo-whisp-q5_0.bin", "whisp's own (best)"),
+                        ("ggml-large-v3-turbo-q5_0.bin", "Whisper large turbo"),
                         ("ggml-large-v3-turbo.bin", "Large turbo, full size"),
                         ("ggml-medium.bin", "Medium"),
                         ("ggml-small.bin", "Small (faster)"),

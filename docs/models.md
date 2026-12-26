@@ -1,6 +1,6 @@
 # Choosing the model
 
-Speech is always transcribed on your Mac by Whisper. This page is about the *text* model, which
+Speech is always transcribed on your Mac by [whisp's own Whisper model](speech-model.md). This page is about the *text* model, which
 tidies dictation and writes meeting notes. `[llm] provider` in `~/.config/whisp/config.toml`
 (or Settings → Models in Whisp.app) picks it:
 
