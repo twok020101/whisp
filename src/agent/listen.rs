@@ -10,6 +10,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::after::{After, Then};
 use super::floor::{Floor, Now, Opened, Start};
 use super::overhear::VoiceModel;
 use super::owner::{Owner, Print};
@@ -97,6 +98,8 @@ pub struct Listen {
     request: Request,
     /// Made with the first sound, on the thread that listens: it looks at the room's voices first.
     floor: Option<Floor>,
+    /// It was over, and whisp is at it: the floor is in here from then on.
+    after: Option<After>,
     /// Where in `sound` the floor began: at 0, or after a noise that was taken for speech.
     anew: usize,
     at: usize,
@@ -117,18 +120,15 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None }
+        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
     /// may read along and say when they have finished.
     pub fn step(&mut self, mic: &SharedBuffer, free: bool) -> Step {
-        let fresh = mic.copy_from(self.at);
-        self.at += fresh.len();
-        self.rest.extend(self.to_16k.process(&fresh));
+        self.take_in(mic);
         self.held = if free { None } else { self.held.or(Some(self.sound.len())) };
         // A headset that was taken off gives nothing more, not even silence.
-        self.dry = if fresh.is_empty() { self.dry + 1 } else { 0 };
         if free && self.dry >= if self.sound.is_empty() { SLOW_TO_OPEN } else { GONE } {
             return if self.spoke() { Step::Done } else { Step::Nobody };
         }
@@ -143,6 +143,52 @@ impl Listen {
             }
         }
         news
+    }
+
+    fn take_in(&mut self, mic: &SharedBuffer) {
+        let fresh = mic.copy_from(self.at);
+        self.at += fresh.len();
+        self.rest.extend(self.to_16k.process(&fresh));
+        self.dry = if fresh.is_empty() { self.dry + 1 } else { 0 };
+    }
+
+    /// They had finished, and whisp begins on what they `asked`. They may only have paused: from here on
+    /// `more` listens, and `end` gives all of it, both halves.
+    pub fn go_on(&mut self, asked: &str) {
+        self.pass = None;
+        self.after = match self.after.take() {
+            Some(after) => Some(after.again()),
+            None => self.floor.take().map(|floor| After::new(floor, self.sound.len() - self.anew)),
+        };
+        if let Some(after) = &mut self.after {
+            after.half(asked);
+        }
+    }
+
+    /// What `step` is until they have finished, this is after `go_on`.
+    pub fn more(&mut self, mic: &SharedBuffer) -> Then {
+        self.take_in(mic);
+        let mut voice = self.begin.voice;
+        while self.rest.len() >= PIECE && self.dry < GONE {
+            let piece: Vec<f32> = self.rest.drain(..PIECE).collect();
+            self.sound.extend_from_slice(&piece);
+            let Some(after) = &mut self.after else { break };
+            after.hear(&piece, &mut voice);
+            if let Some(read) = self.pass.as_ref().map(|p| p.text.try_recv()).filter(|r| *r != Err(mpsc::TryRecvError::Empty)) {
+                let pass = self.pass.take();
+                if let (Ok(text), Some(pass)) = (read, pass) {
+                    // (It was called by its name once: that it is written another way now changes nothing.)
+                    after.words(pass.upto.saturating_sub(self.anew), (self.request)(&text).as_deref().unwrap_or(&text));
+                    self.last = Some((pass.of, text));
+                }
+            }
+            match after.then() {
+                Then::Read => self.start_reading(self.yours()),
+                over @ (Then::Whole | Then::Closed) => return over,
+                _ => {}
+            }
+        }
+        self.after.as_ref().filter(|_| self.dry < GONE).map_or(Then::Closed, After::then)
     }
 
     fn hear(&mut self, piece: &[f32]) {
@@ -217,7 +263,7 @@ impl Listen {
 
     /// The stretches of `sound` with their words.
     fn yours(&self) -> Vec<Range<usize>> {
-        let of = self.floor.as_ref().map(Floor::yours).unwrap_or_default();
+        let of = self.after.as_ref().map(After::yours).or(self.floor.as_ref().map(Floor::yours)).unwrap_or_default();
         of.into_iter().map(|r| r.start + self.anew..r.end + self.anew).collect()
     }
 
@@ -544,6 +590,122 @@ pub(super) mod tests {
         let ends = |says| hears(begin(Opened::Key), says, &sound, 0.0, true).2 - 2.0;
         let (whole, more) = (ends("Open Chrome."), ends("Open Chrome and"));
         assert!(whole < 1.2 && more > 1.5 && more > whole + 0.6, "{whole:.1} s after a whole command, {more:.1} s after \"and\"");
+    }
+
+    struct Later {
+        listen: Listen,
+        /// When they had finished, as it seemed, and what came after it, moment by moment.
+        done_s: f32,
+        then: Vec<Then>,
+        half: Vec<f32>,
+        /// How often sound was read before that, and after.
+        read: (usize, usize),
+    }
+
+    impl Later {
+        fn held_s(&self) -> f32 {
+            self.then.iter().filter(|t| !matches!(t, Then::Open | Then::Closed)).count() as f32 / 10.0
+        }
+    }
+
+    /// They ask for something, and the microphone stays open. Whisper reads more in more of their sound.
+    fn later(listen: Begin, sound: &[f32]) -> Later {
+        const HALF: &str = "Send Anita a message.";
+        const WHOLE: &str = "Send Anita a message. Saying I'll be ten minutes late.";
+        let read = Arc::new(Mutex::new((0, f32::MAX)));
+        let seen = read.clone();
+        let reads = move |sound: &[f32]| {
+            let mut seen = seen.lock().unwrap();
+            seen.0 += 1;
+            (if sound.len() as f32 / RATE as f32 > seen.1 + 0.5 { WHOLE } else { HALF }).to_owned()
+        };
+        let mut listen = Listen::new(listen, Arc::new(reads), Box::new(|text| Some(text.to_owned())));
+        let mic = SharedBuffer::new(WHISPER_RATE);
+        let mut pieces = sound.chunks(PIECE).chain(std::iter::repeat_n(&[][..], 2 * GONE));
+        loop {
+            mic.push(pieces.next().unwrap());
+            if listen.step(&mic, true) == Step::Done {
+                break;
+            }
+            listen.settle();
+        }
+        let (half, text) = listen.end(&[], Ended::Itself);
+        let done_s = listen.sound.len() as f32 / RATE as f32;
+        let before = {
+            let mut read = read.lock().unwrap();
+            read.1 = half.len() as f32 / RATE as f32;
+            read.0
+        };
+        listen.go_on(&text.unwrap());
+        let mut then = vec![];
+        while !matches!(then.last(), Some(Then::Whole | Then::Closed)) {
+            mic.push(pieces.next().unwrap());
+            then.push(listen.more(&mic));
+            listen.settle();
+        }
+        let after = read.lock().unwrap().0 - before;
+        Later { listen, done_s, then, half, read: (before, after) }
+    }
+
+    #[test]
+    fn what_they_add_after_a_pause_is_read_with_the_first_half_and_only_once() {
+        let mut sound = room(12.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        talk(&mut sound, OWNER, -20.0, 3.6, 5.0);
+        let mut l = later(begin(Opened::Key), &sound);
+        assert!((2.0..3.4).contains(&l.done_s), "whisp did not wait for it: {}", l.done_s);
+        assert_eq!(l.then.last(), Some(&Then::Whole), "{:?}", l.then);
+        let (whole, text) = l.listen.end(&[], Ended::Itself);
+        assert_eq!(text.as_deref(), Some("Send Anita a message. Saying I'll be ten minutes late."), "read while they paused");
+        let more_s = (whole.len() - l.half.len()) as f32 / RATE as f32;
+        assert!((1.3..2.2).contains(&more_s) && whole.starts_with(&l.half[..RATE]), "both halves: {more_s:.2} s more");
+        assert!(l.read.1 <= 2, "{:?}", l.read);
+        // It goes on listening, for as long again.
+        l.listen.go_on(&text.unwrap());
+        let mic = SharedBuffer::new(WHISPER_RATE);
+        mic.push(&vec![0.0; l.listen.at]);
+        mic.push(&room(2.3));
+        assert_eq!(l.listen.more(&mic), Then::Open);
+        mic.push(&room(0.3));
+        assert_eq!(l.listen.more(&mic), Then::Closed);
+    }
+
+    #[test]
+    fn when_nothing_more_comes_it_listens_for_a_moment_and_reads_nothing() {
+        let mut sound = room(12.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        // whisp's own little sound as the microphone would have closed.
+        let pop = |t: f32| 0.05 * (-t * 30.0).exp() * (std::f32::consts::TAU * 900.0 * t).sin();
+        let l = later(begin(Opened::Key), &sound);
+        assert_eq!((l.then.len(), l.held_s(), l.read.1), (25, 0.0, 0), "{:?}", l.then);
+        let at = (l.done_s * RATE as f32) as usize;
+        sound[at..].iter_mut().take(RATE / 5).enumerate().for_each(|(i, s)| *s += pop(i as f32 / RATE as f32));
+        let l = later(begin(Opened::Key), &sound);
+        assert_eq!((l.then.last(), l.held_s()), (Some(&Then::Closed), 0.0), "{:?}", l.then);
+    }
+
+    #[test]
+    fn a_colleague_who_talks_right_after_adds_nothing() {
+        for (db, from_s) in [(-20.0, 3.2), (-26.0, 2.8), (-32.0, 4.0)] {
+            let mut sound = room(14.0);
+            talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+            talk(&mut sound, ANA, db, from_s, 14.0);
+            let l = later(begin(Opened::Key), &sound);
+            assert_eq!(l.then.last(), Some(&Then::Closed), "{db} dB from {from_s} s: {:?}", l.then);
+            assert!(l.held_s() <= 1.5, "{db} dB from {from_s} s: {:?}", l.then);
+        }
+    }
+
+    #[test]
+    fn without_a_voice_model_or_a_microphone_nobody_goes_on() {
+        let mut sound = room(9.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        talk(&mut sound, OWNER, -20.0, 3.6, 5.0);
+        let l = later(Begin { voice: |_| None, ..begin(Opened::Key) }, &sound);
+        assert_eq!(l.then.last(), Some(&Then::Closed), "{:?}", l.then);
+        // The headset is taken off in the middle of it.
+        let l = later(begin(Opened::Key), &sound[..RATE * 44 / 10]);
+        assert_eq!(l.then.last(), Some(&Then::Closed), "{:?}", l.then);
     }
 
     #[test]

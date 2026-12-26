@@ -183,6 +183,8 @@ pub struct Floor {
     sample: Option<Print>,
     taught: Vec<Print>,
     voices: Vec<Print>,
+    /// Looks at what came after this teach nothing about the owner's voice.
+    learnt: usize,
     sound: Vec<f32>,
     /// Per moment: its level, how far it rises over the last three (dB, negative is a fall), what
     /// the signs say, and how likely the owner was speaking.
@@ -235,7 +237,7 @@ impl Floor {
         let (sound, levels, rises, signs, speaking, looks) = (vec![], vec![], vec![], vec![], vec![], vec![]);
         let (own_level, owner, reading, sure, usual_wait_s) = (0.0, Owner::default(), None, 0, USUAL_WAIT_S);
         let mut floor = Self {
-            opened, room, wake, sample, taught, voices, sound, levels, rises, signs, speaking, looks, own_level, owner, reading, belief,
+            opened, room, wake, sample, taught, voices, learnt: usize::MAX, sound, levels, rises, signs, speaking, looks, own_level, owner, reading, belief,
             sure, usual_wait_s,
         };
         floor.know();
@@ -319,6 +321,12 @@ impl Floor {
         }
     }
 
+    /// From here on others are held against the owner's voice as it is known by now. Somebody as loud
+    /// who is taken for them would else become them, a second later.
+    pub fn has_learnt(&mut self) {
+        self.learnt = self.levels.len();
+    }
+
     /// The stretches of the recording (after the wake phrase) that are the owner's words, for Whisper.
     pub fn yours(&self) -> Vec<Range<usize>> {
         const GAP: usize = 5;
@@ -393,7 +401,7 @@ impl Floor {
         let mut joined = vec![false; self.looks.len()];
         for (k, look) in self.looks.iter().enumerate() {
             let theirs = self.belongs(look);
-            if theirs >= THEIRS && brought.iter().sum::<f32>() < PLENTY_S {
+            if theirs >= THEIRS && look.at.end <= self.learnt && brought.iter().sum::<f32>() < PLENTY_S {
                 // Looks overlap by half.
                 brought[k] = look.speech_s * LOOK_EVERY as f32 / LOOK as f32;
                 own.add(&look.voice, brought[k]);

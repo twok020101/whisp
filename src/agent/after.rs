@@ -20,7 +20,6 @@
 use std::ops::Range;
 
 use super::floor::{Floor, Now, Voice};
-use super::owner::Owner;
 use crate::audio::WHISPER_RATE;
 
 const RATE: usize = WHISPER_RATE as usize;
@@ -86,7 +85,8 @@ impl After {
         Self::from(self.floor, half, self.heard)
     }
 
-    fn from(floor: Floor, half: Vec<Range<usize>>, heard: usize) -> Self {
+    fn from(mut floor: Floor, half: Vec<Range<usize>>, heard: usize) -> Self {
+        floor.has_learnt();
         let (maybe, theirs) = (false, false);
         let (done, read, empty) = (heard, heard, heard);
         Self { floor, half, letters: 0, done, read, empty, heard, maybe, theirs, open: WINDOW, doubt: DOUBT }
@@ -152,10 +152,6 @@ impl After {
             }
         }
         whole
-    }
-
-    pub fn owner(&self) -> &Owner {
-        self.floor.owner()
     }
 
     /// The stretches believed theirs from this sample on.
