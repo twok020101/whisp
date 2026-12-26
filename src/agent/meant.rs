@@ -267,6 +267,23 @@ fn said(text: &str, called: bool) -> Said {
     Said::Other
 }
 
+/// Whether these words mean nothing whisp knows, so that a short one is worth reading again.
+pub fn is_other(text: &str) -> bool {
+    said(text, false) == Said::Other
+}
+
+/// The Hindi stop in words read with `HINDI_STOPS` as hints, in one spelling: told to expect them,
+/// Whisper writes "Ruko." or "Ruko jao." for most "रुक जाओ" too.
+pub fn hindi_stop(text: &str) -> Option<&'static str> {
+    let all = sentences(text);
+    let only = |ways: &[&str]| all.iter().any(|s| is(ways, s)) && all.iter().all(|s| s.core.is_empty() || is(ways, s));
+    [HINDI_STOPS[0], HINDI_STOPS[2]].into_iter().zip([&["ruko", "ruk jao", "ruko jao"][..], &["bas karo"]]).find(|(_, ways)| only(ways)).map(|(stop, _)| stop)
+}
+
+/// The hints for that. Only Hindi: "Stop." and "Wait." are read well without, and as hints they
+/// were written for a colleague's "चुप रहो यार".
+pub const HINDI_STOPS: &[&str] = &["Ruko.", "Ruk jao.", "Bas karo."];
+
 /// An answer to a yes/no question.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
@@ -281,7 +298,9 @@ pub enum Answer {
 /// The whole answer must be a yes, not have one in it: "Okay, please send me the deck" is for
 /// somebody else. In a quiet room, or with the key or the name, any yes will do. With others
 /// talking (`others`), or in a voice nobody vouched for, it takes the action's own word ("send
-/// it", "bhej do"): "yes", "okay" and "go ahead" are all over an office.
+/// it", "bhej do"): "yes", "okay" and "go ahead" are all over an office. And a voice nobody
+/// vouched for must say nothing else: "Yes, send it. I'll put the comments there only" and
+/// "Haan bhai, bhej do" are two colleagues about a mail.
 pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
     if how == How::Unasked(Is::Another) {
         return Answer::Unclear;
@@ -295,7 +314,10 @@ pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
     }
     let is_yes = |s: &Sentence, own_word: bool| !s.asks && yes(&s.words, &verbs, own_word);
     let named = all.iter().any(|s| is_yes(s, true));
-    if all.iter().all(|s| is_yes(s, false) || s.words.iter().all(|w| filler(w))) {
+    if !sure && to_somebody(text) {
+        return Answer::Unclear;
+    }
+    if all.iter().all(|s| is_yes(s, false) || s.words.iter().all(|w| filler(w)) || is(THANKS, s)) {
         let any_yes_will_do = how.called() || (sure && !others);
         let short = count(text) <= MAX_YES_WORDS && all.iter().any(|s| is_yes(s, false));
         return if named || (any_yes_will_do && short) { Answer::Yes } else { Answer::Unclear };
@@ -305,7 +327,7 @@ pub fn answer(text: &str, how: How, others: bool, question: &str) -> Answer {
         return Answer::No;
     }
     // Somebody else may have talked before or after it.
-    if named { Answer::Yes } else { Answer::Unclear }
+    if named && sure { Answer::Yes } else { Answer::Unclear }
 }
 
 /// What to say for a yes that always counts: "send it".
@@ -392,7 +414,9 @@ const VERBS: &[&str] = &[
 /// How the Hindi for them is said, without spaces, spelled as in `SPELLINGS`. "Send karo" and
 /// "send kar do" work for every verb.
 const HINDI_VERBS: &[(&str, &[&str])] = &[
-    ("send", &["bhejdo", "bhejo"]),
+    // "Haan, Beige to." and "Haan, Beige.": what Whisper made of "हाँ, भेज दो" with English set. Not
+    // "bhej du", which is how a colleague asks whether to.
+    ("send", &["bhejdo", "bhejo", "bhejto", "bhej"]),
     ("delete", &["hatado", "mitado"]),
     ("remove", &["hatado"]),
     ("erase", &["mitado"]),
@@ -598,6 +622,8 @@ const WAIT: &[&str] = &[
     "wait", "wait a minute", "wait a second", "hold on", "hold on a second", "hold on a minute", "hang on", "hang on a second", "one second",
     "one minute", "one moment", "just a second", "just a minute", "just a moment", "give me a second", "give me a minute", "ek minute",
     "ek second", "zara ruko", "thoda ruko", "ek minute ruko", "ek second ruko",
+    // What whisp's own model writes for "एक minute रुको" with English set.
+    "one minute wait", "one minute ruko",
 ];
 
 /// Drops the running task for what follows.
@@ -730,7 +756,7 @@ const SPELLINGS: &[(&str, &str)] = &[
     ("sahi", "सही"),
     ("bilkul", "बिल्कुल बिलकुल"),
     ("chalo", "चलो"),
-    ("bhej", "भेज"),
+    ("bhej", "bej beige beege भेज भेष"),
     ("bhejo", "भेजो"),
     ("bhej do", "bhejdo भेजदो"),
     ("hata", "हटा"),
@@ -856,6 +882,11 @@ mod tests {
             assert!(matches!(working(way, THEM), Meant::Stop | Meant::Wait), "{way}: {:?}", working(way, THEM));
         }
         assert_eq!(working("The rook takes the bishop.", THEM), Meant::NeedsName);
+        for way in ["1 minute, wait.", "1 minute Ruko.", "1 minute, Ruko."] {
+            assert_eq!(working(way, THEM), Meant::Wait, "{way}");
+            assert_eq!(working(way, UNSURE), Meant::Perhaps, "{way}");
+        }
+        assert_eq!(working("1 minute before.", THEM), Meant::NeedsName);
     }
 
     #[test]
@@ -1111,7 +1142,7 @@ mod tests {
     #[test]
     fn among_others_a_yes_takes_the_actions_own_word() {
         for how in [THEM, UNSURE] {
-            for yes in ["Send it.", "Yes, send it.", "Okay, send it.", "Go ahead and send it.", "Send.", "Bhej do.", "Haan, bhej do.", "Send kar do.", "Send it, please.", "भेज दो।", "हाँ जी, भेज दो।", "Did you see the mail? Send it."] {
+            for yes in ["Send it.", "Yes, send it.", "Okay, send it.", "Go ahead and send it.", "Send.", "Bhej do.", "Haan, bhej do.", "Send kar do.", "Send it, please.", "भेज दो।", "हाँ जी, भेज दो।", "Yes. Send it. Thank you.", "Um. Haan. Bhej do."] {
                 assert_eq!(answer(yes, how, true, SEND), Answer::Yes, "{yes:?}");
             }
             for unclear in ["Yes.", "Okay.", "Haan haan, theek hai, kar do.", "Go ahead.", "Do it.", "Send it by six.", "Send it?", "Delete it."] {
@@ -1122,6 +1153,56 @@ mod tests {
         assert_eq!(answer("Yes.", UNSURE, false, SEND), Answer::Unclear);
         assert_eq!(answer("No.", UNSURE, true, SEND), Answer::No, "a no only means that nothing is done");
         assert_eq!(answer("No, he left around six yesterday.", UNSURE, true, SEND), Answer::Unclear);
+    }
+
+    #[test]
+    fn hindi_answers_as_an_english_model_writes_them() {
+        // What whisp's own model wrote for "हाँ, भेज दो", alone and over a colleague.
+        for yes in ["Haan, भेज दो.", "Haan, भेष दो.", "Haan, Beige to.", "Haan, bej do.", "Haan, Beige.", "Haa, भेज दो."] {
+            for how in [THEM, UNSURE] {
+                assert_eq!(answer(yes, how, true, SEND), Answer::Yes, "{yes:?}");
+            }
+            assert_eq!(answer(yes, UNSURE, true, "delete ~/dev/notes.txt"), Answer::Unclear, "{yes:?} is about something else");
+        }
+        // For "नहीं, मत भेजो" and "नहीं, दूसरी file".
+        for no in ["Nahin, Mat bhejo.", "Nahin.. Mat भेजो!", "Naheen, Mat bhejo.", "Nahin..Mot भेजो.", "Nahin, दूसरी file.", "Nahin.. दूसरी fire.", "No, not to send."] {
+            assert_eq!(answer(no, THEM, true, SEND), Answer::No, "{no:?}");
+            assert_ne!(answer(no, UNSURE, true, SEND), Answer::Yes, "{no:?}");
+        }
+        // Sent already, shall I send it, and what it made of other words.
+        for neither in ["Haan, bhej diya.", "Haan, bhej du?", "Haan, bhej du.", "Bhej raha hoon.", "Haan, based. Nobody called.", "Haan, the edge though.", "The beige one.", "Haan, basically.", "Ha ha ha."] {
+            assert_eq!(answer(neither, UNSURE, true, SEND), Answer::Unclear, "{neither:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_voices_yes_stands_alone() {
+        // Two colleagues about a mail, while whisp asks whether to send one.
+        for talk in [
+            "Yes, send it. I'll put the comments there only.",
+            "Did you see the mail? Send it.",
+            "Send it. And copy Priya.",
+            "Okay. Send it. Then we'll have lunch.",
+            "Send it? Send it.",
+            "Haan, bhej do. Main comments wahin daal dunga.",
+            "Mail dekha? Bhej do.",
+            "हाँ, भेज दो। मैं बाद में देख लूँगा।",
+            "Send it, yaar.",
+            "Haan bhai, bhej do.",
+            "हाँ यार, भेज दो।",
+        ] {
+            assert_eq!(answer(talk, UNSURE, true, SEND), Answer::Unclear, "{talk:?}");
+            assert_eq!(answer(talk, UNSURE, false, SEND), Answer::Unclear, "{talk:?}");
+        }
+        // The asker's own voice, or the name: somebody else may have talked before or after it.
+        for how in [THEM, How::Name] {
+            assert_eq!(answer("Did you see the mail? Send it.", how, true, SEND), Answer::Yes);
+            assert_eq!(answer("हाँ, भेज दो। मैं बाद में देख लूँगा।", how, true, SEND), Answer::Yes);
+        }
+        // A no is safe with anything around it.
+        for no in ["Don't send it. I'll put the comments there first.", "Mail dekha? Mat bhejo.", "नहीं। मत भेजो। अभी रुको।", "Leave it, yaar."] {
+            assert_eq!(answer(no, UNSURE, true, SEND), Answer::No, "{no:?}");
+        }
     }
 
     #[test]

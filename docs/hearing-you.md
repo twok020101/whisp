@@ -58,7 +58,7 @@ How a recording started decides the rest:
 | The key tapped, or the app's button | You asked, so the request is yours. A pause, another tap or **Send** ends it, and only your words are used. |
 | The name | The same. Words before the name are not part of it. Once whisp is sure of your voiceprint, a name said in a clearly different voice is ignored. |
 | A follow-up, or talking over it | It belongs to whoever asked the request before, and is compared with their voice. Words in a voice whisp can't tell, that Whisper itself is unsure of, are dropped as noise. |
-| A yes or no | The whole answer must be a yes. While others talk it takes the action's own word ("send it"). In a voice whisp can't tell you have to say that word twice, and a "no" too while others talk. Without the voice model, where it can't tell any voice, a yes needs it once. A voice that is clearly someone else's answers nothing. Unclear is never a yes. |
+| A yes or no | The whole answer must be a yes. While others talk it takes the action's own word ("send it"). In a voice whisp can't tell it must come with nothing else around it ("Yes, send it. I'll put the comments there" is two colleagues) and be said twice, and a "no" twice too while others talk. Without the voice model, where it can't tell any voice, a yes needs it once. A voice that is clearly someone else's answers nothing. Unclear is never a yes. |
 
 ## What you can say while it works or speaks, and what colleagues can't do
 
