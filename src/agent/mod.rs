@@ -1795,17 +1795,18 @@ fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> o
 /// 0.5 to 0.9 s. Anything longer is read once.
 const A_LONE_STOP_S: f32 = 2.0;
 
-/// How sure Whisper must be of a stop it was given as a hint. A real one over a colleague came back
-/// at 0.58 or more; a colleague's "chhodo na" came back as "Ruko. Ruko." at 0.49 and 0.46.
+/// How sure Whisper must be of a stop it was given as a hint. 78 of 79 real ones came back at 0.56
+/// or more; a colleague's "chhodo na" came back as "Ruko. Ruko." at 0.49 and 0.46.
 const SURE_STOP: f32 = 0.55;
 
 /// What was said. A short Hindi stop said over a colleague comes out as "My database." or "Just do
 /// it." with English set. So a short sound that means nothing is read once more, with those stops
-/// as hints, and only a stop is taken from that.
+/// as hints, and only a stop is taken from that. Only in the voice of who asked: with such hints a
+/// colleague's "haan, bhej do" can come out as "Ruko." too, and as sure as a real one.
 fn read_unasked(said: &Said, names: &[String], read: &dyn Fn(&[String]) -> Option<(String, f32)>) -> Option<String> {
     let (text, _) = read(&[])?;
     let short = said.over && said.sound.len() as f32 <= A_LONE_STOP_S * crate::audio::WHISPER_RATE as f32;
-    if !short || said.voice == Is::Another || !meant::is_other(&text) || wake::strip(&text, names).is_some() {
+    if !short || said.voice != Is::Them || !meant::is_other(&text) || wake::strip(&text, names).is_some() {
         return Some(text);
     }
     let hints: Vec<String> = meant::HINDI_STOPS.iter().map(|w| (*w).to_owned()).collect();
@@ -4121,19 +4122,22 @@ mod tests {
             ("Good job.", "Ruko. Ruko.", "Ruko."),
             ("Busker.", "Bas karo..", "Bas karo."),
         ] {
-            for voice in [Is::Them, Is::Unsure] {
-                assert_eq!(reads(plain, hinted, 1.4, voice, true), (stop.to_owned(), 2));
+            assert_eq!(reads(plain, hinted, 1.4, Is::Them, true), (stop.to_owned(), 2));
+            assert_eq!(reads(plain, hinted, 3.0, Is::Them, true), (plain.to_owned(), 1), "a sentence is no lone stop");
+            assert_eq!(reads(plain, hinted, 1.4, Is::Them, false), (plain.to_owned(), 1), "they are still talking");
+        }
+        // A colleague's "हाँ, भेज दो", "मत करो यार" and "मुझे भी नहीं बताया": what the hints made of them.
+        for (plain, hinted) in [("Huh, vegeto.", "Ruko."), ("What career?", "Ruko."), ("I don't know.", "Bas karo..")] {
+            for voice in [Is::Unsure, Is::Another] {
+                assert_eq!(reads(plain, hinted, 1.4, voice, true), (plain.to_owned(), 1), "{plain}");
             }
-            assert_eq!(reads(plain, hinted, 1.4, Is::Another, true), (plain.to_owned(), 1), "a colleague's voice is not worth it");
-            assert_eq!(reads(plain, hinted, 3.0, Is::Unsure, true), (plain.to_owned(), 1), "a sentence is no lone stop");
-            assert_eq!(reads(plain, hinted, 1.4, Is::Unsure, false), (plain.to_owned(), 1), "they are still talking");
         }
         // A colleague's "छोड़ो ना": the hint, but Whisper was not sure of it.
-        assert_eq!(sure_reads("Chulu na.", "Ruko. Ruko.", 0.49, 1.4, Is::Unsure, true), ("Chulu na.".to_owned(), 2));
-        assert_eq!(sure_reads("My database.", "Ruko.", 0.58, 1.4, Is::Unsure, true).0, "Ruko.");
+        assert_eq!(sure_reads("Chulu na.", "Ruko. Ruko.", 0.49, 1.4, Is::Them, true), ("Chulu na.".to_owned(), 2));
+        assert_eq!(sure_reads("My database.", "Ruko.", 0.58, 1.4, Is::Them, true).0, "Ruko.");
         // Nothing but a stop is taken from the second reading.
         for hinted in ["My database.", "Ruko wala.", "Stop.", "Haan.", "Okay.", "", "I said ruko to him."] {
-            assert_eq!(reads("My database.", hinted, 1.4, Is::Unsure, true), ("My database.".to_owned(), 2), "{hinted}");
+            assert_eq!(reads("My database.", hinted, 1.4, Is::Them, true), ("My database.".to_owned(), 2), "{hinted}");
         }
         // Words that mean something already are read once.
         for plain in ["Stop.", "Ruko.", "No, the other file.", "Okay.", "Haan.", "", "Wisp, open Slack."] {

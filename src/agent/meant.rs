@@ -272,8 +272,8 @@ pub fn is_other(text: &str) -> bool {
     said(text, false) == Said::Other
 }
 
-/// The Hindi stop in words read with `HINDI_STOPS` as hints, in one spelling: told to expect them
-/// Whisper writes "Ruko." for most "रुक जाओ" too, and said again it must come out the same.
+/// The Hindi stop in words read with `HINDI_STOPS` as hints, in one spelling: told to expect them,
+/// Whisper writes "Ruko." or "Ruko jao." for most "रुक जाओ" too.
 pub fn hindi_stop(text: &str) -> Option<&'static str> {
     let all = sentences(text);
     let only = |ways: &[&str]| all.iter().any(|s| is(ways, s)) && all.iter().all(|s| s.core.is_empty() || is(ways, s));
