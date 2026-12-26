@@ -211,7 +211,7 @@ struct SettingsView: View {
                 Row("Keep listening after", "Seconds to wait for a reply without the key. 0 turns it off.") {
                     NumberSetting(section: "agent", key: "follow_up_seconds", range: 0...30, step: 1, fallback: 6, unit: "s", whole: false, agent: true)
                 }
-                Row("Stop listening after", "Hands-free: this much silence means you have finished. Shorter answers sooner but may cut in while you think.") {
+                Row("Stop listening after", "Hands-free: a pause this long means you have finished. Shorter answers sooner but may cut in while you think. While others talk it goes by your last word instead.") {
                     NumberSetting(section: "agent", key: "pause_seconds", range: 0.5...3, step: 0.1, fallback: 1.4, unit: "s", whole: false, agent: true)
                 }
                 Row("Flexible wait", "Reads what you said at each pause: a whole command ends sooner, “and…” waits longer") {
