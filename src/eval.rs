@@ -265,9 +265,10 @@ fn whose_voice_is_it() {
 #[test]
 #[ignore = "needs the voice model and recordings of several people"]
 fn talking_over_whisp() {
-    use crate::agent::ears::tests::converse;
+    use crate::agent::ears::{tests::in_a_room, Ears, Guard};
+    use crate::agent::overhear::Look;
+    use crate::agent::owner::{Owner, Print};
     use crate::diarize::Embedder;
-    use crate::voices::cosine;
 
     let dir = PathBuf::from(std::env::var("WHISP_EVAL_VOICES").expect("WHISP_EVAL_VOICES"));
     let model = PathBuf::from(std::env::var_os("WHISP_EVAL_VOICE_MODEL").expect("WHISP_EVAL_VOICE_MODEL"));
@@ -294,20 +295,27 @@ fn talking_over_whisp() {
     for far_name in &names {
         let far: Vec<f32> = voice(far_name, 0.1).into_iter().cycle().take(16_000 * 13).collect();
         for me in names.iter().filter(|n| *n != far_name) {
-            let print = emb.embed(&decode_file(&dir.join(format!("{me}-enroll.wav"))).unwrap(), 1.0).unwrap();
-            let mut who = |w: &[f32]| Some(crate::whose::now(w, &mut |w| emb.embed(w, 0.3).map(|e| cosine(&print, &e))).0);
+            // What whisp knows of them: the first second and a half of a request.
+            let asked = &voice(me, 0.03)[..24_000];
+            let owner = Owner { them: vec![Print { voice: emb.embed(asked, 1.0).unwrap(), speech_s: 1.5 }], room: vec![] };
+            let mut who = |w: &[f32]| {
+                let (e, s) = (emb.embed(w, 0.3)?, w.len() as f32 / 16_000.0);
+                Some(Look { is: owner.is(&e, s), like: owner.compare(&e, s).0?, near: true })
+            };
             let other = names.iter().find(|n| *n != far_name && n.split('_').next() != me.split('_').next()).unwrap();
             for echo in [0.0, 0.3, 1.0] {
-                let near = |n: &str| voice(n, 0.03).into_iter().take(16_000 * 4).collect::<Vec<_>>();
+                let near = |n: &str| voice(n, 0.03).into_iter().skip(32_000).take(16_000 * 4).collect::<Vec<_>>();
+                // Nobody's words are for whisp: only the voice counts here.
+                let mut converse = |near: &[f32], at: f32| in_a_room(&mut Ears::new(16_000, 16_000), &mut Guard::default(), 60, &far, echo, near, at, Some(&mut who), &mut |_| false);
                 let show = |o: crate::agent::ears::tests::Outcome| {
                     let early = o.pauses.iter().filter(|p| p.0 < 7.0).count();
                     let held = o.pauses.iter().find(|p| p.0 >= 7.0).map_or("never".into(), |p| format!("{:.2}", p.0 - 7.0));
                     let heard = o.listened.map_or("went on".into(), |l| format!("listens {:.2}", l.0 - 7.0));
                     format!("{held} {heard} (early {early})")
                 };
-                let mine = show(converse(&far, echo, &near(me), 7.0, &mut who));
-                let theirs = show(converse(&far, echo, &near(other), 7.0, &mut who));
-                let alone = converse(&far, echo, &[], 0.0, &mut who);
+                let mine = show(converse(&near(me), 7.0));
+                let theirs = show(converse(&near(other), 7.0));
+                let alone = converse(&[], 0.0);
                 let alone = format!("{} pauses{}", alone.pauses.len(), if alone.listened.is_some() { ", TOOK IT FOR THE USER" } else { "" });
                 println!("{far_name:<11} {me:<11} {echo:>5}  {mine:<28} {theirs:<28} {alone}");
             }

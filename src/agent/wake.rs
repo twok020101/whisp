@@ -132,6 +132,8 @@ impl Heads {
 pub struct Capture {
     buffer: SharedBuffer,
     on: Arc<AtomicBool>,
+    /// The start of the sentence with the name in it (16 kHz): a sample of the caller's voice.
+    pub name: Vec<f32>,
 }
 
 impl Capture {
@@ -309,10 +311,10 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                 let mut called = None;
                 for h in ready {
                     if called.is_none() {
-                        called = check(&stt, &phrases, &h, rate);
+                        called = check(&stt, &phrases, &h, rate).map(|text| (text, h));
                     }
                 }
-                if let Some(text) = called {
+                if let Some((text, name)) = called {
                     log::info!("wake word heard ({})", text.trim());
                     let buffer = SharedBuffer::new(rate);
                     // Whatever was said while the check ran is in `raw` still.
@@ -322,7 +324,8 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     capture = Some(buffer.clone());
                     heads.reset();
                     pending.clear();
-                    if heard.send(Capture { buffer, on: capturing.clone() }).is_err() {
+                    let name = audio::resample(&name, rate, WHISPER_RATE);
+                    if heard.send(Capture { buffer, on: capturing.clone(), name }).is_err() {
                         break;
                     }
                 }
