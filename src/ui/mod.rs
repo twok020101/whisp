@@ -231,6 +231,7 @@ pub(crate) struct App {
     was_recording: bool,
     name_test: NameTest,
     voices: Voices,
+    my_voice: crate::samples::Known,
     /// The newest catch-up already dismissed.
     alert_seen: Option<Instant>,
     /// Quit was chosen from the palette.
@@ -326,6 +327,7 @@ impl App {
             was_recording: false,
             name_test: NameTest::Idle,
             voices: Voices::load(),
+            my_voice: crate::myvoice::known(),
             alert_seen: None,
             quit: false,
             agent: parts.agent,
@@ -373,6 +375,7 @@ impl App {
             if self.was_recording && !recording {
                 self.reload_notes();
                 self.voices = Voices::load();
+                self.my_voice = crate::myvoice::known();
             }
             self.was_recording = recording;
             self.load_preview();
@@ -461,6 +464,7 @@ impl App {
                 }
                 self.reload_notes();
                 self.voices = Voices::load();
+                self.my_voice = crate::myvoice::known();
             }
             Msg::Captured(action, pressed) => {
                 if self.capturing != Some(action) {
@@ -924,6 +928,7 @@ impl App {
             Err(e) => self.notify_tone(format!("Could not rename: {e:#}"), Tone::Bad),
         }
         self.voices = Voices::load();
+        self.my_voice = crate::myvoice::known();
         self.preview_for = None;
         self.load_preview();
         let mut again = n;

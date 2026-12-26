@@ -160,8 +160,9 @@ voice arrives much louder than theirs (a colleague two metres away is about 12 d
 measures your level and silences everything well below it before Whisper hears it. The same
 check decides when hands-free dictation has finished, and what the live words show, so chatter
 behind you doesn't keep a dictation open. With the voice model downloaded, whisp also learns your
-voiceprint from your own dictations (numbers only, in `voices.json`). After a few, it drops
-speech that is loud but clearly not you, such as someone leaning over your shoulder. On a call
+voiceprint from your own dictations (numbers only, in `my-voice.json`). Once four or more, made at
+different times, agree on whose voice it is, it drops speech that is loud but clearly not you, such
+as someone leaning over your shoulder. A colleague who tries it once doesn't become you. On a call
 the same filter cleans your microphone track. `background_db` sets how much quieter a voice must
 be to count as background. `only_my_voice = false` turns it all off.
 

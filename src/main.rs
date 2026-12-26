@@ -35,6 +35,7 @@ mod profiles;
 mod recover;
 mod room;
 mod roster;
+mod samples;
 mod serve;
 mod setup;
 mod shortcut;

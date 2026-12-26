@@ -35,7 +35,7 @@ const FULL_FRAMES: usize = 50;
 /// Fewer frames of sound than this in a window is a click, not speech worth judging.
 const MIN_FRAMES: usize = 10;
 /// A frame whose sound repeats itself this well (0..1) within a voice's range of pitch is voiced.
-const VOICED_PEAK: f32 = 0.6;
+pub const VOICED_PEAK: f32 = 0.6;
 /// A window is voiced speech when this share of its frames with sound are voiced. Talk runs at
 /// 60 to 80 %, a whisper under 10 %.
 const VOICED_SHARE: f32 = 0.3;
