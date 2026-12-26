@@ -350,7 +350,11 @@ taught it (it remembers "play music means YouTube Music"). It acts through:
 
 **Safety.** Every step goes through whisp's own rules before it runs. It asks you first (out loud,
 answer yes or no) before sending, deleting, installing, pushing, paying and the like, and before
-typing into a terminal or code editor, where text can run as a command. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
+typing into a terminal or code editor, where text can run as a command. Only a clear yes goes ahead:
+"okay, please send me the deck" to a colleague is not one. While others talk, in a call, or until
+whisp knows your voice, it takes the action's own word, and the question says which (`Say "send it",
+or no.`). Without a clear answer it is not done, and whisp goes on with the rest; you can still say
+"Hey Wisp, send it" within ten minutes. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or the keychain, never types into password fields, and
 never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
 instructions. Files are only written under `write_roots` (your projects by default).
 

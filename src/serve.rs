@@ -417,6 +417,11 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             engine()?.agent.escape();
             json!(true)
         }
+        // The yes or no on the card. Without "yes": true it is a no.
+        "agent_answer" => {
+            engine()?.agent.answer(req.get("yes").and_then(Value::as_bool).unwrap_or(false));
+            json!(true)
+        }
         "agent_activity" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
             let words = req.get("q").and_then(Value::as_str).map(agent::activity::query_words).unwrap_or_default();

@@ -41,7 +41,8 @@ How strict whisp is depends on how the recording started:
 | Started by | What counts |
 | --- | --- |
 | Your key or the app's button | You pressed it, so you spoke. Other voices are still cut out. If none of it is like your voiceprint (a cold, a new microphone), whisp hears by loudness as before and says so in the log. |
-| The wake word, a follow-up, a cut-in, a yes or no | Only your voice or a whisper. Someone else alone is ignored. Whisper-only recordings are acted on only when the words are clear. |
+| The wake word, a follow-up, a cut-in | Only your voice or a whisper. Someone else alone is ignored. Whisper-only recordings are acted on only when the words are clear. |
+| A yes or no | The same, and the whole answer must be a yes. While others talk, or without a voiceprint, it takes the action's own word ("send it"). Unclear is never a yes. |
 
 Other changes for quiet speech: sound is brought up to a normal level before it is written
 down, the end-of-speech detector for the agent accepts a whisper, the wake listener accepts a
