@@ -983,8 +983,9 @@ impl Front for VoiceFront {
             if over() {
                 break;
             }
-            // Talk that never paused, or somebody else's in the middle: others are talking.
-            loud |= !paused || whose == Is::Another || self.loud();
+            // Talk that never paused, or somebody else's in the middle: others are talking. (Ten
+            // seconds of silence are not talk.)
+            loud |= (!paused && !text.is_empty()) || whose == Is::Another || self.loud();
             let names = &self.cfg.agent.wake_words;
             let (said, how) = match wake::strip(&text, names).filter(|_| wake::is_called(&text, names)) {
                 Some(rest) => (rest, How::Name),
@@ -1575,7 +1576,7 @@ struct Session {
     others: Arc<Others>,
     pausing: Option<Pausing>,
     /// When something was last said that counts if it is said again.
-    doubted: Option<Instant>,
+    doubted: Option<(Instant, String)>,
     stopped: Option<Stopped>,
 }
 
@@ -2061,6 +2062,9 @@ impl Session {
             }
         }
         if text.is_empty() {
+            if whose == Is::Another {
+                self.others.heard();
+            }
             let idle = self.working.is_none() && self.recording.is_none();
             if how == How::Name && !matches!(kind, Kind::Called | Kind::More) && self.recording.is_none() {
                 // Just the name: listen for the request.
@@ -2077,7 +2081,7 @@ impl Session {
             return;
         }
         let doing = self.doing(kind);
-        let again = self.doubted.is_some_and(|t| t.elapsed() < AGAIN);
+        let again = self.doubted.as_ref().is_some_and(|(at, before)| at.elapsed() < AGAIN && meant::repeats(&text, before));
         let meant = meant::meant(&text, Now { doing, how, again, more: kind == Kind::More });
         log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}");
         let ends_it = matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. });
@@ -2093,7 +2097,7 @@ impl Session {
                 self.aside(&format!("For me? Then {how} first"), Duration::from_millis(2_500));
             }
             Meant::Perhaps => {
-                self.doubted = Some(Instant::now());
+                self.doubted = Some((Instant::now(), text.clone()));
                 self.pause(PERHAPS, false);
                 self.go_on();
                 self.aside(&format!("Heard \"{text}\". Say it again to stop, or press Esc"), PERHAPS);
@@ -3343,12 +3347,12 @@ mod tests {
         let id = d.id();
         for whose in [Is::Another, Is::Unsure] {
             for said in meant::testing::lines(meant::testing::OFFICE_TALK) {
+                // The same again is the one thing that would count.
+                d.s.doubted.take_if(|(_, before)| meant::repeats(said, before));
                 d.hears(Kind::CutIn, said, whose);
                 if d.s.pausing.is_some() {
                     d.time_passes();
                 }
-                // Another sentence like it, much later.
-                d.s.doubted = None;
                 assert_eq!(d.id(), id, "{said:?} replaced the task");
                 assert!(!d.s.cancel.load(Ordering::Relaxed) && d.s.stopped.is_none(), "{said:?} stopped the task");
                 assert!(d.s.queue.is_empty(), "{said:?} was taken for a request");
@@ -3850,12 +3854,17 @@ mod tests {
     #[test]
     fn no_clear_answer_is_never_a_yes() {
         let (mut d, file, step) = asked_to_delete("unclear");
+        assert!(!d.s.others.talk());
+        for _ in 0..2 {
+            d.hears(Kind::CutIn, "", Is::Another);
+        }
+        assert!(d.s.others.talk(), "their words are left out, but they do talk");
         // The office goes on while it asks, and after.
         for said in meant::testing::lines(meant::testing::OFFICE_TALK).into_iter().chain(["Yes.", "Delete it."]) {
             for whose in [Is::Another, Is::Unsure] {
+                d.s.doubted.take_if(|(_, before)| meant::repeats(said, before));
                 d.hears(Kind::CutIn, said, whose);
                 d.s.end_pause();
-                d.s.doubted = None;
             }
         }
         let told = d.told();

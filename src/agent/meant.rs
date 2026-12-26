@@ -524,6 +524,14 @@ fn once(words: &[String]) -> Vec<String> {
     out
 }
 
+/// Whether it says the same as `before`: "Leave it, leave it!" after "Leave it." Another of the
+/// everyday words ("Enough.") is just more talk.
+pub fn repeats(text: &str, before: &str) -> bool {
+    let said = |t: &str| once(&sentences(t).into_iter().flat_map(|s| s.core).collect::<Vec<_>>());
+    let said_now = said(text);
+    !said_now.is_empty() && said_now == said(before)
+}
+
 /// How often it says "no", when it says nothing else.
 fn noes(all: &[Sentence]) -> usize {
     let mut n = 0;
@@ -907,6 +915,32 @@ mod tests {
                 assert_eq!(answer(said, ANOTHER, false, question), Answer::Unclear, "{said:?}");
             }
         }
+    }
+
+    #[test]
+    fn only_the_same_words_are_said_again() {
+        assert!(repeats("Leave it, leave it!", "Leave it.") && repeats("Bas bas.", "Bas.") && repeats("No.", "No, no."));
+        assert!(!repeats("Enough.", "Leave it.") && !repeats("", "") && !repeats("Hmm.", "Hmm."));
+        // A whole office's talk, one sentence right after the other.
+        let mut before = "";
+        let mut stops = Vec::new();
+        for said in lines(OFFICE_TALK) {
+            let again = repeats(said, before);
+            if !matches!(meant(said, Now { again, ..now(Doing::Working, UNSURE) }), Meant::Nothing | Meant::Perhaps | Meant::Change { sure: false }) {
+                stops.push(said);
+            }
+            before = said;
+        }
+        assert_eq!(stops, ["No, no, no.", "Wait, wait, wait.", "Nahi nahi.", "Bas bas.", "नहीं नहीं।"]);
+    }
+
+    #[test]
+    fn the_users_yes_to_a_colleague() {
+        let question = "press \"Send\" in Mail (send)";
+        let yes = |others| lines(OFFICE_TALK).into_iter().filter(|s| answer(s, THEM, others, question) == Answer::Yes).collect::<Vec<_>>();
+        assert!(yes(true).is_empty());
+        // In a room that seems quiet the user's own "Okay." is taken for the answer.
+        assert_eq!(yes(false).len(), 21, "{:?}", yes(false));
     }
 
     #[test]
