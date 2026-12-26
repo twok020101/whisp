@@ -4,12 +4,18 @@
 //! sound it is given and says their line.
 
 use super::listen::tests::{model, room, talk, ANA, OWNER};
-use super::tests::{reads_with, Desk, Order};
+use super::tests::{mic_for, reads_with, Desk, Order};
 use super::*;
 
 const RATE: usize = audio::WHISPER_RATE as usize;
 const SOON: Duration = Duration::from_secs(10);
 const ASKED: &str = "Mail the March budget to Asha.";
+
+const SEND: &str = "press \"Send\" in Mail (send)";
+/// As loud as they asked, and like somebody who only sounds like them from further away: whisp
+/// knows the asker's voice, and can't tell whether this one is theirs.
+const NEAR: f32 = -20.0;
+const FAR: f32 = -32.0;
 
 /// Who says what at the moment.
 type Lines = Arc<Mutex<(String, String)>>;
@@ -47,6 +53,7 @@ impl Office {
     fn new(name: &str, voice: bool) -> Self {
         let mut around = Around::default();
         around.voice = if voice { model } else { |_| None };
+        around.hears_voices = if voice { || true } else { || false };
         let mut d = Desk::idle(name, around);
         let mut cfg = (*d.s.cfg).clone();
         cfg.agent.screen_names = false;
@@ -131,6 +138,55 @@ impl Office {
         self.takes(Event::Done(id, listen));
     }
 
+    /// Whisp asks whether to send the mail, aloud, and this is said in the room: who, how loud
+    /// and what, one after the other. Gives what it took for the answer.
+    fn asked_to_send(&mut self, said: &[(f32, f32, &str)]) -> Answer {
+        let s = &self.d.s;
+        s.speaker.release(Hold::Checking);
+        s.quiet.store(false, Ordering::Relaxed);
+        let mic = SharedBuffer::new(audio::WHISPER_RATE);
+        let closed = mic_for(&s.stt, mic.clone());
+        let core = s.core.clone();
+        let answer = std::thread::spawn(move || core.tools.front.confirm(SEND, &core.tools.question).answer);
+        let started = Instant::now();
+        while s.core.tools.question.waits().is_none() {
+            assert!(started.elapsed() < SOON);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Ten times as fast as in life: the microphone is open for a second here, not for ten.
+        let hears = |sound: &[f32]| {
+            for piece in sound.chunks(RATE / 10) {
+                mic.push(piece);
+                if closed.recv_timeout(Duration::from_millis(10)).is_ok() {
+                    return false;
+                }
+            }
+            true
+        };
+        let mut open = hears(&room(3.0));
+        for (who, db, words) in said {
+            self.line(*who, words);
+            open = open && hears(&says(*who, *db, 0.8));
+            // It may be asking again.
+            while open && s.speaker.speaking() {
+                open = hears(&room(0.1));
+            }
+            open = open && hears(&room(2.0));
+        }
+        while open {
+            assert!(started.elapsed() < 2 * SOON);
+            open = hears(&room(1.0));
+        }
+        // The microphone is closed. Without an answer the question stands on the card.
+        std::thread::sleep(Duration::from_millis(50));
+        let standing = !answer.is_finished();
+        s.cancel.store(standing, Ordering::Relaxed);
+        let answer = answer.join().unwrap();
+        s.cancel.store(false, Ordering::Relaxed);
+        s.speaker.hold(Hold::Checking);
+        answer
+    }
+
     /// Whose voice whisp takes for its asker's.
     fn asker(&self) -> Option<f32> {
         let is = |who| self.d.s.around.look(&says(who, -20.0, 2.0)[RATE / 2..2 * RATE]).map(|l| l.is);
@@ -213,4 +269,25 @@ fn a_task_that_is_carried_on_is_still_its_askers() {
     assert!(o.d.told().contains("open Chess"));
     assert_eq!(o.asker(), Some(ANA));
     o.d.s.on_escape();
+}
+
+#[test]
+fn a_yes_for_something_that_cant_be_undone_is_the_askers() {
+    use Answer::{No, Unclear, Yes};
+    let cases: [(&str, bool, &[(f32, f32, &str)], Answer); 9] = [
+        ("the asker", true, &[(OWNER, NEAR, "Send it.")], Yes),
+        ("the asker, nobody else talking", true, &[(OWNER, NEAR, "Yes.")], Yes),
+        ("a colleague", true, &[(ANA, NEAR, "Yes, send it."), (ANA, NEAR, "Send it.")], Unclear),
+        ("a voice it can't tell", true, &[(OWNER, FAR, "Send it.")], Unclear),
+        ("a voice it can't tell, asked again", true, &[(OWNER, FAR, "Send it."), (OWNER, FAR, "Send it.")], Yes),
+        ("a voice it can't tell, no yes before", true, &[(OWNER, FAR, "I like it."), (OWNER, FAR, "Send it.")], Unclear),
+        ("a voice it can't tell, with a no", true, &[(OWNER, FAR, "No.")], No),
+        ("no voice model, the action's own word", false, &[(ANA, NEAR, "Send it.")], Yes),
+        ("no voice model, any other yes", false, &[(ANA, NEAR, "Yes, go ahead."), (ANA, NEAR, "Haan, okay.")], Unclear),
+    ];
+    for (who, voice, said, answer) in cases {
+        let mut o = Office::at_work("whose-yes", voice);
+        assert_eq!(o.asked_to_send(said), answer, "{who}");
+        o.d.s.on_escape();
+    }
 }

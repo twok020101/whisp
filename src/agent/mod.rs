@@ -79,7 +79,7 @@ use tools::{Front, Toolbox};
 
 /// How long whisp listens for a yes or no, twice. After that it is asked no more, and only the
 /// card, the key and the name can still answer (`question.rs`).
-const ANSWER_S: f32 = if cfg!(test) { 1.0 } else { 10.0 };
+const ANSWER_S: f32 = 10.0;
 
 /// The agent's own folder: memory, background tasks, the app map, Claude Code's settings.
 pub fn dir() -> PathBuf {
@@ -791,6 +791,19 @@ fn say_which(question: &str) -> String {
     format!("Say \"{}\", or no.", meant::yes_words(question))
 }
 
+/// Whether an answer counts in a voice whisp can't tell, or has to be said again: a colleague's
+/// "no" must not end the question while others talk. And where it knows the asker's voice
+/// (`knows`), a voice in between is no proof: about one short word in five from a colleague lands
+/// there, one in twenty of the asker's. What can't be undone then takes "send it" twice. Without
+/// the voice model everybody is a voice it can't tell, and once is enough.
+fn settles(answer: Answer, before: Option<Answer>, others: bool, knows: bool) -> bool {
+    match answer {
+        Answer::No => !others || before.is_some(),
+        Answer::Yes => !knows || before == Some(Answer::Yes),
+        Answer::Unclear => false,
+    }
+}
+
 /// How to reach whisp for sure, before the words `then`: `say "Hey Wisp, carry on"`.
 fn call_it(by_name: bool, hotkey: &str, then: &str) -> String {
     match (by_name, then) {
@@ -840,11 +853,11 @@ impl Front for VoiceFront {
         // by the time the answer comes; opened after, it would cut off a quick "Send."
         let mut mic = self.answer_mic();
         self.ask_aloud(question, &aloud(what, own_word));
-        let mut tries = 0;
+        let (mut tries, mut before) = (0, None);
         loop {
             if let Some(rec) = &mic {
                 tries += 1;
-                if let Some(reply) = self.hear_yes_or_no(rec, what, question, &mut loud, tries > 1) {
+                if let Some(reply) = self.hear_yes_or_no(rec, what, question, &mut loud, &mut before) {
                     return reply;
                 }
             }
@@ -873,7 +886,7 @@ impl Front for VoiceFront {
                     asking(true);
                     card(Some("Say yes or no"));
                     mic = self.answer_mic();
-                    tries = 0;
+                    (tries, before) = (0, None);
                 }
             }
         }
@@ -907,11 +920,11 @@ impl VoiceFront {
         }
     }
 
-    /// None in tests too: there the key, the name and the buttons answer.
+    /// In tests only what `tests::mic_for` gives: elsewhere the key, the name and the buttons answer.
     fn answer_mic(&self) -> Option<MicRecorder> {
-        if cfg!(test) {
-            return None;
-        }
+        #[cfg(test)]
+        return tests::mic_of(&self.stt);
+        #[cfg(not(test))]
         MicRecorder::start_ready().map_err(|e| log::warn!("agent: could not hear the answer: {e:#}")).ok()
     }
 
@@ -963,8 +976,9 @@ impl VoiceFront {
         (read.unwrap_or_else(|| hearing.words(&sound, whose)), whose, ended.is_some(), heard.crowded())
     }
 
-    /// Listens once. None when that was neither a yes nor a no. `again`: they were asked twice.
-    fn hear_yes_or_no(&self, rec: &MicRecorder, what: &str, question: &Question, loud: &mut bool, again: bool) -> Option<Reply> {
+    /// Listens once. None when that was neither a yes nor a no, or has to be said again. `before`:
+    /// what came of the first time.
+    fn hear_yes_or_no(&self, rec: &MicRecorder, what: &str, question: &Question, loud: &mut bool, before: &mut Option<Answer>) -> Option<Reply> {
         // A "yes" from the call or the room must never confirm a send: what a voice that isn't
         // surely the owner's may say is up to `meant::answer`.
         let (text, whose, ended, crowded) = self.record_answer(rec, question);
@@ -981,13 +995,11 @@ impl VoiceFront {
             None if pressed => (text, How::Key),
             None => (text, How::Unasked(whose)),
         };
-        let mut answer = meant::answer(&said, how, *loud, what);
-        // A colleague's "no" must not end it: with others talking, a voice it can't tell says it twice.
-        if answer == Answer::No && *loud && how == How::Unasked(Is::Unsure) && !again {
-            answer = Answer::Unclear;
-        }
-        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}");
-        if answer == Answer::Unclear {
+        let answer = meant::answer(&said, how, *loud, what);
+        let settled = how != How::Unasked(Is::Unsure) || settles(answer, *before, *loud, self.around.knows());
+        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}{}", if settled { "" } else { ", if it is said again" });
+        *before = Some(answer);
+        if answer == Answer::Unclear || !settled {
             return None;
         }
         question.answer(answer == Answer::Yes);
@@ -3139,6 +3151,23 @@ mod tests {
     pub(super) fn reads(stt: &Arc<Transcriber>, sound: &[f32]) -> Option<(String, f32)> {
         let reader = READERS.lock().unwrap().iter().rfind(|(of, _)| *of == Arc::as_ptr(stt) as usize).map(|(_, read)| read.clone());
         reader.map(|read| read(sound))
+    }
+
+    /// The microphones that yes or no is answered on in a test, by its session's transcriber.
+    static MICS: Mutex<Vec<(usize, SharedBuffer, Sender<()>)>> = Mutex::new(Vec::new());
+
+    /// The next one is `mic`, which tells when it is closed.
+    pub(super) fn mic_for(stt: &Arc<Transcriber>, mic: SharedBuffer) -> Receiver<()> {
+        let (tx, closed) = mpsc::channel();
+        MICS.lock().unwrap().push((Arc::as_ptr(stt) as usize, mic, tx));
+        closed
+    }
+
+    pub(super) fn mic_of(stt: &Arc<Transcriber>) -> Option<MicRecorder> {
+        let mut mics = MICS.lock().unwrap();
+        let at = mics.iter().position(|(of, ..)| *of == Arc::as_ptr(stt) as usize)?;
+        let (_, mic, closed) = mics.remove(at);
+        Some(MicRecorder::of(mic, closed))
     }
 
     /// A brain that works on a request until it is stopped.

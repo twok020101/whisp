@@ -58,6 +58,8 @@ pub type VoiceModel = fn(&[f32]) -> Option<Vec<f32>>;
 /// What the session and its listeners tell each other.
 pub struct Around {
     pub voice: VoiceModel,
+    /// Whether this Mac has it.
+    pub hears_voices: fn() -> bool,
     /// The room as it was before the last request (16 kHz), without whisp's own voice.
     pub room: Mutex<Vec<f32>>,
     /// Whose request is being worked on.
@@ -136,7 +138,7 @@ impl Around {
 
     /// Whether anybody's voice is known to compare with.
     pub fn knows(&self) -> bool {
-        !self.known.lock().unwrap_or_else(|e| e.into_inner()).owner.them.is_empty() && crate::myvoice::get().is_some_and(|m| m.available())
+        !self.known.lock().unwrap_or_else(|e| e.into_inner()).owner.them.is_empty() && (self.hears_voices)()
     }
 
     /// Whether words nobody called whisp for are for it all the same, by what it is doing and
@@ -180,7 +182,8 @@ impl Around {
 impl Default for Around {
     fn default() -> Self {
         let voice = |sound: &[f32]| crate::myvoice::get()?.voice(sound);
-        Self { voice, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
+        let hears_voices = || crate::myvoice::get().is_some_and(|m| m.available());
+        Self { voice, hears_voices, room: Mutex::default(), known: Mutex::default(), asked: Mutex::default(), at_work: AtomicBool::default(), doubted: Mutex::default() }
     }
 }
 
