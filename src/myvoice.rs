@@ -216,12 +216,11 @@ impl MyVoice {
             anyhow::bail!("too little speech was heard ({:.0} s, {TEACH_MIN_S:.0} s needed): read the lines aloud at your usual volume", speech_s.first().copied().unwrap_or(0.0));
         };
         let at = chrono::Local::now().timestamp();
-        let read = |voice: Vec<f32>, speech_s: f32| Sample { at, how: How::Read, mic: String::new(), speech_s, voice };
         let more: Vec<Vec<f32>> = prints.flatten().collect();
         let alike = more.first().map(|m| cosine(&main, m));
         let mut samples = Samples { model: self.models.speaker_embedding.clone(), ..Default::default() };
         for voice in std::iter::once(main).chain(more) {
-            samples.add(read(voice, speech_s[0]));
+            samples.add(Sample { at, how: How::Read, mic: String::new(), speech_s: speech_s[0], voice });
         }
         let _one_at_a_time = LEARNING.lock();
         save(&mut samples)?;
@@ -262,7 +261,10 @@ impl MyVoice {
         let result = self.with(|emb| {
             let scores: Vec<Option<f32>> = keep
                 .iter()
-                .map(|r| (r.len() as f32 >= CHECK_MIN_S * WHISPER_RATE as f32).then(|| likeness_to(emb, &prints, &samples[r.clone()]))?)
+                .map(|r| {
+                    let short = (r.len() as f32) < CHECK_MIN_S * WHISPER_RATE as f32;
+                    if short { None } else { likeness_to(emb, &prints, &samples[r.clone()]) }
+                })
                 .collect();
             let verdict = judge(state, &scores);
             let mut checked = Checked::default();
@@ -316,10 +318,14 @@ fn model() -> Option<&'static str> {
     get().map(|me| me.models.speaker_embedding.as_str())
 }
 
-/// The samples, with what an older whisp left in voices.json.
+/// The samples, with what an older whisp left in voices.json. A file that can't be read says
+/// nothing: `Voices::load` would make it look as if your voice had been forgotten.
 fn load() -> Samples {
     let mut samples = Samples::load_from(&samples::path(), model());
-    samples.take_in(&Voices::load());
+    let left = std::fs::read_to_string(crate::voices::path()).ok().and_then(|t| serde_json::from_str::<Voices>(&t).ok());
+    if let Some(left) = left {
+        samples.take_in(&left);
+    }
     samples
 }
 

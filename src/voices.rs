@@ -35,6 +35,15 @@ pub fn path() -> PathBuf {
     crate::config::data_dir().join("voices.json")
 }
 
+/// Writes a file beside the old one and moves it over, so nobody ever reads half of it.
+pub fn write_whole(path: &Path, text: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let new = path.with_extension("json.new");
+    std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, path)).with_context(|| format!("writing {}", path.display()))
+}
+
 impl Voices {
     pub fn load_from(path: &Path) -> Self {
         std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
@@ -45,10 +54,7 @@ impl Voices {
     }
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        std::fs::write(path, serde_json::to_string(self)?).with_context(|| format!("writing {}", path.display()))
+        write_whole(path, &serde_json::to_string(self)?)
     }
 
     pub fn save(&self) -> Result<()> {

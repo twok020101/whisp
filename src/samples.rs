@@ -12,11 +12,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::owner::{likeness, Print, NOT_THEM};
-use crate::voices::{normalized, Voice, Voices};
+use crate::voices::{normalized, write_whole, Voice, Voices};
 
 /// Two samples at least this alike (`owner::likeness`) are one person's. Of 104 people in
 /// simulated offices, 1 pair of samples in 5 from the same person fell under it, and 1 in 200
@@ -163,14 +163,8 @@ impl Samples {
         kept.filter(|s| model.is_none_or(|m| m == s.model)).unwrap_or(Self { model: model.unwrap_or_default().to_owned(), ..Default::default() })
     }
 
-    /// Written beside the old file and moved over it, so a crash never leaves half a file.
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let new = path.with_extension("json.new");
-        std::fs::write(&new, serde_json::to_string(self)?).with_context(|| format!("writing {}", new.display()))?;
-        std::fs::rename(&new, path).with_context(|| format!("writing {}", path.display()))
+        write_whole(path, &serde_json::to_string(self)?)
     }
 
     /// Takes in what an older whisp left in voices.json: before this version came, or after a
