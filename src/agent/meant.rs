@@ -397,7 +397,9 @@ const VERBS: &[&str] = &[
 /// How the Hindi for them is said, without spaces, spelled as in `SPELLINGS`. "Send karo" and
 /// "send kar do" work for every verb.
 const HINDI_VERBS: &[(&str, &[&str])] = &[
-    ("send", &["bhejdo", "bhejo"]),
+    // "Haan, Beige to." and "Haan, Beige.": what Whisper made of "हाँ, भेज दो" with English set. Not
+    // "bhej du", which is how a colleague asks whether to.
+    ("send", &["bhejdo", "bhejo", "bhejto", "bhej"]),
     ("delete", &["hatado", "mitado"]),
     ("remove", &["hatado"]),
     ("erase", &["mitado"]),
@@ -735,7 +737,7 @@ const SPELLINGS: &[(&str, &str)] = &[
     ("sahi", "सही"),
     ("bilkul", "बिल्कुल बिलकुल"),
     ("chalo", "चलो"),
-    ("bhej", "भेज"),
+    ("bhej", "bej beige beege भेज भेष"),
     ("bhejo", "भेजो"),
     ("bhej do", "bhejdo भेजदो"),
     ("hata", "हटा"),
@@ -1127,6 +1129,26 @@ mod tests {
         assert_eq!(answer("Yes.", UNSURE, false, SEND), Answer::Unclear);
         assert_eq!(answer("No.", UNSURE, true, SEND), Answer::No, "a no only means that nothing is done");
         assert_eq!(answer("No, he left around six yesterday.", UNSURE, true, SEND), Answer::Unclear);
+    }
+
+    #[test]
+    fn hindi_answers_as_an_english_model_writes_them() {
+        // What whisp's own model wrote for "हाँ, भेज दो", alone and over a colleague.
+        for yes in ["Haan, भेज दो.", "Haan, भेष दो.", "Haan, Beige to.", "Haan, bej do.", "Haan, Beige.", "Haa, भेज दो."] {
+            for how in [THEM, UNSURE] {
+                assert_eq!(answer(yes, how, true, SEND), Answer::Yes, "{yes:?}");
+            }
+            assert_eq!(answer(yes, UNSURE, true, "delete ~/dev/notes.txt"), Answer::Unclear, "{yes:?} is about something else");
+        }
+        // For "नहीं, मत भेजो" and "नहीं, दूसरी file".
+        for no in ["Nahin, Mat bhejo.", "Nahin.. Mat भेजो!", "Naheen, Mat bhejo.", "Nahin..Mot भेजो.", "Nahin, दूसरी file.", "Nahin.. दूसरी fire.", "No, not to send."] {
+            assert_eq!(answer(no, THEM, true, SEND), Answer::No, "{no:?}");
+            assert_ne!(answer(no, UNSURE, true, SEND), Answer::Yes, "{no:?}");
+        }
+        // Sent already, shall I send it, and what it made of other words.
+        for neither in ["Haan, bhej diya.", "Haan, bhej du?", "Haan, bhej du.", "Bhej raha hoon.", "Haan, based. Nobody called.", "Haan, the edge though.", "The beige one.", "Haan, basically.", "Ha ha ha."] {
+            assert_eq!(answer(neither, UNSURE, true, SEND), Answer::Unclear, "{neither:?}");
+        }
     }
 
     #[test]

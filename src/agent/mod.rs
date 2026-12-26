@@ -469,6 +469,12 @@ fn hear(cfg: &Config, stt: &Transcriber, sound: &[f32], called: bool) -> Result<
     Ok((kept, stt::mean_confidence(&pieces)))
 }
 
+/// The answers Whisper is told to expect. Without "Haan." it writes "Huh." for a lone "हाँ". Not
+/// the action's own words ("Send it."): it can write a hint into near-silence, and those count in
+/// any voice. Not "Go ahead." and "Cancel." either: both came out of a "हाँ" said while a
+/// colleague talked.
+const ANSWERS: &[&str] = &["Yes.", "No.", "Haan.", "Nahin."];
+
 /// A spoken answer to a yes/no question, and how sure Whisper is of it. Short answers ("Send.") are
 /// where Whisper slips most, so it is told the likely words, and kept to English when the language
 /// is automatic (a lone word can otherwise come back in another script).
@@ -476,9 +482,7 @@ fn hear_answer(cfg: &Config, stt: &Transcriber, sound: &[f32]) -> Result<(String
     if sound.is_empty() {
         return Ok(Default::default());
     }
-    // Not the action's own words ("Send it."): Whisper can write a hint into near-silence, and
-    // those count in any voice.
-    let mut words: Vec<String> = ["Yes.", "No.", "Go ahead.", "Cancel.", "Haan."].iter().map(|w| (*w).to_owned()).collect();
+    let mut words: Vec<String> = ANSWERS.iter().map(|w| (*w).to_owned()).collect();
     words.extend(dictionary::dictation_vocabulary(cfg));
     let language = answer_language(&cfg.dictation.language);
     let opts = Options { language, words: &words, i_use: false, vad: false };
@@ -4070,6 +4074,10 @@ mod tests {
 
     #[test]
     fn a_lone_yes_is_heard_in_english_unless_a_language_was_chosen() {
+        for hint in ANSWERS {
+            // Written into near-silence it is no yes to a send in a voice nobody vouched for.
+            assert_ne!(meant::answer(hint, How::Unasked(Is::Unsure), false, "press \"Send\" in Mail (send)"), Answer::Yes, "{hint}");
+        }
         assert_eq!(answer_language("auto"), "en");
         assert_eq!(answer_language("hi"), "hi");
     }
