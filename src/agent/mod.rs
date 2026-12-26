@@ -16,6 +16,7 @@
 pub mod activity;
 pub mod appmap;
 pub mod brain;
+pub mod called;
 pub mod claude_code;
 pub mod docs;
 pub mod instant;
@@ -1247,14 +1248,20 @@ impl Source {
     fn lead(&self) -> Vec<f32> {
         match self {
             Source::CutIn(c) => c.lead.clone(),
-            _ => Vec::new(),
+            // The wake word's buffer starts where the name ends.
+            Source::Wake(c) => c.name.clone(),
+            Source::Mic(_) => Vec::new(),
         }
     }
 
     fn finish(self) -> Vec<f32> {
         match self {
             Source::Mic(r) => r.finish(),
-            Source::Wake(c) => c.finish(),
+            Source::Wake(c) => {
+                let mut all = c.name.clone();
+                all.extend(c.finish());
+                all
+            }
             Source::CutIn(c) => {
                 let mut all = c.lead;
                 all.extend(c.rec.take_from(c.from));
@@ -1611,12 +1618,12 @@ impl Session {
             match event {
                 Event::Key(k) => self.on_key(k),
                 Event::Escape => self.on_escape(),
-                Event::Wake(mut capture) => {
+                Event::Wake(capture) => {
                     // whisp saying the word itself is not the user calling it.
                     let own_voice = self.speaker.speaking() && sounds_like_wake_word(&self.speaker.saying());
                     if self.recording.is_none() && !own_voice {
                         // Whoever says the name is the one to listen to from here on.
-                        let (around, cfg, name) = (self.around.clone(), self.cfg.clone(), std::mem::take(&mut capture.name));
+                        let (around, cfg, name) = (self.around.clone(), self.cfg.clone(), capture.name.clone());
                         std::thread::spawn(move || around.asks(&name, prints(&cfg)));
                         self.take_floor();
                         self.start_recording(Kind::Wake, Some(capture));
