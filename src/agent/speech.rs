@@ -358,7 +358,7 @@ impl Inner {
 
     fn run(&self) {
         // No voice set: the most natural one installed, else the system's own.
-        let voice = if self.voice.is_empty() && cfg!(target_os = "macos") {
+        let voice = if self.voice.is_empty() && HAS_SAY {
             let list = Command::new("/usr/bin/say").args(["-v", "?"]).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
             let best = best_voice(&list);
             log::info!("agent voice: {}", best.as_deref().unwrap_or("the system voice"));
@@ -547,10 +547,14 @@ fn wav_samples(bytes: &[u8]) -> Vec<f32> {
     Vec::new()
 }
 
+/// The Mac has a voice of its own. Tests say nothing: dozens of them speak at once, and that is
+/// both heard and so much work that a slow Mac has no time left for the tests themselves.
+const HAS_SAY: bool = cfg!(target_os = "macos") && !cfg!(test);
+
 /// The command that says one sentence, where the system has a voice. With an empty sentence,
 /// the caller adds the rest.
 fn voice_command(voice: &str, rate: u32, sentence: &str) -> Option<Command> {
-    if !cfg!(target_os = "macos") {
+    if !HAS_SAY {
         return None;
     }
     let mut cmd = Command::new("/usr/bin/say");

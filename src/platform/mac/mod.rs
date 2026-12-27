@@ -22,8 +22,11 @@ pub fn screen() -> std::sync::Arc<dyn crate::agent::uiplan::Screen> {
     std::sync::Arc::new(ax::MacScreen::default())
 }
 
-/// Plays one of the system sounds without waiting for it.
+/// Plays one of the system sounds without waiting for it. Not in tests.
 pub fn play_sound(name: &str) {
+    if cfg!(test) {
+        return;
+    }
     let path = format!("/System/Library/Sounds/{name}.aiff");
     let _ = std::process::Command::new("afplay")
         .args(["-v", "0.4", &path])
