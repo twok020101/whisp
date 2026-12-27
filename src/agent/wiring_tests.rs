@@ -304,6 +304,7 @@ fn a_name_read_wrong_ends_no_recording_and_what_follows_decides() {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(over.recv_timeout(Duration::from_millis(400)).is_err(), "that ends nothing");
+        assert_eq!(o.read.lock().unwrap().len(), 1, "nor is it read again");
         let mut rest = room(6.0);
         talk(&mut rest, OWNER, -20.0, 0.3, 2.3);
         o.mic.push(&rest);

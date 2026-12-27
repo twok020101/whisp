@@ -658,20 +658,22 @@ pub fn request(text: &str, phrases: &[String]) -> Option<String> {
 /// The request when the bigger model left the name out of it: "Open the budget sheet and tell me
 /// the total." came back whole for "Hey Wisp, open the budget sheet…". What made the listener stop
 /// is a greeting and a hiss, and in a false wake both are words of somebody's sentence ("Hey, what's
-/// up?", "They whisper all day", "है इस पर"). So this is only for words that begin with neither.
+/// up?", "They whisper all day", "है इस पर"). So this is only for words that begin with neither, nor
+/// with one that sounds like the name.
 pub fn nameless(text: &str) -> Option<String> {
     let front: Vec<String> = text.split_whitespace().map(squash).filter(|w| !w.is_empty()).take(FRONT_WORDS).collect();
-    let said = front.len() == FRONT_WORDS && !front.iter().any(|w| GREETINGS[..5].contains(&w.as_str()) || hisses(w));
+    let said = front.len() == FRONT_WORDS && !front.iter().any(|w| GREETINGS[..5].contains(&w.as_str()) || hisses(w) || sounds_like_name(w));
     said.then(|| text.trim().to_owned())
 }
 
 /// "Hey Wisp" takes as long as two or three short words.
 const FRONT_WORDS: usize = 3;
 
-/// Whether a word has a hiss in it, as the name does, by its letters.
+/// Whether a word may have a hiss in it, as the name does, by its letters. In another script than
+/// these two (Whisper writes some Hindi the Urdu way) that isn't known, so it may.
 fn hisses(word: &str) -> bool {
-    let soft = |w: &str| ["ce", "ci", "cy", "ch", "sh"].iter().any(|s| w.contains(s));
-    word.contains(['s', 'z', 'x', 'स', 'श', 'ष', 'ज', 'झ', 'च', 'छ']) || soft(word)
+    let known = |c: char| c.is_ascii_alphanumeric() || ('\u{900}'..='\u{97f}').contains(&c);
+    !word.chars().all(known) || word.contains(['s', 'z', 'x', 'स', 'श', 'ष', 'ज', 'झ', 'च', 'छ']) || ["ce", "ci", "cy", "ch"].iter().any(|s| word.contains(s))
 }
 
 /// What comes in front of the name ("Hey Wisp").
@@ -879,8 +881,10 @@ mod tests {
             "They whisper all day.",
             "The way his presentation went was nice.",
             "Which one is it?",
+            "With people like that you never know.",
             "है इस पर कोई जवाब?",
             "ये वीज़ा प्रॉब्लम है।",
+            "ہے اس پر کوئی جواب؟",
             // Too little to go by.
             "Yes.",
             "Thank you.",
