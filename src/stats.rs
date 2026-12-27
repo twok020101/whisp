@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use chrono::{DateTime, Duration, Local};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{data_dir, Price};
+use crate::config::{user_dir, Price};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -59,7 +59,7 @@ impl Event {
 static WRITE: Mutex<()> = Mutex::new(());
 
 pub fn path() -> PathBuf {
-    data_dir().join("stats.jsonl")
+    user_dir().join("stats.jsonl")
 }
 
 /// Appends one event. Failures are logged, never raised: stats must not break dictation.

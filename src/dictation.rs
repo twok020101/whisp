@@ -18,10 +18,11 @@ use crate::live::{AutoStop, Session};
 use crate::overlay;
 use crate::focus::{self, Focus};
 use crate::myvoice::{self, Checked};
+use crate::samples::How;
 use crate::{dictionary, stats, status};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
-const TAP: Duration = Duration::from_millis(300);
+pub(crate) const TAP: Duration = Duration::from_millis(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -61,7 +62,7 @@ impl Gesture {
                 if std::mem::take(&mut self.swallow_release) {
                     return None;
                 }
-                let held = self.pressed_at.take().map(|t| now.duration_since(t)).unwrap_or_default();
+                let held = self.pressed_at.take().map(|t| now.saturating_duration_since(t)).unwrap_or_default();
                 if !self.recording {
                     return None;
                 }
@@ -88,6 +89,11 @@ impl Gesture {
         self.recording && self.hands_free
     }
 
+    /// How the recording now running is spoken. Ask before the event that ends it.
+    fn how(&self) -> How {
+        if self.hands_free() { How::Tapped } else { How::Held }
+    }
+
     /// A pause ended hands-free dictation.
     pub fn pause_ended(&mut self) -> Option<Action> {
         if !self.hands_free() {
@@ -101,13 +107,15 @@ impl Gesture {
 }
 
 enum Msg {
-    Key(KeyEvent),
+    /// A key, and when it moved: opening a headset's microphone keeps this thread for up to a
+    /// second and a half, and a tap must not count as a hold for that.
+    Key(KeyEvent, Instant),
     Pause(AutoStop),
 }
 
 pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys: Receiver<KeyEvent>) -> Result<()> {
     let mut gesture = Gesture::default();
-    let mut recorder: Option<(MicRecorder, Session)> = None;
+    let mut recorder: Option<(MicRecorder, Session, String)> = None; // and the microphone's name
     let sounds = cfg.dictation.sounds;
     crate::mac_words::get(&cfg); // found by the time of the first dictation
     // Key events and the end of a pause arrive on one channel, in order.
@@ -117,7 +125,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
         let key_tx = tx.clone();
         std::thread::spawn(move || {
             for k in keys {
-                if key_tx.send(Msg::Key(k)).is_err() {
+                if key_tx.send(Msg::Key(k, Instant::now())).is_err() {
                     break;
                 }
             }
@@ -132,13 +140,14 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     }
     let mut recording_id = 0u64;
     for msg in rx {
+        let how = gesture.how();
         let action = match msg {
-            Msg::Key(event) => gesture.on(event, Instant::now()),
+            Msg::Key(event, at) => gesture.on(event, at),
             // Only the pause of the recording still running counts.
             Msg::Pause(AutoStop(id)) if id == recording_id => gesture.pause_ended(),
             Msg::Pause(_) => None,
         };
-        if let Some((_, session)) = &recorder {
+        if let Some((_, session, _)) = &recorder {
             let free = gesture.hands_free();
             if session.hands_free.swap(free, Ordering::Relaxed) != free {
                 status::set_hands_free(free);
@@ -154,7 +163,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                     recording_id += 1;
                     let live_cfg = crate::config::live_or(&cfg);
                     let session = Session::start(&live_cfg, r.buffer.clone(), stt.clone(), recording_id, pause_tx.clone());
-                    recorder = Some((r, session));
+                    recorder = Some((r, session, crate::audio::input_name(None).unwrap_or_default()));
                     status::set_dictating(true);
                     if sounds {
                         platform::play_sound("Tink");
@@ -167,7 +176,12 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                         }
                     });
                 }
-                Err(e) => log::error!("microphone: {e:#}"),
+                Err(e) => {
+                    log::error!("microphone: {e:#}");
+                    // Not recording after all: the next press starts afresh.
+                    gesture = Gesture::default();
+                    overlay_result(&crate::config::live_or(&cfg), overlay::Phase::Failed, "Could not open the microphone");
+                }
             },
             Some(Action::Cancel) => {
                 recorder = None;
@@ -176,7 +190,7 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 overlay::hide();
             }
             Some(Action::Finish) => {
-                let Some((r, session)) = recorder.take() else { continue };
+                let Some((r, session, mic)) = recorder.take() else { continue };
                 let partial = session.partial();
                 drop(session);
                 status::set_dictating(false);
@@ -193,8 +207,12 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
                 let llm = llm.clone();
                 // Transcribe off the key thread so the next press is never missed.
                 std::thread::spawn(move || {
-                    if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio) {
+                    if let Err(e) = finish(&cfg, &stt, llm.as_ref(), &audio, &mic) {
                         log::error!("dictation: {e:#}");
+                    }
+                    // Afterwards, so it never holds up the words.
+                    if let Some(me) = myvoice::get().filter(|_| cfg.dictation.only_my_voice) {
+                        me.learn(&audio, how, &mic, chrono::Local::now().timestamp());
                     }
                 });
             }
@@ -213,15 +231,16 @@ fn overlay_result(cfg: &Config, phase: overlay::Phase, text: &str) {
 }
 
 /// Your voice from the recording: voices well below yours and noise left out, and, once whisp
-/// knows your voice, loud stretches that aren't you. The whole recording with `only_my_voice` off.
-pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
+/// is sure of your voice, loud stretches that aren't you. The whole recording with
+/// `only_my_voice` off.
+fn my_voice(cfg: &Config, audio: &[f32], mic: &str) -> Vec<f32> {
     if !cfg.dictation.only_my_voice {
         return audio.to_vec();
     }
     let keep = Focus::new(cfg.dictation.background_db).find(audio);
     let loud_s = focus::seconds(&keep);
     let checked = match myvoice::get() {
-        Some(me) if !keep.is_empty() => me.check(audio, keep),
+        Some(me) if !keep.is_empty() => me.check(audio, keep, mic),
         _ => Checked { keep, dropped_s: 0.0 },
     };
     let total_s = audio.len() as f32 / crate::audio::WHISPER_RATE as f32;
@@ -234,13 +253,13 @@ pub(crate) fn my_voice(cfg: &Config, audio: &[f32]) -> Vec<f32> {
     focus::join(audio, &checked.keep)
 }
 
-fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32]) -> Result<()> {
+fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32], mic: &str) -> Result<()> {
     let started = Instant::now();
     let dict = &dictionary::dictation_replacements(cfg);
     let words = dictionary::spoken_vocabulary(cfg);
     let opts = Options { language: &cfg.dictation.language, words: &words, i_use: true, vad: false };
     status::set_phase(status::Phase::Transcribing);
-    let heard = my_voice(cfg, audio);
+    let heard = my_voice(cfg, audio, mic);
     if heard.is_empty() {
         status::set_phase(status::Phase::Idle);
         overlay_result(cfg, overlay::Phase::Failed, "Only voices behind you: nothing pasted");
@@ -328,6 +347,18 @@ mod tests {
         assert_eq!(g.on(KeyEvent::Down, at(t, 9_000)), Some(Action::Finish));
         assert_eq!(g.on(KeyEvent::Up, at(t, 9_100)), None);
         assert_eq!(g.on(KeyEvent::Down, at(t, 12_000)), Some(Action::Start));
+    }
+
+    #[test]
+    fn a_held_key_vouches_for_the_voice_and_a_tap_only_for_the_opening() {
+        let t = Instant::now();
+        let mut g = Gesture::default();
+        g.on(KeyEvent::Down, t);
+        assert_eq!(g.how(), How::Held, "just before the release");
+        g.on(KeyEvent::Up, at(t, 2000));
+        g.on(KeyEvent::Down, at(t, 3000));
+        g.on(KeyEvent::Up, at(t, 3100));
+        assert_eq!(g.how(), How::Tapped, "just before the press or the pause that ends it");
     }
 
     #[test]

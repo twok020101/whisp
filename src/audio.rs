@@ -52,6 +52,12 @@ pub struct MicRecorder {
 }
 
 impl MicRecorder {
+    /// A microphone that hears what a test puts in, and tells it when it is closed.
+    #[cfg(test)]
+    pub fn of(buffer: SharedBuffer, closed: mpsc::Sender<()>) -> Self {
+        Self { buffer, stop: Some(closed), thread: None }
+    }
+
     pub fn start() -> Result<Self> {
         Self::start_named(None)
     }

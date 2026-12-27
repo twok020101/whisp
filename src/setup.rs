@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Config};
 use crate::profiles::{self, Profile, Profiles};
-use crate::voices::{self, Voice, Voices};
+use crate::voices::{self, write_whole, Voice, Voices};
 
 /// How often a running whisp looks at the folder.
 const EVERY: Duration = Duration::from_secs(15 * 60);
@@ -140,18 +140,6 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
     }
-}
-
-/// Writes beside the file and renames, so a sync client or another whisp never sees half of it.
-fn write_whole(path: &Path, text: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    let part = path.with_extension(format!("part{}", std::process::id()));
-    std::fs::write(&part, text).with_context(|| format!("writing {}", path.display()))?;
-    // A config file kept as a link (dotfiles) stays a link.
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    std::fs::rename(&part, &target).or_else(|_| std::fs::copy(&part, &target).map(|_| ()).inspect(|_| drop(std::fs::remove_file(&part)))).with_context(|| format!("writing {}", path.display()))
 }
 
 /// The setup on this Mac, as entries. The second part lists the kinds of entry whose file is not

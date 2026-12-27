@@ -366,6 +366,7 @@ impl Ui {
             Phase::Acting => ("Working…", NSColor::systemIndigoColor()),
             Phase::Speaking => ("whisp", NSColor::systemTealColor()),
             Phase::Asking => ("Yes or no?", NSColor::systemOrangeColor()),
+            Phase::Stopped => ("Stopped", NSColor::systemGrayColor()),
         };
         set_color(&self.dot, &color);
         self.title.setStringValue(&NSString::from_str(title));
@@ -383,6 +384,7 @@ impl Ui {
             self.info.setTextColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.65)));
         }
         let text = match s.phase {
+            Phase::Listening if !s.hint.is_empty() => s.hint.as_str(),
             _ if !s.text.trim().is_empty() => s.text.as_str(),
             Phase::Listening => "Speak now…",
             Phase::Meeting => "Captions appear here as people speak.",
@@ -391,7 +393,7 @@ impl Ui {
         // Captions are two lines already (the last line said, then what is being said now).
         let text = if s.phase == Phase::Meeting { text.to_owned() } else { crate::overlay::tail(text, 130) };
         self.text.setStringValue(&NSString::from_str(&text));
-        let text_color = if s.text.trim().is_empty() { NSColor::colorWithWhite_alpha(1.0, 0.45) } else { NSColor::whiteColor() };
+        let text_color = if s.text.trim().is_empty() && s.hint.is_empty() { NSColor::colorWithWhite_alpha(1.0, 0.45) } else { NSColor::whiteColor() };
         self.text.setTextColor(Some(&text_color));
 
         // The meter: newest on the right. While working (not listening) it breathes gently.

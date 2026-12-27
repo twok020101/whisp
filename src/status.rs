@@ -144,6 +144,11 @@ pub fn set_dictating(on: bool) {
     });
 }
 
+/// A dictation has the microphone: what is said now is typed.
+pub fn dictating() -> bool {
+    with(|s| s.dictating)
+}
+
 fn set_phase_in(s: &mut Status, phase: Phase) {
     if s.live.phase != phase {
         s.live.phase = phase;

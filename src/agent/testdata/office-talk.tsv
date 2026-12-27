@@ -1,0 +1,257 @@
+# What people near a desk say, written the way Whisper writes it. group<TAB>sentence
+# en   = ordinary English talk between colleagues; en-call = one side of a call; en-short = short replies
+# hing = Hinglish as Whisper writes it when it picks English; hing-short = short replies
+# hi   = the same when it picks Hindi (Hindi in Devanagari, English words in English); hi-short = short replies
+en	Did you send the report to the client yesterday?
+en	The build is failing again on staging.
+en	Let's take this offline after the stand-up.
+en	I'll be there in five minutes.
+en	Can you check the pull request I raised this morning?
+en	We need to push the release to Thursday.
+en	The client is asking for the invoice again.
+en	Have you had lunch yet?
+en	Are you coming for tea?
+en	Let's go for a coffee.
+en	My laptop is so slow today.
+en	The Wi-Fi is down on the third floor.
+en	Who has the HDMI cable?
+en	Can I borrow your charger for a minute?
+en	I think the meeting got moved to four thirty.
+en	He is on leave till Monday.
+en	She said she will share the document by evening.
+en	Please send me the link once you are done.
+en	I don't think that's going to work.
+en	That is exactly what I was saying in the morning.
+en	We should ask the design team before we change it.
+en	It was working fine on my machine.
+en	Just restart the server and try again.
+en	The numbers don't match with what finance sent us.
+en	Okay, so what's the plan for tomorrow?
+en	Yeah, I'll do it after lunch.
+en	Yeah, but the deadline is Friday.
+en	Okay, let me check and get back to you.
+en	So basically, the API is returning null.
+en	No, I haven't seen that email.
+en	No, he left around six yesterday.
+en	No problem, I'll take care of it.
+en	Actually, I was going to ask you the same thing.
+en	Actually, the other vendor quoted less.
+en	Wait, which branch are you on?
+en	Wait, let me share my screen.
+en	Sorry, I'm in the middle of something.
+en	What time is the all-hands?
+en	Which room are we in?
+en	Is the conference room free now?
+en	Did anyone order food?
+en	How was your weekend?
+en	The traffic was terrible near the flyover today.
+en	I'm working from home tomorrow.
+en	Can you open the window a little?
+en	Turn the AC down, it's freezing in here.
+en	Let me just finish this and then we can go.
+en	Don't merge it yet, I still have to add the tests.
+en	Please don't touch the production database.
+en	I'll call you back in ten minutes.
+en	We'll figure it out, don't worry.
+en	The demo went really well, by the way.
+en	They want a discount of fifteen percent.
+en	Is Rohan coming to the office today?
+en	Priya, did you get my message on Teams?
+en	Ask Vikram, he worked on that module.
+en	That new restaurant near the metro is quite good.
+en	Happy birthday! Where is the cake?
+en	Good morning, how are you?
+en	Good morning everyone.
+en	Close the door, please.
+en	Move a little, I need to plug this in.
+en	What did the doctor say?
+en	I have to pick up my daughter at five.
+en	You should definitely watch that movie.
+en	We won by six wickets, what a match.
+en	The appraisal cycle starts next month.
+en	Let's wait for him to join.
+en	Hold on, I'm getting another call.
+en	I'll send it to you right now.
+en	Go ahead, I'm listening.
+en	That's fine, we can do it next week.
+en	Submit it before six or it goes to the next cycle.
+en	Continue without me, I'll catch up.
+en	I'm done for today.
+en	We are almost done with the migration.
+en-call	Hello, can you hear me?
+en-call	Hello? Yeah, hi, tell me.
+en-call	Yes sir, I will do that by today.
+en-call	You are on mute.
+en-call	Can everyone see my screen?
+en-call	Next slide, please.
+en-call	Let's move on to the next item.
+en-call	Sorry, you were breaking up, can you repeat that?
+en-call	I'm outside a meeting room, one second.
+en-call	Thank you so much for joining, everyone.
+en-call	Yeah, yeah, I understand your concern.
+en-call	Sure, I'll send the minutes after this.
+en-call	Can I put you on hold for a minute?
+en-call	No, no, please go ahead.
+en-call	So who is going to own this item?
+en-call	We will wait for your confirmation on the mail.
+en-call	Okay, bye, talk to you later.
+en-short	Okay.
+en-short	Okay, thanks.
+en-short	Okay, thank you.
+en-short	Thanks.
+en-short	Thank you.
+en-short	Got it.
+en-short	Yeah.
+en-short	Yes.
+en-short	Yes, yes.
+en-short	No.
+en-short	No, no, no.
+en-short	Right.
+en-short	Right, right.
+en-short	Really?
+en-short	Seriously?
+en-short	Wow.
+en-short	Oh my God.
+en-short	Oh no.
+en-short	Nice.
+en-short	Great.
+en-short	Perfect.
+en-short	Sure.
+en-short	Sure, no problem.
+en-short	Of course.
+en-short	Exactly.
+en-short	Cool, cool.
+en-short	What?
+en-short	What happened?
+en-short	Hello?
+en-short	Hi.
+en-short	Hey, one second.
+en-short	One minute.
+en-short	Hold on.
+en-short	Wait.
+en-short	Wait, wait, wait.
+en-short	Stop it, yaar.
+en-short	Come on.
+en-short	Come here.
+en-short	Let's go.
+en-short	Leave it.
+en-short	Forget it.
+en-short	Never mind.
+en-short	It's okay.
+en-short	I don't know.
+en-short	Ha ha ha.
+en-short	Haha, that's funny.
+en-short	Bye.
+en-short	Okay, bye.
+en-short	See you tomorrow.
+en-short	Excuse me.
+en-short	Sorry, sorry.
+en-short	Done.
+en-short	Not yet.
+en-short	Enough.
+en-short	Mm-hmm.
+hing	Arre yaar, chai peene chalein?
+hing	Kal ka meeting cancel ho gaya.
+hing	Usne abhi tak mail ka reply nahi kiya.
+hing	Mujhe lagta hai ye kaam nahi karega.
+hing	Bhai, ye build phir se fail ho gaya.
+hing	Tumne report bhej di kya?
+hing	Haan, main kar deta hoon.
+hing	Haan haan, bol na.
+hing	Nahi yaar, aaj nahi ho payega.
+hing	Nahi, wo kal aayega.
+hing	Acha suno, client ka call aaya tha.
+hing	Acha theek hai, main dekhta hoon.
+hing	Ek minute, main check karke batata hoon.
+hing	Lunch ke liye kahan ja rahe ho?
+hing	Boss ne bola hai aaj hi chahiye.
+hing	Sir, aap free ho kya?
+hing	Isko production mein mat dalna abhi.
+hing	Server restart karna padega.
+hing	Ye wala branch merge mat karo.
+hing	Kitne baje nikalna hai?
+hing	Traffic bahut zyada tha aaj.
+hing	Bas ho gaya, do minute aur.
+hing	Ruko, main bhi aa raha hoon.
+hing	Rehne do, main khud kar lunga.
+hing	Wo file mujhe WhatsApp pe bhejo.
+hing	Thoda AC kam karo na.
+hing	Kya baat hai, party kab de rahe ho?
+hing	Match dekha kal raat ko?
+hing	Usko bolo ki kal tak deploy kar de.
+hing	Ticket raise kar diya hai maine.
+hing	Yaar, ye laptop hang ho gaya phir se.
+hing	Mera password expire ho gaya hai.
+hing	Chalo, meeting ka time ho gaya.
+hing	Koi baat nahi, baad mein dekh lenge.
+hing	Priya aaj office aayi hai kya?
+hing-short	Haan.
+hing-short	Haan ji.
+hing-short	Haan bhai, bol.
+hing-short	Nahi.
+hing-short	Nahi nahi.
+hing-short	Acha.
+hing-short	Acha acha.
+hing-short	Theek hai.
+hing-short	Theek hai, chalo.
+hing-short	Chalo.
+hing-short	Bas.
+hing-short	Bas bas.
+hing-short	Ruko.
+hing-short	Ek minute.
+hing-short	Kya hua?
+hing-short	Kya?
+hing-short	Sahi hai.
+hing-short	Arre!
+hing-short	Suno.
+hing-short	Ho gaya.
+hi	अरे यार, चाय पीने चलें?
+hi	कल का meeting cancel हो गया।
+hi	उसने अभी तक mail का reply नहीं किया।
+hi	मुझे लगता है ये काम नहीं करेगा।
+hi	भाई, ये build फिर से fail हो गया।
+hi	तुमने report भेज दी क्या?
+hi	हाँ, मैं कर देता हूँ।
+hi	नहीं यार, आज नहीं हो पाएगा।
+hi	नहीं, वो कल आएगा।
+hi	अच्छा सुनो, client का call आया था।
+hi	अच्छा ठीक है, मैं देखता हूँ।
+hi	एक minute, मैं check करके बताता हूँ।
+hi	Lunch के लिए कहाँ जा रहे हो?
+hi	Boss ने बोला है आज ही चाहिए।
+hi	इसको production में मत डालना अभी।
+hi	Server restart करना पड़ेगा।
+hi	कितने बजे निकलना है?
+hi	Traffic बहुत ज़्यादा था आज।
+hi	बस हो गया, दो minute और।
+hi	रुको, मैं भी आ रहा हूँ।
+hi	रहने दो, मैं खुद कर लूँगा।
+hi	वो file मुझे WhatsApp पे भेजो।
+hi	थोड़ा AC कम करो ना।
+hi	Match देखा कल रात को?
+hi	उसको बोलो कि कल तक deploy कर दे।
+hi	Ticket raise कर दिया है मैंने।
+hi	मेरा password expire हो गया है।
+hi	चलो, meeting का time हो गया।
+hi	कोई बात नहीं, बाद में देख लेंगे।
+hi	Priya आज office आई है क्या?
+hi-short	हाँ।
+hi-short	हाँ जी।
+hi-short	हाँ हाँ।
+hi-short	नहीं।
+hi-short	नहीं नहीं।
+hi-short	अच्छा।
+hi-short	अच्छा अच्छा।
+hi-short	ठीक है।
+hi-short	हाँ, ठीक है।
+hi-short	चलो।
+hi-short	बस।
+hi-short	रुको।
+hi-short	एक minute।
+hi-short	क्या हुआ?
+hi-short	क्या?
+hi-short	सही है।
+hi-short	सुनो।
+hi-short	हो गया।
+hi-short	अरे वाह।
+hi-short	ओके।

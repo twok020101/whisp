@@ -65,9 +65,11 @@ jobs:
             *) v="${WANT#v}" ;;
           esac
           [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::\"$WANT\" is not patch, minor, major or X.Y.Z"; exit 1; }
-          # New copies of whisp download this first, so it has to be there.
-          model="$(sed -n 's/^const SPEECH_MODEL_URL: &str = "\(.*\)";/\1/p' src/models.rs)"
-          curl -fsSIL --retry 3 -o /dev/null "$model" || { echo "::error::$model is not published yet: run the \"Speech model\" workflow with publish on"; exit 1; }
+          # whisp downloads these two by itself, so they have to be there.
+          for name in SPEECH_MODEL HINDI_MODEL; do
+            model="$(sed -n "s/^const ${name}_URL: &str = \"\(.*\)\";/\1/p" src/models.rs)"
+            curl -fsSIL --retry 3 -o /dev/null "$model" || { echo "::error::$name ($model) is not published yet: run the \"Speech model\" workflow with publish on"; exit 1; }
+          done
           if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then
             echo "::error::v$v already exists"; exit 1
           fi
@@ -96,9 +98,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      # whisper.cpp is built for the processor it is built on, and the runners are not all the
-      # same: a build kept from one stopped the tests on another with "illegal instruction".
-      - id: cpu
+      # whisper.cpp is compiled for the very processor it is built on, and the runners differ: one
+      # that gets another's build from the cache stops at an unknown instruction.
+      - name: Which processor
+        id: cpu
         run: echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
         with:
