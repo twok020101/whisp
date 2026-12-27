@@ -3512,8 +3512,11 @@ mod tests {
         pub fn answers(&mut self, text: &'static str) {
             self.order(Order::Say(text));
             self.order(Order::Finish);
+            // The last sentence is handed over after the model has finished. A test that silenced the
+            // voice before that waited for a sentence that is held and never ends.
+            let last = text.rsplit(' ').next().unwrap();
             let started = Instant::now();
-            while self.s.core.tools.meanwhile.is_open() || !self.s.speaker.speaking() || self.left().is_empty() {
+            while self.s.core.tools.meanwhile.is_open() || !self.s.speaker.speaking() || !self.left().ends_with(last) {
                 assert!(started.elapsed() < SOON);
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -3769,17 +3772,8 @@ mod tests {
         /// It answered, and the ear is open for a moment. `asked`: with a question.
         fn after(name: &str, asked: bool) -> Self {
             let mut d = Self::new(name, "what is on today?");
-            d.order(Order::Say(if asked { "Two match. March or April?" } else { "One meeting, at five." }));
-            d.order(Order::Finish);
+            d.answers(if asked { "Two match. March or April?" } else { "One meeting, at five." });
             // The voice is held in these tests: it was said, as far as they go.
-            let started = Instant::now();
-            while !d.s.speaker.speaking() {
-                assert!(started.elapsed() < SOON);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            while d.s.core.tools.meanwhile.is_open() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             d.s.speaker.stop();
             assert!(d.ends(), "it listens for a reply");
             d.s.working = None;
