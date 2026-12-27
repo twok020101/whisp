@@ -3979,8 +3979,9 @@ mod tests {
             let owner = if kind.asks() { None } else { around.owner(false) };
             let sound = said(who);
             let (mut listen, over, ..) = hears(Begin { owner, ..begin(opened) }, "Open Chrome.", &sound, 0.0, true);
-            assert_eq!(over, Step::Done);
-            let (words, _) = listen.end(&sound, Ended::Itself);
+            // A reply in another voice is none, so it goes on waiting for one.
+            assert_eq!(over, if kind == Kind::FollowUp && who == ANA { Step::Nothing } else { Step::Done });
+            let (words, _) = listen.end(&sound, if over == Step::Done { Ended::Itself } else { Ended::Sent });
             (hearing.whose(&words), listen.owner(), words)
         };
         let (whose, owner, words) = of(Kind::Key, Opened::Key, OWNER);

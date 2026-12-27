@@ -103,7 +103,7 @@ impl Around {
     }
 
     pub fn owner(&self, called: bool) -> Option<Owner> {
-        Some(self.theirs(called).owner).filter(|o| !o.them.is_empty())
+        Some(self.theirs(called).owner).filter(|o| !o.them.is_empty() || o.level.is_some())
     }
 
     /// Whoever called it with the words that have just been read.
@@ -467,7 +467,7 @@ mod tests {
     #[test]
     fn a_likely_owner_from_far_away_is_unsure() {
         let voice = vec![1.0, 0.0];
-        let known = Known { owner: Owner { them: vec![Print { voice: voice.clone(), speech_s: 1.5 }], room: vec![] }, level: Some(0.04), by: None };
+        let known = Known { owner: Owner { them: vec![Print { voice: voice.clone(), speech_s: 1.5 }], room: vec![], level: None }, level: Some(0.04), by: None };
         let near = talk(1.0, 0.08, 120.0);
         let far: Vec<f32> = near.iter().map(|x| x * 0.1).collect();
         let look = |voice: Option<&[f32]>, sound: &[f32]| known.compare(voice, sound).map(|l| (l.is, l.near));
@@ -481,7 +481,7 @@ mod tests {
     #[test]
     fn the_owner_changes_only_when_a_request_is_taken_up() {
         let around = Around::default();
-        let print = |x: f32| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by: None });
+        let print = |x: f32| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![], level: None }, level: None, by: None });
         let owner = || around.whose().owner.them[0].voice[0];
         around.taken_up(print(1.0));
         // A false "hey wisp" from across the room, which came to nothing.
@@ -502,7 +502,7 @@ mod tests {
         static LEARNT: Mutex<Vec<(f32, String)>> = Mutex::new(Vec::new());
         let mut around = Around::default();
         around.learn = |print, _, mic| LEARNT.lock().unwrap().push((print.voice[0], mic.to_owned()));
-        let asker = |x: f32, by| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![] }, level: None, by });
+        let asker = |x: f32, by| Some(Known { owner: Owner { them: vec![Print { voice: vec![x], speech_s: 1.0 }], room: vec![], level: None }, level: None, by });
         // Without a sample of its own (a yes, a tap in the middle) it teaches nothing.
         around.taken_up(asker(1.0, None));
         around.taken_up(asker(2.0, Some((samples::How::Called, "desk".to_owned()))));

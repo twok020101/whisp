@@ -45,6 +45,9 @@ const MOMENT: usize = RATE / 10;
 const LEVEL_PER_DB: f32 = 0.3;
 const LEVEL_EVEN_DB: f32 = -5.0;
 const LEVEL_MOST: f32 = 2.0;
+/// So much louder than the owner is known to be says nothing any more, and more than that is
+/// somebody closer: nobody goes from a whisper to full voice.
+const LEVEL_LOUDER_DB: f32 = 14.0;
 /// Where the level says nothing when no voice was ever looked at (no model on this Mac): with
 /// nothing else to go by, soft words would be lost.
 const LEVEL_EVEN_ALONE_DB: f32 = -7.0;
@@ -194,6 +197,12 @@ pub struct Floor {
     speaking: Vec<f32>,
     looks: Vec<Look>,
     own_level: f32,
+    /// Moments that level was measured on. None: it is a guess.
+    own_heard: usize,
+    /// The owner's level in the request before this one.
+    was_level: Option<f32>,
+    /// For how many moments nobody had said a word when it began.
+    silent: usize,
     owner: Owner,
     reading: Option<Reading>,
     belief: Belief,
@@ -207,13 +216,15 @@ impl Floor {
         let before = levels(start.before, 0);
         let wake = levels(start.wake, 0);
         let room = Room::of(&before);
-        let (mut sample, mut taught, mut voices) = (None, start.prints.to_vec(), vec![]);
+        let silent = before.iter().rev().take_while(|&&l| l < room.quiet + 6.0).count();
+        let (mut sample, mut taught, mut voices, mut was_level) = (None, start.prints.to_vec(), vec![], None);
         if let Some(owner) = start.owner {
             // The room before a follow-up holds the owner's own request, so no voices are taken from it.
             let mut them = owner.them.into_iter();
             sample = them.next();
             taught.extend(them);
             voices = owner.room;
+            was_level = owner.level;
         } else {
             const WINDOW: usize = 15;
             for at in (0..(before.len() + 1).saturating_sub(WINDOW)).step_by(WINDOW) {
@@ -235,10 +246,10 @@ impl Floor {
         }
         let (opened, belief) = (start.opened, [1.0, 0.0, 0.0, 0.0]);
         let (sound, levels, rises, signs, speaking, looks) = (vec![], vec![], vec![], vec![], vec![], vec![]);
-        let (own_level, owner, reading, sure, usual_wait_s) = (0.0, Owner::default(), None, 0, USUAL_WAIT_S);
+        let (own_level, own_heard, owner, reading, sure, usual_wait_s) = (0.0, 0, Owner::default(), None, 0, USUAL_WAIT_S);
         let mut floor = Self {
-            opened, room, wake, sample, taught, voices, learnt: usize::MAX, sound, levels, rises, signs, speaking, looks, own_level, owner, reading, belief,
-            sure, usual_wait_s,
+            opened, room, wake, sample, taught, voices, learnt: usize::MAX, sound, levels, rises, signs, speaking, looks, own_level, own_heard, was_level, silent,
+            owner, reading, belief, sure, usual_wait_s,
         };
         floor.know();
         floor.weigh();
@@ -426,7 +437,7 @@ impl Floor {
             let theirs = like(if joined[k] { &self.voices } else { &others }).unwrap_or(0.0).max(STRANGER);
             self.looks[k].contrast = (mine.min(1.5) - theirs).clamp(-1.0, 1.0);
         }
-        self.owner = Owner { them: own.print().into_iter().chain(self.taught.iter().cloned()).collect(), room: others };
+        self.owner = Owner { them: own.print().into_iter().chain(self.taught.iter().cloned()).collect(), room: others, level: self.owner.level };
     }
 
     /// How surely this look is the owner's: what is believed of its louder moments, which carry the voice.
@@ -442,12 +453,14 @@ impl Floor {
     /// What the signs say of each moment.
     fn weigh(&mut self) {
         let n = self.levels.len();
-        self.own_level = self.level_of_owner();
+        (self.own_level, self.own_heard) = self.level_of_owner();
+        self.owner.level = if self.own_heard > 0 { Some(self.own_level) } else { self.was_level };
         let top = |r: Range<usize>| self.levels[r].iter().copied().fold(self.room.quiet + 3.0, f32::max);
         self.rises = (0..n).map(|i| if i == 0 { 0.0 } else { top(i..(i + 2).min(n)) - top(i.saturating_sub(3)..i) }).collect();
 
         // Speech is quiet in 13 moments of 100. The quieter the room, the less a quiet one says that
         // the owner paused; the closer they are to the room's noise, the less it says at all.
+        const KNOWN: usize = 8;
         let clear = ((self.own_level - self.room.quiet) / 30.0).clamp(0.3, 1.0);
         let quiet = (0.5 * (0.13 / (1.0 - self.room.busy)).ln()).clamp(-1.0, -0.4) * clear;
         let heard = self.owner.them.first().map(|p| p.speech_s);
@@ -463,7 +476,11 @@ impl Floor {
                 if self.is_quiet(i) {
                     return quiet;
                 }
-                let level = LEVEL_PER_DB * (self.loudest_near(i) - self.own_level - even);
+                let louder = self.loudest_near(i) - self.own_level;
+                let mut level = LEVEL_PER_DB * (louder - even);
+                if self.own_heard >= KNOWN {
+                    level = level.min(LEVEL_PER_DB * (LEVEL_LOUDER_DB - louder));
+                }
                 let (said, looks) = looked[i];
                 let voice = if looks == 0.0 { 0.0 } else { per_point * (said / looks - VOICE_EVEN) };
                 NEWS * (level.clamp(-LEVEL_MOST, LEVEL_MOST) + voice.clamp(-VOICE_MOST, VOICE_MOST))
@@ -471,16 +488,31 @@ impl Floor {
             .collect();
     }
 
-    /// The level of the owner's louder syllables, from the wake phrase and all that is surely theirs since.
-    fn level_of_owner(&self) -> f32 {
+    /// The level of the owner's louder syllables, from the wake phrase and all that is surely theirs
+    /// since, and on how many moments that was measured.
+    fn level_of_owner(&self) -> (f32, usize) {
         let surely = self.levels.iter().zip(&self.speaking).filter(|(_, s)| **s >= 0.8).map(|(l, _)| *l);
         let own: Vec<f32> = self.wake.iter().copied().chain(surely).filter(|&l| l > self.room.quiet + 6.0).collect();
         // Before a word of theirs: closer than anyone in the room, or a whisper over its noise.
         // Worth half a second of speech.
-        let guess = (self.room.loud + 4.0).max(self.room.quiet + 12.0);
+        let closest = (self.room.loud + 4.0).max(self.room.quiet + 12.0);
+        let guess = self.was_level.or_else(|| self.alone().map(|l| l.min(closest))).unwrap_or(closest);
         let guesses = if self.wake.is_empty() || own.is_empty() { 5.0 } else { 0.0 };
         let measured = if own.is_empty() { 0.0 } else { focus::percentile(&own, 0.85) };
-        (guess * guesses + measured * own.len() as f32) / (guesses + own.len() as f32)
+        ((guess * guesses + measured * own.len() as f32) / (guesses + own.len() as f32), own.len())
+    }
+
+    /// The level of the voice that broke the silence after a key press. However loud others were
+    /// before, that is the one who pressed it.
+    fn alone(&self) -> Option<f32> {
+        const SILENCE: usize = 5;
+        let is_sound = |l: f32| l > self.room.quiet + 6.0;
+        let first = self.levels.iter().position(|&l| is_sound(l))?;
+        let silent = self.silent + first;
+        (self.opened == Opened::Key && silent >= SILENCE).then(|| {
+            let heard: Vec<f32> = self.levels.iter().copied().filter(|&l| is_sound(l)).collect();
+            focus::percentile(&heard, 0.85)
+        })
     }
 
     /// The loudest moment within 300 ms, on this side of any seam: speech is loud a few times a
@@ -559,7 +591,7 @@ impl Floor {
         let begins = curve(RISE, self.rises[i]).min(most).exp();
         let ends = curve(FALL, -self.rises[i]).exp();
         // A follow-up may never come; a wake phrase or a key press is followed by a request.
-        let start = if self.opened == Opened::FollowUp { 0.05 } else { 0.07 };
+        let start = if self.opened == Opened::FollowUp { 0.02 } else { 0.07 };
         let goes_on = 1.0 - PAUSES - STOPS;
         // What rings on from the wake phrase is not a request yet.
         let (back, pauses, stops) =
@@ -955,6 +987,75 @@ mod tests {
         };
         assert_eq!(follow(OWNER, -30.0), Some(Now::Done));
         assert_eq!(follow(ANA, -42.0), Some(Now::Nobody));
+    }
+
+    /// Presses the key in this room.
+    fn pressed(before: &[f32]) -> Start<'_> {
+        Start { opened: Opened::Key, before, wake: &[], prints: &[], owner: None }
+    }
+
+    #[test]
+    fn a_key_press_once_a_louder_voice_has_stopped_hears_the_one_who_pressed() {
+        // A video, or somebody leaning over; then it is quiet, and the owner is 8 to 14 dB softer.
+        let (mut before, sound) = (room(10.0), room(9.0));
+        talk(&mut before, ANA, -18.0, 1.0, 8.6);
+        for model in [model, no_model as fn(&[f32]) -> _] {
+            for db in [-20.0, -26.0, -32.0] {
+                let mut sound = sound.clone();
+                talk(&mut sound, OWNER, db, 0.8, 2.8);
+                let p = play(pressed(&before), &sound, |_| "what is on my calendar tomorrow", model);
+                assert!(done_at(&p) < 4.7, "{db} dB: {:?}", p.ended);
+                assert!(kept(&p, 0.8, 2.8) > 1.7, "{db} dB: {:?}", p.floor.yours());
+            }
+        }
+    }
+
+    #[test]
+    fn a_whisper_after_a_key_press_is_heard_once_the_talk_beside_it_has_stopped() {
+        let (mut before, mut sound) = (room(10.0), room(9.0));
+        talk(&mut before, ANA, -36.0, 1.0, 8.0);
+        talk(&mut sound, OWNER, -54.0, 0.8, 2.8);
+        for model in [model, no_model as fn(&[f32]) -> _] {
+            let p = play(pressed(&before), &sound, |_| "remind me to call the bank", model);
+            assert!(done_at(&p) < 4.7, "{:?}", p.ended);
+            assert!(kept(&p, 0.8, 2.8) > 1.7, "{:?}", p.floor.yours());
+        }
+    }
+
+    #[test]
+    fn a_louder_colleague_after_a_whispered_request_neither_joins_it_nor_keeps_it_open() {
+        let (before, mut sound) = (room(10.0), room(14.0));
+        talk(&mut sound, OWNER, -54.0, 0.8, 2.8);
+        talk(&mut sound, ANA, -34.0, 3.2, 14.0);
+        for model in [model, no_model as fn(&[f32]) -> _] {
+            let p = play(pressed(&before), &sound, |_| "remind me to call the bank", model);
+            assert!(done_at(&p) < 5.3, "{:?}", p.ended);
+            assert!(kept(&p, 0.8, 2.8) > 1.7 && kept(&p, 3.4, 14.0) < 0.3, "{:?}", p.floor.yours());
+        }
+    }
+
+    #[test]
+    fn a_colleague_further_off_doesnt_use_up_the_time_for_a_follow_up() {
+        for model in [model, no_model as fn(&[f32]) -> _] {
+            // Asked in a room where nobody had said a word.
+            let (before, mut wake, mut asked) = (room(10.0), room(0.7), room(6.0));
+            talk(&mut wake, OWNER, -30.0, 0.0, 0.7);
+            talk(&mut asked, OWNER, -30.0, 0.3, 2.5);
+            let owner = play(woken(&before, &wake), &asked, |_| "what is on my calendar tomorrow", model).floor.owner().clone();
+            let follow = |reply: bool| {
+                let mut sound = room(9.0);
+                talk(&mut sound, ANA, -42.0, 0.8, 2.6);
+                if reply {
+                    talk(&mut sound, OWNER, -30.0, 4.0, 5.5);
+                }
+                let start = Start { opened: Opened::FollowUp, before: &before, wake: &[], prints: &[], owner: Some(owner.clone()) };
+                play(start, &sound, |_| "and what about Friday", model)
+            };
+            assert_eq!(follow(false).ended.map(|e| e.1), Some(Now::Nobody));
+            let p = follow(true);
+            assert!((5.8..7.5).contains(&done_at(&p)), "{:?}", p.ended);
+            assert!(kept(&p, 4.0, 5.5) > 1.3 && kept(&p, 0.0, 3.0) == 0.0, "{:?}", p.floor.yours());
+        }
     }
 
     #[test]

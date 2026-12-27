@@ -13,11 +13,12 @@ use std::time::Duration;
 use super::after::{After, Then};
 use super::floor::{Floor, Now, Opened, Start};
 use super::overhear::VoiceModel;
-use super::owner::{Owner, Print};
+use super::owner::{Is, Owner, Print};
 use super::turn;
 use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::focus;
 use crate::voice::player::Resampler;
+use crate::voices::normalized;
 
 const RATE: usize = WHISPER_RATE as usize;
 /// What the floor takes at a time.
@@ -212,7 +213,7 @@ impl Listen {
         let heard_s = self.sound.len() as f32 / RATE as f32;
         match floor.now() {
             Now::Read => self.start_reading(self.yours()),
-            Now::Done if self.only_a_noise(heard_s) => {}
+            Now::Done if self.only_a_noise(heard_s) || self.somebody_else() => {}
             Now::Done => return Step::Done,
             // They have paused, and what counts as theirs is no longer what was read (somebody else's last syllable
             // has gone from it): it is read again now, not once they have finished.
@@ -253,12 +254,40 @@ impl Listen {
             return false;
         };
         self.last = (!self.begin.lead.is_empty()).then(|| (vec![], text));
-        self.anew = of.last().map_or(self.sound.len(), |r| r.end.min(self.sound.len()));
+        self.start_anew(&of);
+        true
+    }
+
+    /// Whisp waits for a reply to its answer, and somebody else said something to somebody else. That
+    /// is no reply, and doesn't use up the time for one.
+    fn somebody_else(&mut self) -> bool {
+        // As much of the asker, and of this voice, as it takes to tell them apart. Who has only said
+        // the name isn't known so well.
+        const KNOWN_S: f32 = 1.5;
+        const HEARD_S: f32 = 1.0;
+        let of = self.yours();
+        let known = |o: &&mut Owner| o.them.first().is_some_and(|p| p.speech_s >= KNOWN_S);
+        let Some(owner) = self.begin.owner.as_mut().filter(known).filter(|_| self.begin.opened == Opened::FollowUp) else { return false };
+        let sound = focus::join(&self.sound, &of);
+        let speech_s = sound.len() as f32 / RATE as f32;
+        let Some(voice) = Some(speech_s).filter(|s| *s >= HEARD_S).and_then(|_| (self.begin.voice)(&sound)) else { return false };
+        if owner.is(&voice, speech_s) != Is::Another {
+            return false;
+        }
+        // From now on whisp knows them.
+        owner.room.push(Print { voice: normalized(&voice), speech_s });
+        (self.pass, self.last) = (None, None);
+        self.start_anew(&of);
+        true
+    }
+
+    /// Goes on listening as if the recording had begun after these stretches.
+    fn start_anew(&mut self, after: &[Range<usize>]) {
+        self.anew = after.last().map_or(self.sound.len(), |r| r.end.min(self.sound.len()));
         self.floor = None;
         for piece in self.sound.split_off(self.anew).chunks(PIECE) {
             self.hear(piece);
         }
-        true
     }
 
     /// The stretches of `sound` with their words.
@@ -554,6 +583,24 @@ pub(super) mod tests {
         let (_, over, heard_s, _) = hears(Begin { patience_s: Some(3.0), ..begin(Opened::FollowUp) }, "", &sound, 0.0, true);
         assert_eq!(over, Step::Nobody);
         assert!((3.0..3.3).contains(&heard_s), "{heard_s}");
+    }
+
+    #[test]
+    fn a_colleagues_sentence_after_an_answer_is_no_reply_and_leaves_the_time_for_one() {
+        let owner = || Some(Owner { them: vec![Print { voice: vec![1.0, 0.0], speech_s: 3.0 }], room: vec![], level: Some(-20.0) });
+        let waits = |sound: &[f32]| hears(Begin { patience_s: Some(8.0), owner: owner(), ..begin(Opened::FollowUp) }, "And what about Friday?", sound, 0.0, true);
+        // As loud and as close as the one who asked.
+        let mut sound = room(12.0);
+        talk(&mut sound, ANA, -20.0, 0.8, 2.6);
+        let (_, over, heard_s, _) = waits(&sound);
+        assert_eq!(over, Step::Nobody);
+        assert!((8.0..8.3).contains(&heard_s), "{heard_s}");
+        talk(&mut sound, OWNER, -20.0, 5.0, 6.5);
+        let (mut listen, over, heard_s, _) = waits(&sound);
+        assert_eq!(over, Step::Done);
+        assert!((6.9..8.4).contains(&heard_s), "{heard_s}");
+        let (words, text) = listen.end(&sound, Ended::Itself);
+        assert!((1.4..2.2).contains(&(words.len() as f32 / RATE as f32)) && text.is_some(), "{} {text:?}", words.len());
     }
 
     #[test]

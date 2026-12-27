@@ -53,6 +53,8 @@ pub struct Owner {
     pub them: Vec<Print>,
     /// Other voices heard before the request began.
     pub room: Vec<Print>,
+    /// How loud the owner was, in dB, if that was measured.
+    pub level: Option<f32>,
 }
 
 impl Owner {
@@ -96,7 +98,7 @@ mod tests {
 
     #[test]
     fn someone_heard_before_the_request_is_not_its_owner() {
-        let owner = Owner { them: vec![print(0.0, 1.5)], room: vec![print(80.0, 5.0)] };
+        let owner = Owner { them: vec![print(0.0, 1.5)], room: vec![print(80.0, 5.0)], level: None };
         assert_eq!(owner.is(&at(10.0), 1.5), Is::Them);
         assert_eq!(owner.is(&at(80.0), 1.5), Is::Another);
         // Something like both is nobody's for sure.

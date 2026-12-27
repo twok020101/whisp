@@ -146,7 +146,7 @@ fn talking_over_whisp() {
         for me in names.iter().filter(|n| *n != far_name) {
             // What whisp knows of them: the first second and a half of a request.
             let asked = &voice(me, 0.03)[..24_000];
-            let owner = Owner { them: vec![Print { voice: emb.embed(asked, 1.0).unwrap(), speech_s: 1.5 }], room: vec![] };
+            let owner = Owner { them: vec![Print { voice: emb.embed(asked, 1.0).unwrap(), speech_s: 1.5 }], room: vec![], level: None };
             let mut who = |w: &[f32]| {
                 let (e, s) = (emb.embed(w, 0.3)?, w.len() as f32 / 16_000.0);
                 Some(Look { is: owner.is(&e, s), like: owner.compare(&e, s).0?, near: true })

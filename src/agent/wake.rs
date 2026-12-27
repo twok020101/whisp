@@ -388,7 +388,7 @@ const VOICED_FRAMES: usize = 6;
 /// The likeness of a voice heard for `secs` to the user's prints, when it is clearly not theirs.
 fn not_theirs(voice: &[f32], secs: f32, prints: Vec<Vec<f32>>) -> Option<f32> {
     // Learnt over many recordings: as good as half a minute of speech.
-    let owner = Owner { them: prints.into_iter().map(|voice| Print { voice, speech_s: 30.0 }).collect(), room: Vec::new() };
+    let owner = Owner { them: prints.into_iter().map(|voice| Print { voice, speech_s: 30.0 }).collect(), room: Vec::new(), level: None };
     (owner.is(voice, secs) == Is::Another).then(|| owner.compare(voice, secs).0.unwrap_or(0.0))
 }
 
