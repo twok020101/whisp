@@ -3452,8 +3452,9 @@ mod tests {
                         out(text);
                         said.push_str(text);
                     }
-                    Ok(Order::Finish) => break,
-                    Err(_) => {}
+                    // The test is over: without this it asked again, without a pause, for half a minute.
+                    Ok(Order::Finish) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
                 }
             }
             Ok(said)
