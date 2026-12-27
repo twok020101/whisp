@@ -141,11 +141,17 @@ pub(super) struct GoingOn {
     _ear: MeterStop,
 }
 
+/// The name, and words over whisp's voice, are heard on `wake_mic`. Everything else comes from the microphone
+/// the Mac is set to, also when the key took over a recording that whisp had opened (`Source::since`).
+fn on_the_default_mic(kind: Kind, source: &Source) -> bool {
+    kind != Kind::CutIn && !matches!(source, Source::Wake(_))
+}
+
 impl Session {
     /// Whether the microphone stays open after a recording that ended by itself.
-    pub(super) fn may_go_on(&self, source: &Source) -> bool {
+    pub(super) fn may_go_on(&self, kind: Kind, source: &Source) -> bool {
         // An open microphone keeps a Bluetooth headset at call quality, and it would switch back in the middle of the answer.
-        let headset = || matches!(source, Source::Mic(_)) && audio::input_name(None).is_some_and(|name| audio::is_headset(&name));
+        let headset = || on_the_default_mic(kind, source) && audio::input_name(None).is_some_and(|name| audio::is_headset(&name));
         self.call == Call::None && (self.around.hears_voices)() && !headset()
     }
 
@@ -327,6 +333,16 @@ pub(super) mod tests {
         let mut ears = EARS.lock().unwrap();
         let at = ears.iter().rposition(|(of, _)| *of == Arc::as_ptr(stt) as usize)?;
         Some(ears.remove(at).1)
+    }
+
+    #[test]
+    fn a_reply_that_the_key_took_over_is_still_on_the_headset() {
+        let (closed, _open) = mpsc::channel();
+        let mic = || Source::Mic(MicRecorder::of(SharedBuffer::new(audio::WHISPER_RATE), closed.clone()));
+        let taken_over = || mic().since(Instant::now());
+        assert!(on_the_default_mic(Kind::Key, &mic()) && on_the_default_mic(Kind::Key, &taken_over()));
+        assert!(!on_the_default_mic(Kind::CutIn, &taken_over()), "over its voice it listens on `wake_mic`");
+        assert!(!on_the_default_mic(Kind::Wake, &Source::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE)))));
     }
 
     #[test]

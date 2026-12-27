@@ -60,6 +60,10 @@ impl Office {
         let mut around = Around::default();
         around.voice = if voice { model } else { |_| None };
         around.hears_voices = if voice { || true } else { || false };
+        Self::of(name, around)
+    }
+
+    fn of(name: &str, around: Around) -> Self {
         let mut d = Desk::idle(name, around);
         let mut cfg = (*d.s.cfg).clone();
         cfg.agent.screen_names = false;
@@ -1181,4 +1185,87 @@ fn after_wait_a_colleague_who_talks_on_holds_the_task_for_half_a_minute_at_most(
     o.takes(words);
     assert!(o.goes_on(id) && o.d.s.pausing.is_none() && !o.d.s.speaker.held(Hold::Waiting) && !o.d.s.speaker.held(Hold::Listening));
     o.d.s.on_escape();
+}
+
+#[test]
+fn a_request_without_the_name_teaches_nothing_of_the_users_voice() {
+    static LEARNT: AtomicU64 = AtomicU64::new(0);
+    let mut around = Around::default();
+    (around.voice, around.hears_voices) = (model, || true);
+    around.learn = |_, _, _| {
+        LEARNT.fetch_add(1, Ordering::Relaxed);
+    };
+    let mut o = Office::of("teaches", around);
+    let learnt = |many: u64| {
+        let since = Instant::now();
+        while LEARNT.load(Ordering::Relaxed) < many && since.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        LEARNT.load(Ordering::Relaxed)
+    };
+    // It sounded like the name, and was a colleague's sentence: whisp may act on it, but that voice isn't the user's.
+    o.asks(Kind::Wake, ANA, "Open the budget sheet and tell me the total.");
+    assert!(o.d.told().contains("budget sheet"));
+    o.d.s.on_escape();
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, open the budget sheet.");
+    assert!(o.d.told().contains("budget sheet"));
+    assert_eq!(learnt(1), 1, "only from the one with the name");
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(learnt(1), 1);
+    o.d.s.on_escape();
+}
+
+#[test]
+fn with_follow_ups_off_the_bare_name_still_waits_for_the_request() {
+    let mut o = Office::new("no-follow-ups", true);
+    let mut cfg = (*o.d.s.cfg).clone();
+    cfg.agent.follow_up_seconds = 0.0;
+    o.d.s.cfg = Arc::new(cfg);
+    o.line(OWNER, "Open the budget sheet.");
+    let mut sound = room(6.0);
+    talk(&mut sound, OWNER, NEAR, 1.5, 3.0);
+    assert_eq!(o.records(Kind::Called, vec![], &sound), Step::Done);
+    assert!(o.d.told().contains("budget sheet"));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn how_long_colleagues_who_talk_for_a_minute_keep_it_listening() {
+    // Quieter than the asker by 8 dB. (With one as loud there is no such limit: only the key or Send ends it then.)
+    const QUIETER: f32 = 0.4;
+    // The seconds until it is over when the asker says nothing, and after their last word when they do.
+    const AFTER_WORDS: f32 = 2.2;
+    let kinds = [(Kind::Key, 8.1), (Kind::Wake, 8.1), (Kind::FollowUp, 6.1), (Kind::Called, 6.1), (Kind::More, 10.1)];
+    for (voice, (kind, nothing_said), speaks) in [true, false].into_iter().flat_map(|v| kinds.into_iter().flat_map(move |k| [(v, k, true), (v, k, false)])) {
+        if !voice && kind == Kind::Key && !speaks {
+            continue; // nobody's voice is known, nor how loud they are: it takes the colleague's words
+        }
+        let mut o = Office::new("a-minute-of-talk", voice);
+        o.asks(Kind::Wake, OWNER, "Hey Wisp, what is on for Monday?");
+        o.d.s.on_escape();
+        o.line(OWNER, if kind == Kind::Wake { "Hey Wisp, open the budget sheet." } else { "Open the budget sheet." });
+        o.line(ANA, "So I told them that the numbers are fine.");
+        if kind == Kind::More {
+            o.d.s.pause(WAIT, true);
+        }
+        let mut before = minute(ANA, 72.0);
+        before.iter_mut().for_each(|s| *s *= QUIETER);
+        let mut sound = before.split_off(12 * RATE);
+        *o.d.s.around.room.lock().unwrap() = before;
+        let last_word = if speaks { 2.3 } else { 0.0 };
+        if speaks {
+            talk(&mut sound, OWNER, NEAR, 0.3, last_word);
+        }
+        let (mic, listen) = o.opens(kind, if kind == Kind::Wake { name(OWNER) } else { vec![] });
+        let over = sound.chunks(RATE / 10).position(|fresh| {
+            mic.push(fresh);
+            let mut listen = listen.lock().unwrap();
+            let step = listen.step(&mic, true);
+            listen.settle();
+            matches!(step, Step::Done | Step::Nobody)
+        });
+        let took = over.map(|tenths| (tenths + 1) as f32 / 10.0 - last_word);
+        let most = if speaks { AFTER_WORDS } else { nothing_said };
+        assert!(took.is_some_and(|secs| secs <= most + 0.01), "voice model: {voice}, {kind:?}, the asker speaks: {speaks}, over after {took:?} s");
+    }
 }

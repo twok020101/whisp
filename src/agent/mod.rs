@@ -2543,7 +2543,9 @@ impl Session {
             from: source.start(),
             lead: source.lead().to_vec(),
             patience_s: match kind {
-                Kind::FollowUp | Kind::Called => Some(self.cfg.agent.follow_up_seconds),
+                Kind::FollowUp => Some(self.cfg.agent.follow_up_seconds),
+                // Whoever wants no follow-ups may still stop to think after its name.
+                Kind::Called => Some(self.cfg.agent.follow_up_seconds).filter(|secs| *secs > 0.0),
                 Kind::More => self.pausing.as_ref().map(|p| p.until.saturating_duration_since(Instant::now()).as_secs_f32()),
                 _ => None,
             },
@@ -2616,7 +2618,7 @@ impl Session {
         if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
             platform::play_sound("Pop");
         }
-        let (all, ear) = if ended == Ended::Itself && self.may_go_on(&source) {
+        let (all, ear) = if ended == Ended::Itself && self.may_go_on(kind, &source) {
             let (all, mic) = source.go_on();
             (all, Some(self.listen_on((id, kind), mic, &hearing, &listen)))
         } else {
@@ -2646,7 +2648,9 @@ impl Session {
                         (_, Ended::Held) => (samples::How::Held, None),
                         _ => (samples::How::Tapped, None),
                     };
-                    around.asks(listen.owner(), &sound, teaches(cfg, how, mic).filter(|_| listen.has_sample()));
+                    // (A request without the name in it may be a colleague's: nothing is learnt from that.)
+                    let theirs = listen.has_sample() && hearing.request(&text).is_some();
+                    around.asks(listen.owner(), &sound, teaches(cfg, how, mic).filter(|_| theirs));
                 } else if kind == Kind::Called {
                     around.goes_on(listen.owner());
                 }
