@@ -2459,7 +2459,14 @@ impl Session {
         if !sure && kind != Kind::More {
             if w.doubts >= MAX_DOUBTS {
                 log::info!("agent: this task was handed enough that may not be for it");
+                // Said on the card once a task: it may be the asker, who isn't heard any more.
+                let first = w.doubts == MAX_DOUBTS;
+                w.doubts = MAX_DOUBTS + 1;
                 self.nothing_meant(kind);
+                if first {
+                    let how = self.call_it("");
+                    self.aside(&format!("For me? Then {how} first"));
+                }
                 return;
             }
             w.doubts += 1;
