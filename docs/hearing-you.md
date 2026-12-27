@@ -44,7 +44,8 @@ not teach it anything first.
   command ("open Chrome"), about a second after a sentence, 2.2 seconds when you stop on "and",
   "um", "saying", "को" or "कि" (`src/agent/turn.rs`).
 - The hard limit: 2.2 seconds after the last word it was sure was yours, it sends, however many
-  people go on talking. (Longer only if you set `pause_seconds` above 1.7.)
+  people go on talking. (Longer only if somebody who may be you begins right then, by 0.8 seconds at
+  most, or if you set `pause_seconds` above 1.7.)
 
 **When it is unsure, it sends.** It acts on what it took for yours rather than wait for the room to
 go quiet. If it heard nothing of you for eight seconds it gives up; after a key press it says
@@ -228,21 +229,25 @@ the limits were not chosen on: quiet, office and loud rooms, English, Hindi and 
 colleagues talking before, during and after. "Good" means: acted on within 2.5 seconds of the last
 word, no word cut, under half a second of colleagues' speech in it.
 
-| Of the requests | whisp 2.7.0 | The new rule by itself | The whole listener, as in the app |
+| Of the requests | whisp 2.7.0 | Now, when it first sends | After you went on |
 | --- | --- | --- | --- |
-| Good | 22 % | 56 % | 49 % |
-| A word cut | 16 % | 21 % | 23 % |
-| Sent before the user had finished | 10 % | 16 % | 15 % |
-| Half a second or more of colleagues in it | 57 % | 24 % | 28 % |
-| Later than 2.5 seconds | 28 % | 8 % | 7 % |
-| Never | 15 % | 2 % | 3 % |
+| Good | 22 % | 53 % | 55 % |
+| A word cut | 16 % | 21 % | 14 % |
+| Sent before the user had finished | 10 % | 16 % | |
+| Half a second or more of colleagues in it | 57 % | 27 % | 28 % |
+| Later than 2.5 seconds | 28 % | 6 % | |
+| Never | 15 % | 1 % | |
 
-The rule (`floor.rs`) was tested first by itself. In the app a name can come out cut short, reading
-takes time, and words that were read a moment earlier are sent as they were; that costs 7 points.
-The gain is that it acts, and with less of other people's talk in it. It does not cut fewer words.
+The last column is after the first request was put right because you went on (see below). The gain is
+that it acts, with less of other people's talk in it. Two or three points either way mean nothing here: one
+request more or less, measured under six conditions.
 
-Good requests by kind, 2.7.0 and the whole listener: quiet rooms 72 and 100 %, office 14 and 39 %,
-loud 5 and 29 %, whispers 17 and 43 %, Hindi 39 and 72 %. Without the voice model it is 44 % of all.
+Good requests by kind, 2.7.0 and now, when it first sends: quiet rooms 72 and 100 %, office 14 and
+43 %, loud 5 and 33 %, whispers 17 and 53 %, Hindi 39 and 74 %. Without the voice model it is 47 % of
+all, and 21 % come later than 2.5 seconds.
+
+It does worst with laughter, a strong echo, two conversations at once, and somebody who talks over the
+name: 5 to 8 of 28 such requests came out good. No rule we tried could tell those apart.
 
 A separate test had whisp's real speech model read the result: 48 office and loud requests, with the
 first version of the rule (45 % good by the measure above). 58 % came out understood, free of
@@ -255,9 +260,9 @@ office 23 of 28, loud 16 of 26, whispered 8 of 12, Hindi rooms 11 of 13. No fals
 of other people's talk, which only shows fewer than about three an hour.
 
 Short words, six voices: "Stop." was read 6 of 6 times alone and 5 of 6 over a colleague two metres
-away. रुको, रुक जाओ and बस करो came out as a stop word 7 of 18 times alone and 2 of 18 over a
-colleague, before the spellings above were added. Not measured since. "Stop" and Esc are the sure
-ways.
+away. ruko, ruk jao, bas karo and "ek minute ruko" came out as a stop or a wait 14 of 16 times alone and
+15 of 32 over a colleague, when whisp knows your voice and works in silence. Over a colleague "haan, bhej do" is mostly
+lost: say it again, or press the button. "Stop" and Esc are the sure ways.
 
 What words may do is pinned by tests: none of 253 everyday office sentences, in a voice whisp can't
 tell, stops, replaces or confirms anything by itself. One in ten makes it pause for three seconds.
@@ -266,19 +271,19 @@ tell, stops, replaces or confirms anything by itself. One in ten makes it pause 
 
 - **A colleague as loud as you.** Someone leaning over your desk, or talking over the name or right
   after your last word, can end up in your request, delay it past 2.5 seconds, or keep it from
-  starting (3 % in the test). Whisper also mishears you most then. When someone louder than you
-  stops just before you tap the key, it can miss you altogether.
-- **Whispering in a noisy room.** Next to other people's talk a whisper after a tap can be missed or
-  mixed with theirs, and one test request was answered 12 seconds late. While it works or talks, a
-  whispered "stop" is not heard without the name or the key. Hold the key.
+  starting. Whisper also mishears you most then. The voice check needs half a second or more of a
+  voice to tell two people apart.
+- **Whispering in a noisy room.** About half of the whispered requests came out good. While it works or
+  talks, a whispered "stop" is not heard without the name or the key. Hold the key.
 - **Long pauses in the middle of a request.** After 2.2 seconds, or sooner after words that sound
-  finished ("find the invoice from last week … and forward it"), the first half is sent.
+  finished ("find the invoice from last week … and forward it"), the first half is sent. If you go on
+  within 2.5 seconds it is put right (below); later than that it isn't.
 - **A pause after the name.** After a second of silence the name is read by itself. About one time in
   ten the bigger model doesn't recognise it. There is no chime then, but whisp goes on listening for
   eight seconds: say your request. If Whisper leaves the name out of that too, clear words still
   count, unless they start like the sentences it mistakes for the name ("Hey, what's up?").
-- **The seconds after an answer.** A colleague's sentence can use them up: nothing comes of it, but
-  whisp no longer listens. Use the name or the key.
+- **The seconds after an answer.** A colleague's sentence no longer uses them up, but your own short reply can
+  be taken for a colleague's: 36 of 48 were heard in the test. Use the name or the key.
 - **No voice model on the Mac** (`whisp models pull` fetches it). It then goes by loudness and words
   alone: more of colleagues' speech gets in, "stop" without the name is not heard while it works in
   silence, and a yes needs the action's own word. Anyone's "yes, send it" then counts.

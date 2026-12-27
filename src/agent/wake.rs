@@ -751,16 +751,6 @@ fn near_name(text: &str) -> Option<String> {
     None
 }
 
-/// The request without a greeting at its front ("Hey, on Teams send …" → "on Teams send …"),
-/// for when the voice filter cut the name but left the rest.
-pub fn without_greeting(text: &str) -> String {
-    let t = text.trim();
-    match t.split_once(char::is_whitespace) {
-        Some((first, rest)) if GREETINGS[..5].contains(&squash(first).as_str()) => rest.trim_start_matches([',', '.', '!', '?', ' ']).to_owned(),
-        _ => t.to_owned(),
-    }
-}
-
 /// Where each sentence in `text` starts (byte offsets): the start, and after each ". ", "? ",
 /// "! " and the Hindi "। ". The name often comes right after something else said ("What time
 /// is it? Hey Wisp").
@@ -855,8 +845,6 @@ mod tests {
         assert_eq!(request("Please whisper it to me slowly", &words), None);
         assert_eq!(request("Hey, can you check this?", &words), None);
         assert_eq!(request("On Teams send Asha hi", &words), None);
-        assert_eq!(without_greeting("Hey, on Teams send Asha hi"), "on Teams send Asha hi");
-        assert_eq!(without_greeting("on Teams send Asha hi"), "on Teams send Asha hi");
     }
 
     #[test]

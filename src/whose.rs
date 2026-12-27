@@ -1,56 +1,18 @@
-//! Is that you speaking, someone else, or a whisper? A quick look at the last second and a half
-//! of sound, for the wake word: whose voice said it, before Whisper reads it.
-//!
-//! Loudness can't tell (`focus.rs`): the Mac's own microphone hears a colleague two desks away
-//! about as well as you, and a whisper is quieter than anyone's talk. Two things can:
-//!
-//! * **Voiced or not.** Ordinary speech has a pitch: the sound repeats itself every few
-//!   milliseconds. A whisper has none, and it doesn't carry across a room either, so
-//!   whispered speech at the microphone is taken as yours.
-//! * **Like your voiceprint or not.** Voiced speech is compared with your voiceprint (the
-//!   CAM++ model `myvoice.rs` already uses).
-//!
-//! Plain arithmetic on samples: the voiceprint comes in as a function, so it is tested without
-//! the model.
+//! Voiced or not: how well a moment of sound repeats itself. Ordinary speech has a pitch, so it does
+//! every few milliseconds; a whisper, a keyboard and a fan don't. The wake word, the voiceprint and the
+//! ears over whisp's own voice ask this before they compare anybody's voice.
 
 use std::ops::Range;
 
 use crate::audio::WHISPER_RATE;
-use crate::focus::{self, FRAME};
+use crate::focus::FRAME;
 
-/// How much sound is judged at a time.
+/// How much sound a voice is looked at in.
 pub const WINDOW: usize = WHISPER_RATE as usize * 3 / 2;
-/// A window with a good second of speech that scores at least this against your voiceprint is you.
-pub const YOU: f32 = 0.36;
-/// The same for a window with less speech in it (a lone "yes"): such scores run lower for
-/// everyone, so the bar is lower.
-pub const YOU_SHORT: f32 = 0.22;
-/// Frames (20 ms) of speech in a window from which the full bar applies.
-const FULL_FRAMES: usize = 50;
-/// Fewer frames of sound than this in a window is a click, not speech worth judging.
-const MIN_FRAMES: usize = 10;
 /// A frame whose sound repeats itself this well (0..1) within a voice's range of pitch is voiced.
 pub const VOICED_PEAK: f32 = 0.6;
-/// A window is voiced speech when this share of its frames with sound are voiced. Talk runs at
-/// 60 to 80 %, a whisper under 10 %.
-const VOICED_SHARE: f32 = 0.3;
-/// Quieter than this is nothing at all, whatever the room.
-const SILENT_DB: f32 = -70.0;
 /// The range of a voice's pitch as lags at 16 kHz: 350 Hz down to 70 Hz.
 const LAGS: Range<usize> = 46..229;
-
-/// What a 20 ms frame is taken for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Who {
-    /// Nothing above the room.
-    Quiet,
-    /// Voiced speech like your voiceprint, or too little of it to tell.
-    You,
-    /// Speech without a pitch: a whisper.
-    Soft,
-    /// Voiced speech that isn't like your voiceprint.
-    Other,
-}
 
 /// How well each 20 ms frame repeats itself within a voice's range of pitch, 0..1: high for
 /// voiced speech (and anything that hums), low for a whisper, a keyboard, a fan's hiss.
@@ -87,53 +49,10 @@ pub fn voicing(clean: &[f32]) -> Vec<f32> {
     out
 }
 
-/// A window's verdict, from its frames with sound and how voiced they are. `likeness` gives the
-/// window's likeness to your voiceprint (None: it cannot tell).
-fn judge(
-    sound: &[bool],
-    voiced: &[f32],
-    samples: &[f32],
-    likeness: &mut dyn FnMut(&[f32]) -> Option<f32>,
-) -> (Who, Option<f32>) {
-    let n = sound.iter().filter(|s| **s).count();
-    if n < MIN_FRAMES {
-        return (Who::Soft, None);
-    }
-    let pitched = sound
-        .iter()
-        .zip(voiced)
-        .filter(|(s, v)| **s && **v > VOICED_PEAK)
-        .count();
-    if (pitched as f32) < VOICED_SHARE * n as f32 {
-        return (Who::Soft, None);
-    }
-    match likeness(samples) {
-        Some(score) => {
-            let bar = if n >= FULL_FRAMES { YOU } else { YOU_SHORT };
-            (if score >= bar { Who::You } else { Who::Other }, Some(score))
-        }
-        None => (Who::You, None),
-    }
-}
-
-/// The last moments of a recording still running (up to one window of 16 kHz sound): who is
-/// speaking now. There is no whole recording to find the room's level in, so sound is whatever
-/// comes within 20 dB of the window's loudest moments.
-pub fn now(samples: &[f32], likeness: &mut dyn FnMut(&[f32]) -> Option<f32>) -> (Who, Option<f32>) {
-    let samples = &samples[samples.len().saturating_sub(WINDOW)..];
-    let clean = focus::high_passed(samples);
-    let levels = focus::levels_of(&clean);
-    let loud = focus::percentile(&levels, 0.95);
-    if loud < SILENT_DB {
-        return (Who::Quiet, None);
-    }
-    let sound: Vec<bool> = levels.iter().map(|l| *l >= loud - 20.0).collect();
-    judge(&sound, &voicing(&clean), samples, likeness)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::focus;
 
     const RATE: usize = WHISPER_RATE as usize;
 
@@ -192,31 +111,6 @@ pub(crate) mod tests {
         out
     }
 
-    /// A stand-in voiceprint: a window is "you" by its pitch (you buzz at 120 Hz).
-    fn pitch_of(w: &[f32]) -> f32 {
-        let clean = focus::high_passed(w);
-        let mut best = (0.0f32, 0usize);
-        for lag in LAGS {
-            let s: f32 = clean[..clean.len() - lag]
-                .iter()
-                .zip(&clean[lag..])
-                .map(|(a, b)| a * b)
-                .sum();
-            if s > best.0 {
-                best = (s, lag);
-            }
-        }
-        RATE as f32 / best.1.max(1) as f32
-    }
-
-    fn like_120(w: &[f32]) -> Option<f32> {
-        Some(if (pitch_of(w) - 120.0).abs() < 8.0 {
-            0.7
-        } else {
-            0.05
-        })
-    }
-
     #[test]
     fn talk_is_voiced_and_a_whisper_is_not() {
         let voiced = |x: &[f32]| {
@@ -236,27 +130,5 @@ pub(crate) mod tests {
         assert!(voiced(&mixed(&[talk(4.0, 0.1, 120.0)])) > 0.6);
         assert!(voiced(&mixed(&[talk(4.0, 0.1, 210.0)])) > 0.6);
         assert!(voiced(&mixed(&[whisper(4.0, 0.004)])) < 0.1);
-    }
-
-    #[test]
-    fn a_short_answer_needs_less_likeness() {
-        // "Yes." (0.4 s) scores lower than a sentence would, for everyone.
-        let mut word = room(1.5);
-        for (o, x) in word[RATE / 2..].iter_mut().zip(talk(0.4, 0.1, 120.0)) {
-            *o += x;
-        }
-        let sentence = mixed(&[talk(3.0, 0.1, 120.0)]);
-        assert_eq!(now(&word, &mut |_| Some(0.25)).0, Who::You, "0.25 is enough for a word");
-        assert_eq!(now(&word, &mut |_| Some(0.1)).0, Who::Other, "0.1 is someone else");
-        assert_eq!(now(&sentence, &mut |_| Some(0.25)).0, Who::Other, "a sentence must score higher");
-        assert_eq!(now(&sentence, &mut |_| None).0, Who::You, "nothing to compare: not dropped");
-    }
-
-    #[test]
-    fn who_is_speaking_now() {
-        assert_eq!(now(&vec![0.0; RATE], &mut like_120).0, Who::Quiet);
-        assert_eq!(now(&mixed(&[talk(3.0, 0.1, 120.0)]), &mut like_120).0, Who::You);
-        assert_eq!(now(&mixed(&[talk(3.0, 0.1, 210.0)]), &mut like_120).0, Who::Other);
-        assert_eq!(now(&mixed(&[whisper(3.0, 0.004)]), &mut like_120).0, Who::Soft);
     }
 }

@@ -166,16 +166,6 @@ pub struct Taught {
 }
 
 impl MyVoice {
-    /// Who is speaking in the last moments of a recording still running. None when the voice
-    /// model is missing.
-    pub fn now(
-        &self,
-        prints: &[Vec<f32>],
-        samples: &[f32],
-    ) -> Option<(crate::whose::Who, Option<f32>)> {
-        self.with(|emb| crate::whose::now(samples, &mut |w| likeness_to(emb, prints, w)))
-    }
-
     /// Whether the voice model is there.
     pub fn available(&self) -> bool {
         Embedder::available(&self.models)
