@@ -77,3 +77,20 @@ opt-level = 2
 
 [profile.dev.package.whisper-rs-sys]
 opt-level = 2
+
+# The tests listen to minutes of sound. Without this they take four times as long, and those with a
+# clock in them fail on a slow Mac.
+[profile.test.package.whisp]
+opt-level = 1
+
+[profile.test.package.sonora]
+opt-level = 2
+
+[profile.test.package.sonora-aec3]
+opt-level = 2
+
+[profile.test.package.sonora-common-audio]
+opt-level = 2
+
+[profile.test.package.sonora-fft]
+opt-level = 2
