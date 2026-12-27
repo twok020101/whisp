@@ -576,7 +576,7 @@ mod tests {
         let said = tasks.start("broken", "echo 'Error: port 3000 in use' >&2; exit 1", None, Duration::from_secs(5)).unwrap();
         assert!(said.contains("failed with exit code 1"), "{said}");
         assert!(said.contains("port 3000 in use"), "{said}");
-        let note = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(note.text.contains("stopped with an error"));
         std::fs::remove_dir_all(d).unwrap();
     }
@@ -591,13 +591,13 @@ mod tests {
         let said = tasks.ask("ask-wakanda", &format!("sleep 0.3; echo 'SHORT: a flat fee per order.' > '{}'", d.join("a.md").display()), &d, asked("a.md")).unwrap();
         assert!(said.contains("is working on it"), "{said}");
         assert!(tasks.is_running("ask-wakanda"));
-        let note = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(note.answer);
         assert!(note.text.starts_with("Answer to the user's question about wakanda's code: \"how does brokerage work\""), "{}", note.text);
         assert!(note.text.contains("a.md") && note.text.ends_with("SHORT: a flat fee per order."), "{}", note.text);
         // A reader that fails says why, as a status, not as an answer.
         tasks.ask("ask-wakanda", "echo 'Not signed in' >&2; exit 1", &d, asked("b.md")).unwrap();
-        let note = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(!note.answer);
         assert!(note.text.contains("could not be answered") && note.text.contains("exit code 1") && note.text.contains("Not signed in"), "{}", note.text);
         std::fs::remove_dir_all(d).unwrap();
@@ -610,7 +610,7 @@ mod tests {
         let tasks = Tasks::new(&d, tx);
         let said = tasks.start("build", "sleep 0.6; echo 'built 42 files'", None, Duration::from_millis(200)).unwrap();
         assert!(said.contains("is running"), "{said}");
-        let note = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert_eq!(note.task, "build");
         assert!(note.text.starts_with("build finished.") && note.text.contains("built 42 files"), "{}", note.text);
         std::fs::remove_dir_all(d).unwrap();
@@ -627,7 +627,7 @@ mod tests {
         let said = tasks.watch("deploy", &cmd, None, Until::parse("contains: done").unwrap(), Duration::from_secs(2), "The deploy finished.").unwrap();
         assert!(said.contains("watching as \"deploy\""));
         std::fs::write(&flag, "status: DONE").unwrap();
-        let note = rx.recv_timeout(Duration::from_secs(8)).unwrap();
+        let note = rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(note.text.starts_with("The deploy finished."), "{}", note.text);
         assert!(tasks.list().contains("came true"));
         std::fs::remove_dir_all(d).unwrap();

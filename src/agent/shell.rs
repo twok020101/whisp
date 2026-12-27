@@ -211,11 +211,11 @@ mod tests {
     fn a_command_that_hangs_is_stopped_with_its_children() {
         let never = AtomicBool::new(false);
         let started = Instant::now();
-        let out = run("echo before; sleep 30 & sleep 30", None, Duration::from_millis(300), &never).unwrap();
+        let out = run("echo before; sleep 60 & sleep 60", None, Duration::from_millis(300), &never).unwrap();
         assert!(out.timed_out);
         assert_eq!(out.code, None);
         assert!(out.text.contains("before"));
-        assert!(started.elapsed() < Duration::from_secs(5), "the group was killed, so the pipes closed");
+        assert!(started.elapsed() < Duration::from_secs(30), "the group was killed, so the pipes closed");
     }
 
     #[test]

@@ -3327,7 +3327,7 @@ mod tests {
             let _ = self.0.send(user.to_owned());
             let started = Instant::now();
             while !cancel.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < Duration::from_secs(20), "never stopped");
+                assert!(started.elapsed() < 2 * SOON, "never stopped");
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok("Let me see.".into())
@@ -3441,7 +3441,7 @@ mod tests {
             let mut said = String::new();
             let started = Instant::now();
             while !cancel.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < Duration::from_secs(30), "no more orders");
+                assert!(started.elapsed() < 2 * SOON, "no more orders");
                 match self.orders.recv_timeout(Duration::from_millis(5)) {
                     Ok(Order::Step(command)) => {
                         self.tools.meanwhile.new_reply();
@@ -3544,7 +3544,9 @@ mod tests {
         Input::Heard(Request::new(Kind::Key, text.into(), None))
     }
 
-    const SOON: Duration = Duration::from_secs(10);
+    /// Longer than anything here takes, also on GitHub's Macs, which are five times as slow as a
+    /// laptop and stopped a release at ten seconds. Only a test that hangs waits this long.
+    pub(super) const SOON: Duration = Duration::from_secs(60);
 
     #[test]
     fn talk_beside_a_task_never_replaces_or_stops_it() {
