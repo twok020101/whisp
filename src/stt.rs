@@ -228,6 +228,18 @@ impl Transcriber {
     /// urgent: None then. Whisper looks at `stop` after listening to the audio (about a second,
     /// which can't be cut short) and after every word it writes.
     pub fn transcribe_unless(&self, samples: &[f32], opts: &Options, stop: &AtomicBool) -> Result<Option<Vec<Piece>>> {
+        let Some(mut pieces) = self.read(samples, opts, true, stop)? else { return Ok(None) };
+        // "करेंगे।" ("we will") is an answer people give, and also what Whisper reads from the end of
+        // its prompt when it hears next to nothing. Asked again without the prompt, it can't.
+        if pieces.iter().any(|p| p.lang == "hi" && is_style_end(&p.text)) {
+            let Some(heard) = self.read(samples, &Options { language: "hi", ..*opts }, false, stop)? else { return Ok(None) };
+            pieces.retain(|p| !is_style_end(&p.text) || heard.iter().any(|h| ends_with_words(&h.text, &p.text)));
+        }
+        Ok(Some(pieces))
+    }
+
+    /// One pass of Whisper, with or without its prompt.
+    fn read(&self, samples: &[f32], opts: &Options, prompted: bool, stop: &AtomicBool) -> Result<Option<Vec<Piece>>> {
         // Whisper pads anything under a second; very short clips are usually key clicks.
         if samples.len() < (WHISPER_RATE as usize) / 2 {
             return Ok(Some(Vec::new()));
@@ -277,7 +289,7 @@ impl Transcriber {
             loaded.ctx.tokenize(&prompt, prompt.len() + 8).map_or(true, |t| t.len() <= PROMPT_TOKENS)
         };
         let prompt = written(hints_that_fit(opts.words, fits));
-        if !prompt.is_empty() {
+        if !prompt.is_empty() && prompted {
             params.set_initial_prompt(&prompt);
         }
         let vad_path = self.vad_model.to_str().map(str::to_owned);
@@ -705,6 +717,16 @@ fn is_hallucination(text: &str) -> bool {
         || text.starts_with('(') && text.ends_with(')')
 }
 
+/// The last word or words of the Hindi prompt and nothing else.
+fn is_style_end(text: &str) -> bool {
+    !plain_words(text).is_empty() && ends_with_words(HINGLISH_STYLE, text)
+}
+
+/// Whether the last words of `text` are `end`.
+fn ends_with_words(text: &str, end: &str) -> bool {
+    plain_words(text).ends_with(&plain_words(end))
+}
+
 /// A piece made only of the hint words, two or more ("Bedrock, Kshitij."): Whisper repeating its
 /// prompt, not someone listing them. One word alone ("Kshitij?") may well be someone calling.
 /// For meetings: in a dictation or a request you may well say two of your own words.
@@ -862,6 +884,10 @@ mod tests {
         let p = initial_prompt("hi", &["Bedrock".into()], false);
         assert!(p.starts_with(HINGLISH_STYLE) && p.ends_with("Glossary: Bedrock."));
         assert!(is_hallucination(HINGLISH_STYLE), "its own prompt read back");
+        // Or only its end, which people say too: that is asked again without the prompt.
+        assert!(is_style_end("करेंगे।") && is_style_end("discuss करेंगे"));
+        assert!(!is_style_end("हम कल करेंगे।") && !is_style_end("discuss") && !is_style_end("…"));
+        assert!(ends_with_words("हाँ, करेंगे", "करेंगे।") && !ends_with_words("देशी दूने", "करेंगे।"));
     }
 
     #[test]

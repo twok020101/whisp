@@ -11,6 +11,8 @@
 //! 2. Every moment where the call is talking is then judged on its own: if the microphone is no
 //!    louder than the echo of what the call just played, it is echo and is dropped. You talking
 //!    over someone is louder than their echo, so your words stay.
+//! 3. The room rings on for a moment after a loud syllable, when the call itself is quiet again.
+//!    What is left has to be louder than that too, for a tenth of a second, or it is the ringing.
 //!
 //! The delay and level are remembered between chunks, like `Focus` remembers your voice. Until
 //! some clear echo has been heard nothing is dropped: headphones never produce any.
@@ -34,6 +36,10 @@ const CALL_SHARE: f32 = 0.5;
 const MIN_SPREAD_DB: f32 = 2.0;
 /// Louder than the expected echo by this much is someone in the room (you).
 const MARGIN_DB: f32 = 6.0;
+/// How fast a room falls quiet, in dB per frame: 60 dB in 0.6 s, an ordinary room.
+const RINGING_DB: f32 = 2.0;
+/// A piece that is someone speaking is louder than the ringing for at least this many frames.
+const CLEAR_FRAMES: usize = 5;
 /// Pieces left shorter than this (frames) are dropped, and echo gaps up to `BRIDGE` frames
 /// inside your speech are kept with it.
 const MIN_PIECE: usize = 15;
@@ -97,17 +103,23 @@ impl Echo {
         self.learn(&m[..n], &c[..n], &on);
         let (Some(lag), Some(gain)) = (self.lag, self.gain_db) else { return keep };
 
-        let echo: Vec<bool> = (0..n)
-            .map(|i| {
-                let j = i as isize - lag;
-                if j < 0 || j as usize >= n || !on[j as usize] {
-                    return false;
-                }
-                m[i] < c[j as usize] + gain + MARGIN_DB
-            })
-            .collect();
+        // Frame by frame: is this no more than the echo of what plays now, and is it clearly more
+        // than the room ringing on from what played before?
+        let (mut echo, mut clear) = (vec![false; n], vec![false; n]);
+        let mut ringing = f32::NEG_INFINITY;
+        for i in 0..n {
+            let j = usize::try_from(i as isize - lag).ok().filter(|j| *j < n && on[*j]);
+            let plays = j.map_or(f32::NEG_INFINITY, |j| c[j]);
+            ringing = plays.max(ringing - RINGING_DB);
+            echo[i] = m[i] < plays + gain + MARGIN_DB;
+            clear[i] = m[i] >= ringing + gain + MARGIN_DB;
+        }
         let dropped = keep.iter().map(|r| r.len()).sum::<usize>();
-        let kept = cut(&keep, &echo, mic.len());
+        let mut kept = cut(&keep, &echo, mic.len());
+        kept.retain(|r| {
+            let frames = (r.start / FRAME)..r.end.div_ceil(FRAME).min(n);
+            r.end > n * FRAME || clear[frames].iter().filter(|c| **c).count() >= CLEAR_FRAMES
+        });
         let dropped = dropped.saturating_sub(kept.iter().map(|r| r.len()).sum());
         if dropped > 0 {
             log::debug!("left out {:.1} s of microphone audio that was the call's echo", dropped as f32 / crate::audio::WHISPER_RATE as f32);
@@ -272,6 +284,40 @@ mod tests {
         let kept = e.strip(&mic, &call, focus::audible(&mic));
         assert!(e.heard());
         assert!(seconds(&kept) < 0.3, "{kept:?}");
+    }
+
+    /// `sound` in a room that takes 0.5 s to fall quiet.
+    fn in_a_room(sound: &[f32]) -> Vec<f32> {
+        let mut out = vec![0.0; sound.len()];
+        // A few hundred reflections, each later and quieter, some of them upside down.
+        for k in 0..300 {
+            let delay = k * k % 7919;
+            let gain = if k == 0 { 1.0 } else { 0.35 * 10f32.powf(-3.0 * delay as f32 / (0.5 * RATE as f32)) };
+            let gain = if k % 2 == 0 { gain } else { -gain };
+            for i in delay..sound.len() {
+                out[i] += gain * sound[i - delay];
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn a_room_that_rings_on_after_the_call_says_nothing() {
+        let words = |k: u32| [voice(0.3 + 0.05 * (k * k % 7) as f32, 0.3, k % 3), vec![0.0; s(0.2 + 0.04 * (k * k % 5) as f32)]].concat();
+        let call: Vec<f32> = (0..16).flat_map(words).collect();
+        let echo = in_a_room(&speaker_echo(&call, 0.08, 0.1));
+        let mic = mix(&echo, &hiss(call.len() as f32 / RATE as f32, 0.0005));
+        let kept = Echo::new().strip(&mic, &call, focus::audible(&mic));
+        assert!(seconds(&kept) < 0.4, "only the room is left: {kept:?}");
+        // Someone in the room answers between two words of the call, as loud as its echo.
+        let mut mic = mic;
+        let at = s(6.0);
+        for (i, v) in voice(1.5, 0.12, 1).into_iter().enumerate() {
+            mic[at + i] += v;
+        }
+        let kept = Echo::new().strip(&mic, &call, focus::audible(&mic));
+        let theirs = kept.iter().map(|r| r.end.min(at + s(1.5)).saturating_sub(r.start.max(at))).sum::<usize>();
+        assert!(theirs as f32 > 0.7 * s(1.5) as f32, "their answer stays: {kept:?}");
     }
 
     #[test]
