@@ -9,8 +9,9 @@
 //!
 //! * **Level.** The owner sits closest. Speech near their own level is likely theirs, speech 5 dB
 //!   under it says nothing, less is someone further off.
-//! * **Voice.** Whether half a second sounds more like the owner than like anyone else heard here.
-//!   Short looks, often: a long one smears the moment where the speaker changes.
+//! * **Voice.** Whether half a second sounds like the owner, like the owner with someone over them,
+//!   like a voice heard here before, or like somebody new. Short looks, often: a long one smears
+//!   the moment where the speaker changes.
 //! * **Rises and falls.** People start and stop at once: where the sound neither rises nor falls,
 //!   nobody took over. This is what separates a colleague who begins as the owner ends.
 //! * **Words.** Once Whisper has read them: "and" promises more, a whole command doesn't.
@@ -40,26 +41,37 @@ const MOMENT: usize = RATE / 10;
 
 // Signs, in nats: ln of how much likelier one is when the owner speaks than when they don't.
 
-/// How much a decibel of level says, where it says nothing (dB from the owner's level), and the
-/// most it may say: a colleague can lean over, the owner can turn away.
-const LEVEL_PER_DB: f32 = 0.3;
-const LEVEL_EVEN_DB: f32 = -5.0;
-const LEVEL_MOST: f32 = 2.0;
+/// What the level says: per dB, where it says nothing (dB from the owner's level), and the most it
+/// may say against the owner and for them. A colleague can lean over, the owner can turn away.
+struct Level {
+    per_db: f32,
+    even_db: f32,
+    least: f32,
+    most: f32,
+}
+const LEVEL: Level = Level { per_db: 0.35, even_db: -5.0, least: -2.0, most: 1.0 };
+/// The same when no voice was ever looked at (no model on this Mac): with nothing else to go by,
+/// soft words would be lost.
+const LEVEL_ALONE: Level = Level { per_db: 0.23, even_db: -7.0, least: -1.6, most: 1.6 };
 /// So much louder than the owner is known to be says nothing any more, and more than that is
 /// somebody closer: nobody goes from a whisper to full voice.
 const LEVEL_LOUDER_DB: f32 = 14.0;
-/// Where the level says nothing when no voice was ever looked at (no model on this Mac): with
-/// nothing else to go by, soft words would be lost.
-const LEVEL_EVEN_ALONE_DB: f32 = -7.0;
-/// The same for the voice, per point of likeness to the owner over likeness to anyone else. It
-/// says more the more of the owner was heard: half of it with 0.3 s, `VOICE_NEW` with nothing.
-const VOICE_PER_POINT: f32 = 6.0;
-const VOICE_HALF_S: f32 = 0.3;
-const VOICE_NEW: f32 = 2.5;
-const VOICE_EVEN: f32 = 0.05;
-const VOICE_MOST: f32 = 3.0;
+/// The most a voice may say against the owner, and for them.
+const VOICE_LEAST: f32 = -4.0;
+const VOICE_MOST: f32 = 2.0;
+/// Where someone else talks over the owner in so many looks at them, and a voice that isn't the
+/// owner's is one heard before in so many.
+const TALKED_OVER: f32 = 0.35;
+const HEARD_BEFORE: f32 = 0.92;
+/// An unknown owner may have been taught on another day. Less like that than this says nothing.
+const TAUGHT: f32 = 0.6;
+/// How much sound of any kind says in a room where nobody talks: `QUIET_ROOM` times the ln of how
+/// much less than usual (`USUALLY_BUSY` of the time) anyone did, down to `HARDLY_BUSY`.
+const QUIET_ROOM: f32 = 0.35;
+const USUALLY_BUSY: f32 = 0.87;
+const HARDLY_BUSY: f32 = 0.4;
 /// Moments in a row say much the same thing. This is what one of them adds to its neighbours.
-const NEWS: f32 = 0.25;
+const NEWS: f32 = 0.32;
 /// How much likelier a fall of so many dB is where the owner stops than while they go on, and a
 /// rise where they start than while others talk.
 const FALL: &[(f32, f32)] = &[(0.0, -1.7), (4.5, -0.7), (7.5, 0.0), (10.5, 0.8), (14.0, 1.8), (18.0, 2.8)];
@@ -108,6 +120,9 @@ const LOOK_SOUND: usize = 3;
 const THEIRS: f32 = 0.7;
 const OTHERS: f32 = 0.1;
 const PLENTY_S: f32 = 6.0;
+/// A look that says so much against the owner (nats) teaches nothing about them, whatever is
+/// believed: somebody as loud who follows without a gap would else become them.
+const NOT_AT_ALL: f32 = -1.0;
 /// What the likeness to somebody never heard is taken for, and to an owner never heard.
 const STRANGER: f32 = 0.3;
 const UNKNOWN: f32 = 0.57;
@@ -170,6 +185,8 @@ struct Look {
     voice: Vec<f32>,
     /// Likeness to the owner over likeness to anyone else.
     contrast: f32,
+    /// What that likeness says, in nats.
+    says: f32,
 }
 
 /// What Whisper read: up to which moment, and how long a wait its words ask for.
@@ -279,7 +296,7 @@ impl Floor {
             if n % LOOK_EVERY == 0 && n >= LOOK && at.clone().filter(|&i| !self.is_quiet(i)).count() >= LOOK_SOUND {
                 if let Some(v) = heard(voice(&self.sound[at.start * MOMENT..])) {
                     let speech_s = speech_s(&self.levels[at.clone()]);
-                    self.looks.push(Look { at, speech_s, voice: normalized(&v), contrast: 0.0 });
+                    self.looks.push(Look { at, speech_s, voice: normalized(&v), contrast: 0.0, says: 0.0 });
                     self.know();
                 }
             }
@@ -417,7 +434,7 @@ impl Floor {
         let mut joined = vec![false; self.looks.len()];
         for (k, look) in self.looks.iter().enumerate() {
             let theirs = self.belongs(look);
-            if theirs >= THEIRS && look.at.end <= self.learnt && brought.iter().sum::<f32>() < PLENTY_S {
+            if theirs >= THEIRS && look.says > NOT_AT_ALL && look.at.end <= self.learnt && brought.iter().sum::<f32>() < PLENTY_S {
                 // Looks overlap by half.
                 brought[k] = look.speech_s * LOOK_EVERY as f32 / LOOK as f32;
                 own.add(&look.voice, brought[k]);
@@ -439,8 +456,11 @@ impl Floor {
             let known = rest.print();
             let unknown = if known.is_some() { f32::MIN } else { UNKNOWN };
             let mine = like(known.as_slice()).into_iter().chain(like(&self.taught)).fold(unknown, f32::max);
-            let theirs = like(if joined[k] { &self.voices } else { &others }).unwrap_or(0.0).max(STRANGER);
-            self.looks[k].contrast = (mine.min(1.5) - theirs).clamp(-1.0, 1.0);
+            let theirs = like(if joined[k] { &self.voices } else { &others });
+            let best = known.iter().chain(&self.taught).map(|p| (likeness(&look.voice, look.speech_s, p), p.speech_s)).max_by(|a, b| a.0.total_cmp(&b.0));
+            let says = voice_says(best.filter(|b| known.is_some() || b.0 >= TAUGHT), theirs);
+            self.looks[k].contrast = (mine.min(1.5) - theirs.unwrap_or(0.0).max(STRANGER)).clamp(-1.0, 1.0);
+            self.looks[k].says = says;
         }
         self.owner = Owner { them: own.print().into_iter().chain(self.taught.iter().cloned()).collect(), room: others, level: self.owner.level };
     }
@@ -468,27 +488,26 @@ impl Floor {
         const KNOWN: usize = 8;
         let clear = ((self.own_level - self.room.quiet) / 30.0).clamp(0.3, 1.0);
         let quiet = (0.5 * (0.13 / (1.0 - self.room.busy)).ln()).clamp(-1.0, -0.4) * clear;
-        let heard = self.owner.them.first().map(|p| p.speech_s);
-        let per_point = heard.map_or(VOICE_NEW, |s| VOICE_PER_POINT * s / (s + VOICE_HALF_S));
         // What the looks over each moment say, added up, and how many they are.
         let mut looked = vec![(0.0, 0.0); n];
         for look in &self.looks {
-            looked[look.at.clone()].iter_mut().for_each(|v| *v = (v.0 + look.contrast, v.1 + 1.0));
+            looked[look.at.clone()].iter_mut().for_each(|v| *v = (v.0 + look.says, v.1 + 1.0));
         }
-        let even = if self.looks.is_empty() { LEVEL_EVEN_ALONE_DB } else { LEVEL_EVEN_DB };
+        let alone = QUIET_ROOM * (USUALLY_BUSY / self.room.busy.max(HARDLY_BUSY)).ln();
+        let (scale, alone) = if self.looks.is_empty() { (LEVEL_ALONE, 0.0) } else { (LEVEL, alone) };
         self.signs = (0..n)
             .map(|i| {
                 if self.is_quiet(i) {
                     return quiet;
                 }
                 let louder = self.loudest_near(i) - self.own_level;
-                let mut level = LEVEL_PER_DB * (louder - even);
+                let mut level = scale.per_db * (louder - scale.even_db);
                 if self.own_heard >= KNOWN {
-                    level = level.min(LEVEL_PER_DB * (LEVEL_LOUDER_DB - louder));
+                    level = level.min(scale.per_db * (LEVEL_LOUDER_DB - louder));
                 }
                 let (said, looks) = looked[i];
-                let voice = if looks == 0.0 { 0.0 } else { per_point * (said / looks - VOICE_EVEN) };
-                NEWS * (level.clamp(-LEVEL_MOST, LEVEL_MOST) + voice.clamp(-VOICE_MOST, VOICE_MOST))
+                let voice = if looks == 0.0 { 0.0 } else { said / looks };
+                NEWS * (alone + level.clamp(scale.least, scale.most) + voice.clamp(VOICE_LEAST, VOICE_MOST))
             })
             .collect();
     }
@@ -685,6 +704,34 @@ fn levels(sound: &[f32], from: usize) -> Vec<f32> {
     let clean = focus::high_passed(&sound[from - lead..]);
     let level = |m: &[f32]| 10.0 * (m.iter().map(|s| s * s).sum::<f32>() / m.len() as f32).max(1e-10).log10();
     clean[lead.min(clean.len())..].chunks(MOMENT).map(level).collect()
+}
+
+/// What a look at the voice says, in nats, from its likeness to the owner's print (and the seconds
+/// that print holds) and to whoever else heard here is closest. Each bell is the middle and the
+/// spread measured on 4,700 looks in simulated rooms. The less was heard of the owner, the less
+/// alike even their own voice is. With nobody else heard yet, a voice as unlike the owner's as
+/// strangers' are still says it isn't them: that is how somebody new is told.
+fn voice_says(owner: Option<(f32, f32)>, others: Option<f32>) -> f32 {
+    // Nothing is so unlike that it settles it.
+    let bell = |x: f32, middle: f32, spread: f32| (-0.5 * ((x - middle) / spread).powi(2)).exp() / spread + 0.02;
+    let (mut alone, mut talked_over, mut before, mut new) = (1.0, 1.0, 1.0, 1.0);
+    if let Some((x, print_s)) = owner {
+        let print_s = print_s.max(0.3);
+        alone *= bell(x.min(1.07), 1.07, 0.27 + 0.07 / print_s);
+        talked_over *= bell(x.min(1.07), 0.7, 0.38);
+        let not_them = bell(x.max(0.33), 0.33, 0.2 + 0.06 / print_s);
+        before *= not_them;
+        new *= not_them;
+    }
+    if let Some(x) = others {
+        alone *= bell(x, 0.3, 0.23);
+        talked_over *= bell(x, 0.45, 0.28);
+        before *= bell(x.min(1.0), 1.0, 0.33);
+        new *= bell(x, 0.35, 0.25);
+    }
+    let known = if others.is_some() { HEARD_BEFORE } else { 0.0 };
+    let owners = (1.0 - TALKED_OVER) * alone + TALKED_OVER * talked_over;
+    (owners / (known * before + (1.0 - known) * new)).ln()
 }
 
 /// Seconds of speech in these moments: those within 14 dB of the loudest.
@@ -938,6 +985,30 @@ mod tests {
             let p = talked_over(model);
             assert!(done_at(&p) < 4.7, "{:?}", p.ended);
             assert!(kept(&p, 0.3, 2.5) > 2.1 && kept(&p, 3.3, 12.0) == 0.0, "{:?}", p.floor.yours());
+        }
+    }
+
+    /// Voices as they are: everybody's is somewhat like everybody else's.
+    fn real_model(sound: &[f32]) -> Option<Vec<f32>> {
+        let mut voice = model(sound)?;
+        voice.push(0.4 * voice.iter().sum::<f32>());
+        Some(voice)
+    }
+
+    #[test]
+    fn somebody_as_loud_who_begins_as_the_owner_ends_doesnt_become_them() {
+        // The next desk, silent until then: nobody knows this voice, only that it isn't the owner's.
+        // With no gap and no change of level that takes a second to tell.
+        let (before, mut wake) = (room(10.0), room(0.7));
+        talk(&mut wake, OWNER, -30.0, 0.0, 0.7);
+        for opened in [Opened::Wake, Opened::Key] {
+            let mut sound = room(14.0);
+            talk(&mut sound, OWNER, -30.0, 0.3, 3.0);
+            talk(&mut sound, ANA, -30.0, 3.1, 14.0);
+            let start = if opened == Opened::Wake { woken(&before, &wake) } else { pressed(&before) };
+            let p = play(start, &sound, |_| "what is on my calendar tomorrow", real_model);
+            assert!(done_at(&p) < 5.6, "{opened:?}: {:?}", p.ended);
+            assert!(kept(&p, 0.3, 3.0) > 2.5 && kept(&p, 3.4, 14.0) < 1.1, "{opened:?}: {:?}", p.floor.yours());
         }
     }
 
