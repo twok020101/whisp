@@ -562,7 +562,7 @@ fn wake_test(cfg: &Config) -> Result<()> {
                 println!("    Whisper (all audio):    \"{}\"", raw.trim());
                 let via = read.unwrap_or_else(|| hearing.words(&sound, Is::Them));
                 println!("    Whisper (as the agent): \"{via}\"");
-                match hearing.request(&via) {
+                match hearing.whole_request(&via, listen.crowded()) {
                     Some(rest) if rest.is_empty() => println!("    → just the name: whisp would chime and listen"),
                     Some(rest) => println!("    → whisp would act on: \"{rest}\""),
                     None => println!("    ✗ that doesn't start with the wake word, so whisp ignores it"),

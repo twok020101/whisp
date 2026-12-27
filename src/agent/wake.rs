@@ -669,11 +669,28 @@ pub fn nameless(text: &str) -> Option<String> {
 /// "Hey Wisp" takes as long as two or three short words.
 const FRONT_WORDS: usize = 3;
 
-/// Whether a word may have a hiss in it, as the name does, by its letters. In another script than
-/// these two (Whisper writes some Hindi the Urdu way) that isn't known, so it may.
+/// Whether a word may have the name's hiss in it, by its letters: one that ends the word or runs
+/// into a stop ("was", "which", "whisper"), not one that opens into a vowel ("send"). Hindi letters
+/// don't tell the two apart, and in another script (Whisper writes some Hindi the Urdu way) nothing
+/// is known, so there it may.
 fn hisses(word: &str) -> bool {
-    let known = |c: char| c.is_ascii_alphanumeric() || ('\u{900}'..='\u{97f}').contains(&c);
-    !word.chars().all(known) || word.contains(['s', 'z', 'x', 'स', 'श', 'ष', 'ज', 'झ', 'च', 'छ']) || ["ce", "ci", "cy", "ch"].iter().any(|s| word.contains(s))
+    if !word.is_ascii() {
+        return word.contains(['स', 'श', 'ष', 'ज', 'झ', 'च', 'छ']) || !word.chars().all(|c| ('\u{900}'..='\u{97f}').contains(&c));
+    }
+    // "Whose" and "nice" end with it too.
+    let spoken = word.strip_suffix('e').unwrap_or(word).as_bytes();
+    let soft = |i: usize| matches!(spoken.get(i), None | Some(b'e' | b'i' | b'y'));
+    let stops = |i: usize| match spoken.get(i) {
+        None | Some(b'p' | b'b' | b't' | b'd' | b'k' | b'g' | b'q') => true,
+        Some(b'c') => !soft(i + 1),
+        _ => false,
+    };
+    (0..spoken.len()).any(|i| match spoken[i] {
+        b's' | b'z' | b'x' => stops(i + 1),
+        b'h' => i > 0 && matches!(spoken[i - 1], b's' | b'c') && stops(i + 1),
+        b'c' => spoken.len() == i + 1 && word.ends_with('e'),
+        _ => false,
+    })
 }
 
 /// What comes in front of the name ("Hey Wisp").
@@ -869,7 +886,13 @@ mod tests {
 
     #[test]
     fn a_request_the_name_was_left_out_of_is_told_from_somebodys_sentence() {
-        for yes in ["Open the budget sheet and tell me the total for November.", "Mail the report to Priya.", "नया नोट बनाओ"] {
+        for yes in [
+            "Open the budget sheet and tell me the total for November.",
+            "Send Anita a message saying I will be 10 minutes late.",
+            "Open Excel and add the March numbers.",
+            "Show me the last mail from Priya.",
+            "नया नोट बनाओ",
+        ] {
             assert_eq!(nameless(yes).as_deref(), Some(yes));
         }
         // What stopped the listener is still in these: a greeting, or a hiss.
@@ -881,6 +904,9 @@ mod tests {
             "They whisper all day.",
             "The way his presentation went was nice.",
             "Which one is it?",
+            "And whose pen is this?",
+            "A nice place to eat.",
+            "The next page is blank.",
             "With people like that you never know.",
             "है इस पर कोई जवाब?",
             "ये वीज़ा प्रॉब्लम है।",
