@@ -679,7 +679,7 @@ fn preview(stt: &Transcriber, tracks: &Tracks, mic_focus: &Focus, cfg: &Config, 
 
 /// Whisper's pieces for the stretches of `audio` in `keep`, timed against `audio`. Nothing to
 /// transcribe, nothing heard.
-fn transcribe_kept(stt: &Transcriber, audio: &[f32], keep: &[std::ops::Range<usize>], opts: &Options) -> Result<Vec<Piece>> {
+pub(crate) fn transcribe_kept(stt: &Transcriber, audio: &[f32], keep: &[std::ops::Range<usize>], opts: &Options) -> Result<Vec<Piece>> {
     if keep.is_empty() {
         return Ok(Vec::new());
     }
@@ -819,7 +819,7 @@ fn tell_voices_apart(
     known_as.retain(|_, n| !voices::is_placeholder(n));
     let no_tiles = Timeline::default();
     let people = people.unwrap_or(&no_tiles);
-    let teams = named_by_lines(transcript.lines(), &turns, &[me, label]);
+    let teams = named_by_lines(transcript.lines(), &turns, &[me]);
     let clues = Clues { teams, known: known_as, voices: clusters.clone() };
     let named = people.name_voices(&turns, &clues);
     let mut names: std::collections::BTreeMap<usize, String> = named.iter().map(|(id, (n, _))| (*id, n.clone())).collect();
@@ -843,7 +843,7 @@ fn tell_voices_apart(
             None => log::info!(
                 "voice {id}: no name ({} s of speech, {} s of it named by Teams, up to {} unmuted at once, {} voices known)",
                 spoke(*id) / 1000,
-                named_ms(transcript.lines(), &turns, *id, &[me, label]) / 1000,
+                named_ms(transcript.lines(), &turns, *id, &[me]) / 1000,
                 people.most_unmuted(&turns, *id),
                 known.voices.len(),
             ),
@@ -888,11 +888,12 @@ fn name_room(
 }
 
 /// How long each voice spoke under each name Teams gave during the call. Lines under `skip`
-/// (you, the unnamed) and numbered speakers count for nothing.
+/// (you), the sides of the meeting and numbered speakers count for nothing: in a room meeting the
+/// room's lines run beside the call's, and named the call's voices "Room".
 fn heard_as<'a>(lines: &'a [Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, std::collections::BTreeMap<&'a str, u64>> {
     let mut heard = std::collections::BTreeMap::<usize, std::collections::BTreeMap<&str, u64>>::new();
     for l in lines {
-        if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || voices::is_placeholder(&l.speaker) {
+        if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker) {
             continue;
         }
         if let Some(voice) = voices::speaker_at(turns, l.at_ms, l.end_ms) {
@@ -1188,7 +1189,7 @@ mod tests {
             line("Neha Kapoor", 40_000, 44_000), // little, but all hers
             line("Alex Lee", 0, 20_000),         // you, on the mic
         ];
-        let named = named_by_lines(&lines, &turns, &["Alex Lee", "Others"]);
+        let named = named_by_lines(&lines, &turns, &["Alex Lee"]);
         assert_eq!(named.get(&0), Some(&("Asha Verma".to_owned(), 18_000)));
         assert_eq!(named.get(&1), None, "split between two names");
         assert_eq!(named.get(&2), Some(&("Neha Kapoor".to_owned(), 4_000)));
@@ -1196,6 +1197,14 @@ mod tests {
         assert!(brief.is_empty(), "2 s is not enough");
         let long = named_by_lines(&[line("Neha Kapoor", 0, 4_000)], &[turn(0, 0, 60_000)], &[]);
         assert!(long.is_empty(), "nor 4 s of a minute");
+    }
+
+    #[test]
+    fn the_rooms_lines_name_nobody_on_the_call() {
+        // The microphone hears the call as well, so the room's lines run beside the call's.
+        let turns = vec![turn(0, 0, 20_000), turn(1, 20_000, 40_000)];
+        let lines = vec![line(OTHERS, 0, 20_000), line(ROOM, 0, 20_000), line(OTHERS, 20_000, 40_000), line(ROOM, 20_000, 40_000)];
+        assert!(named_by_lines(&lines, &turns, &["Alex Lee"]).is_empty());
     }
 
     #[test]

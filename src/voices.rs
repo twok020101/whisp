@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::transcript::Line;
+use crate::room::ROOM;
+use crate::transcript::{Line, OTHERS};
 
 /// Cosine similarity at which two voices count as the same person (CAM++ embeddings).
 pub const SAME_VOICE: f32 = 0.55;
@@ -49,7 +50,10 @@ pub fn write_whole(path: &Path, text: &str) -> Result<()> {
 
 impl Voices {
     pub fn load_from(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let mut v: Self = std::fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // Until 2.9.0 a room meeting with a call saved the call's voices as one person, "Room".
+        v.voices.retain(|name, _| !is_unnamed(name));
+        v
     }
 
     pub fn load() -> Self {
@@ -121,6 +125,11 @@ impl Voices {
         }
         out
     }
+}
+
+/// True for the names of a side of the meeting, which are nobody's.
+pub fn is_unnamed(name: &str) -> bool {
+    [OTHERS, ROOM].contains(&name)
 }
 
 /// True for the numbered names `name_clusters` gives voices it doesn't know ("Speaker 2").
@@ -287,6 +296,11 @@ mod tests {
         let mut v = Voices::default();
         v.learn("A", &[0.6, 0.8]);
         v.save_to(&p).unwrap();
+        assert_eq!(Voices::load_from(&p), v);
+        // Saved by 2.9.0 and before, which took the room for a person.
+        let mut mixed = v.clone();
+        mixed.learn(ROOM, &[0.8, 0.6]);
+        mixed.save_to(&p).unwrap();
         assert_eq!(Voices::load_from(&p), v);
         std::fs::remove_file(p).unwrap();
     }
