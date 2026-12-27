@@ -336,6 +336,16 @@ impl Hearing {
     fn request(&self, text: &str) -> Option<String> {
         if self.kind == Kind::Wake { wake::request(text, &self.cfg.agent.wake_words) } else { Some(text.to_owned()) }
     }
+
+    /// `request`, once they have finished. The name may have been left out of clear words, which
+    /// are then theirs unless somebody else was talking (`crowded`) and could have said them.
+    fn whole_request(&self, text: &str, crowded: bool) -> Option<String> {
+        self.request(text).or_else(|| {
+            let asked = wake::nameless(text).filter(|_| !crowded)?;
+            log::info!("agent: called by its name, which isn't in what was read: \"{asked}\" taken as asked");
+            Some(asked)
+        })
+    }
 }
 
 /// "No" is over in a fifth of a second, and only what was said is read; but Whisper needs a second
@@ -2621,7 +2631,7 @@ impl Session {
                 } else if kind == Kind::Called {
                     around.goes_on(listen.owner());
                 }
-                let text = hearing.request(&text);
+                let text = hearing.whole_request(&text, listen.crowded());
                 if ear.is_some() {
                     listen.go_on(text.as_deref().unwrap_or_default());
                 }
@@ -2804,14 +2814,13 @@ fn meter(
                 let _ = tx.send(Event::Silent(id));
                 return;
             }
-            // The name, read by itself, was something else.
-            Step::Read(None) if !listen.spoke() => {
-                let _ = tx.send(Event::Silent(id));
-                return;
-            }
+            // The name read by itself comes out as something else (None) for one true call in ten,
+            // and rarely with the request behind it. So that ends nothing, it only rings no chime:
+            // all they say decides, and without another word it closes as any recording does.
             Step::Read(asked) => {
+                let only_named = asked.as_deref() == Some("") && !listen.spoke();
                 words = asked.unwrap_or_default();
-                if words.is_empty() && !listen.spoke() && std::mem::take(&mut chime) {
+                if only_named && std::mem::take(&mut chime) {
                     platform::play_sound("Tink");
                 }
             }

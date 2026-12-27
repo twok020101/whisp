@@ -655,11 +655,31 @@ pub fn request(text: &str, phrases: &[String]) -> Option<String> {
     strip(text, phrases).or_else(|| near_name(text))
 }
 
+/// The request when the bigger model left the name out of it: "Open the budget sheet and tell me
+/// the total." came back whole for "Hey Wisp, open the budget sheet…". What made the listener stop
+/// is a greeting and a hiss, and in a false wake both are words of somebody's sentence ("Hey, what's
+/// up?", "They whisper all day", "है इस पर"). So this is only for words that begin with neither.
+pub fn nameless(text: &str) -> Option<String> {
+    let front: Vec<String> = text.split_whitespace().map(squash).filter(|w| !w.is_empty()).take(FRONT_WORDS).collect();
+    let said = front.len() == FRONT_WORDS && !front.iter().any(|w| GREETINGS[..5].contains(&w.as_str()) || hisses(w));
+    said.then(|| text.trim().to_owned())
+}
+
+/// "Hey Wisp" takes as long as two or three short words.
+const FRONT_WORDS: usize = 3;
+
+/// Whether a word has a hiss in it, as the name does, by its letters.
+fn hisses(word: &str) -> bool {
+    let soft = |w: &str| ["ce", "ci", "cy", "ch", "sh"].iter().any(|s| w.contains(s));
+    word.contains(['s', 'z', 'x', 'स', 'श', 'ष', 'ज', 'झ', 'च', 'छ']) || soft(word)
+}
+
 /// What comes in front of the name ("Hey Wisp").
 const GREETINGS: [&str; 6] = ["hey", "hi", "ok", "okay", "hello", "a"];
 
-/// Real words that sound like the name but start ordinary sentences ("Wish me luck").
-const NOT_THE_NAME: [&str; 12] = ["with", "wish", "was", "wise", "whip", "list", "risk", "this", "his", "whisper", "west", "wasp"];
+/// Real words that sound like the name but start ordinary sentences ("Wish me luck", "Hey, this is
+/// blocked").
+const NOT_THE_NAME: [&str; 16] = ["with", "wish", "was", "wise", "whip", "list", "risk", "this", "his", "whisper", "west", "wasp", "which", "whose", "whos", "miss"];
 
 fn squash(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
@@ -693,10 +713,19 @@ fn near_name(text: &str) -> Option<String> {
         let words: Vec<&str> = text[from..].split_whitespace().collect();
         let Some(first) = words.first() else { continue };
         let first = squash(first);
-        if GREETINGS.contains(&first.as_str()) && words.len() >= 2 && sounds_like_name(words[1]) {
+        let like_it = |w: &str| sounds_like_name(w) && !NOT_THE_NAME.contains(&squash(w).as_str());
+        if GREETINGS.contains(&first.as_str()) && words.len() >= 2 && like_it(words[1]) {
             return Some(rest(&words[2..]));
         }
-        if sounds_like_name(&first) && !NOT_THE_NAME.contains(&first.as_str()) {
+        // "Hey, who is? Can you change…" is how the bigger model writes it most often when it
+        // can't make it out, and "He wisps.": no sentences of anybody's.
+        if words.len() >= 3 && GREETINGS.contains(&first.as_str()) && words[2].ends_with(['?', '.', '!', ',']) && like_it(&words[1..3].concat()) {
+            return Some(rest(&words[3..]));
+        }
+        if first == "he" && words.len() >= 2 && NAMES.contains(&squash(words[1]).as_str()) {
+            return Some(rest(&words[2..]));
+        }
+        if like_it(&first) {
             return Some(rest(&words[1..]));
         }
     }
@@ -809,6 +838,56 @@ mod tests {
         assert_eq!(request("On Teams send Asha hi", &words), None);
         assert_eq!(without_greeting("Hey, on Teams send Asha hi"), "on Teams send Asha hi");
         assert_eq!(without_greeting("on Teams send Asha hi"), "on Teams send Asha hi");
+    }
+
+    #[test]
+    fn everyday_words_after_a_greeting_are_not_the_name() {
+        let words = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        // The listener takes some of these for the name; the bigger model reads them well.
+        for no in [
+            "Hey, which one is it?",
+            "Hey, this is not working.",
+            "Hey, his phone is ringing.",
+            "Hey, with this one it works.",
+            "Hey, was that you?",
+            "Hey, who's paying for lunch?",
+            "Hey, who is presenting today?",
+            "Hey, miss, one minute.",
+            "Okay, this part is done.",
+            "Which one is it?",
+            "They whisper all day.",
+        ] {
+            assert_eq!(request(no, &words), None, "{no}");
+        }
+        // How it writes the name when it can't make it out.
+        assert_eq!(request("Hey, who is? Okay. Can you change the warehouse, please?", &words).as_deref(), Some("Okay. Can you change the warehouse, please?"));
+        assert_eq!(request("He Wisps.", &words).as_deref(), Some(""));
+        assert_eq!(request("Hey, Wis, can you open Slack?", &words).as_deref(), Some("can you open Slack?"));
+    }
+
+    #[test]
+    fn a_request_the_name_was_left_out_of_is_told_from_somebodys_sentence() {
+        for yes in ["Open the budget sheet and tell me the total for November.", "Mail the report to Priya.", "नया नोट बनाओ"] {
+            assert_eq!(nameless(yes).as_deref(), Some(yes));
+        }
+        // What stopped the listener is still in these: a greeting, or a hiss.
+        for no in [
+            "Hey, what's up?",
+            "Okay, we have time. Final.",
+            "Hey, Vivek, can you come here?",
+            "He was supposed to call.",
+            "They whisper all day.",
+            "The way his presentation went was nice.",
+            "Which one is it?",
+            "है इस पर कोई जवाब?",
+            "ये वीज़ा प्रॉब्लम है।",
+            // Too little to go by.
+            "Yes.",
+            "Thank you.",
+            "",
+        ] {
+            assert_eq!(nameless(no), None, "{no}");
+        }
     }
 
     #[test]
