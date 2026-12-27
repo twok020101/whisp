@@ -88,6 +88,8 @@ const SURELY_DONE: f32 = 0.93;
 /// sound finished: what they ask for and `GRACE_S`.
 const LIMIT: usize = 22;
 const GRACE_S: f32 = 0.5;
+/// Who seems to have gone on just when that is over gets this much longer.
+const GOING_ON: usize = 8;
 /// So long without a sure moment, and the words are read, whoever else is talking.
 const READ_AFTER: usize = 7;
 /// A last word more unsure than the rest counts up to so long after the last sure moment.
@@ -322,6 +324,9 @@ impl Floor {
         // Someone who set a longer wait than the built-in one gets it in the noise as well.
         let most = LIMIT.max(((self.usual_wait_s + GRACE_S) * 10.0).round() as usize);
         let limit = read.map_or(most, |r| (((r.wait_s + GRACE_S) * 10.0).round() as usize).min(most));
+        // Not at the very moment they seem to go on: a few syllables show whether it is them.
+        let began = speaking > 0.5 && self.rises[heard.saturating_sub(GOING_ON)..].iter().any(|&r| r > SEAM_DB);
+        let limit = limit + if began { GOING_ON } else { 0 };
         let unsure = heard - self.sure.min(heard);
         if done > SURELY_DONE || unsure > limit {
             Now::Done
@@ -827,6 +832,19 @@ mod tests {
         assert!((5.3..7.0).contains(&done_at(&p)), "{:?}", p.ended);
         assert!(kept(&p, 0.3, 2.0) > 1.6 && kept(&p, 3.5, 5.0) > 1.4, "{:?}", p.floor.yours());
         assert!(kept(&p, 2.3, 3.3) < 0.5, "{:?}", p.floor.yours());
+    }
+
+    #[test]
+    fn it_doesnt_end_just_as_the_owner_goes_on() {
+        let (before, wake) = office();
+        for pause in [1.9, 2.0, 2.1] {
+            let mut sound = room(10.0);
+            talk(&mut sound, OWNER, -30.0, 0.3, 2.0);
+            talk(&mut sound, OWNER, -30.0, 2.0 + pause, 4.0 + pause);
+            let text = |s: f32| if s < 4.0 { "send Asha a note saying" } else { "send Asha a note saying I am late" };
+            let p = play(woken(&before, &wake), &sound, text, model);
+            assert!(done_at(&p) > 4.0 + pause, "{pause} s: {:?}", p.ended);
+        }
     }
 
     #[test]
