@@ -4,6 +4,7 @@
 //! about 30 MB between uses instead of about 1 GB.
 
 use std::ffi::{c_int, c_void};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -16,6 +17,7 @@ use whisper_rs::{
 };
 
 use crate::audio::WHISPER_RATE;
+use crate::focus::Joined;
 
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +31,7 @@ pub struct Piece {
     pub confidence: f32,
 }
 
+#[derive(Clone, Copy)]
 pub struct Options<'a> {
     /// "auto" or a language code.
     pub language: &'a str,
@@ -40,6 +43,13 @@ pub struct Options<'a> {
     /// Skip silence with the VAD model (meetings).
     pub vad: bool,
 }
+
+/// The model for Hindi frees itself after this long without Hindi, when the main model stays
+/// loaded for good.
+const HINDI_IDLE_MINUTES: u32 = 10;
+
+/// This many seconds of Hindi in meetings, and the model for Hindi is worth having.
+const HINDI_WORTH_A_MODEL_S: usize = 30;
 
 /// Every model that may be loaded when whisp quits, so `unload_all` can free them first.
 static ALL: Mutex<Vec<std::sync::Weak<Transcriber>>> = Mutex::new(Vec::new());
@@ -68,6 +78,12 @@ pub struct Transcriber {
     closed: AtomicBool,
     /// The last language "auto" was sure of, for clips too short to tell.
     recent: Mutex<Option<(&'static str, Instant)>>,
+    /// A model that hears Hindi better, for the Hindi in a meeting (docs/speech-model.md).
+    hindi: Option<Box<Transcriber>>,
+    /// Told when meetings had enough Hindi in them and that model was not on this Mac yet.
+    hindi_missed: tokio::sync::Notify,
+    /// How much Hindi that was so far, in samples.
+    hindi_heard: std::sync::atomic::AtomicUsize,
 }
 
 struct Loaded {
@@ -81,7 +97,47 @@ impl Transcriber {
     pub fn new(model: PathBuf, vad_model: PathBuf, unload_after_minutes: u32) -> Self {
         let idle_unload = (unload_after_minutes > 0)
             .then(|| Duration::from_secs(u64::from(unload_after_minutes) * 60));
-        Self { model: Mutex::new(model), vad_model, idle_unload, state: Mutex::new(None), closed: Default::default(), recent: Mutex::new(None) }
+        Self {
+            model: Mutex::new(model),
+            vad_model,
+            idle_unload,
+            state: Mutex::new(None),
+            closed: Default::default(),
+            recent: Mutex::new(None),
+            hindi: None,
+            hindi_missed: Default::default(),
+            hindi_heard: Default::default(),
+        }
+    }
+
+    /// With a second model for the Hindi in a meeting, used from the moment its file is there.
+    /// It is only loaded while meetings have Hindi in them, so it always frees itself when idle.
+    pub fn with_hindi(mut self, model: Option<PathBuf>) -> Self {
+        let minutes = self.idle_unload.map_or(HINDI_IDLE_MINUTES, |d| (d.as_secs() / 60) as u32);
+        self.hindi = model.map(|m| Box::new(Transcriber::new(m, self.vad_model.clone(), minutes)));
+        self
+    }
+
+    /// The model for `samples` of Hindi: the second one when it is on this Mac.
+    fn for_hindi(&self, samples: usize) -> &Transcriber {
+        match &self.hindi {
+            Some(hindi) if hindi.model.lock().unwrap_or_else(|e| e.into_inner()).exists() => hindi,
+            Some(_) => {
+                // A phrase taken for Hindi by mistake is not worth a download of 570 MB.
+                let heard = self.hindi_heard.fetch_add(samples, Ordering::Relaxed) + samples;
+                if heard >= HINDI_WORTH_A_MODEL_S * WHISPER_RATE as usize {
+                    self.hindi_missed.notify_one();
+                }
+                self
+            }
+            None => self,
+        }
+    }
+
+    /// Returns once meetings had enough Hindi in them that the second model would have heard
+    /// better.
+    pub async fn hindi_missed(&self) {
+        self.hindi_missed.notified().await;
     }
 
     /// Loads the model now, so the first dictation does not wait for it.
@@ -107,6 +163,9 @@ impl Transcriber {
                 log::info!("speech model unloaded after {} idle minutes", limit.as_secs() / 60);
             }
         }
+        if let Some(hindi) = &self.hindi {
+            hindi.unload_if_idle();
+        }
     }
 
     /// Frees the model for good, before whisp exits. The Metal backend asserts at exit when a
@@ -116,6 +175,9 @@ impl Transcriber {
         self.closed.store(true, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
+        if let Some(hindi) = &self.hindi {
+            hindi.unload();
+        }
     }
 
     fn ensure_loaded<'g>(&self, guard: &'g mut Option<Loaded>) -> Result<&'g mut Loaded> {
@@ -168,7 +230,7 @@ impl Transcriber {
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples, loaded.own).to_owned()
+            self.pick_language(&mut state, samples, loaded.own, false).to_owned()
         } else {
             opts.language.to_owned()
         };
@@ -233,7 +295,7 @@ impl Transcriber {
         }
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
-            let text = seg.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
+            let text = seg.to_str_lossy().map(|t| whole_letters(t.trim())).unwrap_or_default();
             let n = seg.n_tokens();
             let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
             let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
@@ -269,7 +331,41 @@ impl Transcriber {
             });
         }
         loaded.last_used = Instant::now();
-        Ok(Some(pieces))
+        Ok(Some(without_repeats(pieces)))
+    }
+
+    /// Audio in which people may change language from one sentence to the next (meetings). With
+    /// the language on "auto", every phrase is asked for its own, and each stretch in one language
+    /// is transcribed by itself: heard as one, English among Hindi came out in Hindi letters and
+    /// Hindi among English was translated or left out.
+    pub fn transcribe_mixed(&self, audio: &Joined, opts: &Options) -> Result<Vec<Piece>> {
+        let runs = if opts.language == "auto" { self.languages(&audio.samples)? } else { vec![(0..audio.samples.len(), opts.language)] };
+        let mut out = Vec::new();
+        for (run, language) in runs {
+            let part = audio.part(run);
+            let back = |ms: u64| part.original(ms as usize * WHISPER_RATE as usize / 1000) as u64 * 1000 / u64::from(WHISPER_RATE);
+            // whisp's own model is half a model tuned on many languages and half Whisper as it
+            // was, for the sake of English names. The tuned model alone gets more Hindi right.
+            let model = if language == "hi" { self.for_hindi(part.samples.len()) } else { self };
+            let pieces = model.transcribe(&part.samples, &Options { language, ..*opts })?;
+            out.extend(pieces.into_iter().map(|p| Piece { start_ms: back(p.start_ms), end_ms: back(p.end_ms), ..p }));
+        }
+        Ok(out)
+    }
+
+    /// The stretches of `samples` in one language each.
+    fn languages(&self, samples: &[f32]) -> Result<Vec<(Range<usize>, &'static str)>> {
+        let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
+        let loaded = self.ensure_loaded(&mut guard)?;
+        loaded.last_used = Instant::now();
+        let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
+        // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.
+        let phrases = if loaded.own { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
+        let picks = phrases.into_iter().map(|r| {
+            let lang = self.pick_language(&mut state, &samples[r.clone()], loaded.own, true);
+            (r, lang)
+        });
+        Ok(runs(picks))
     }
 
     /// The language "auto" was last sure of, if that was after `since`.
@@ -312,16 +408,22 @@ fn threads() -> i32 {
 /// its pick. "हाँ ये ठीक है" alone (one second) came out as Chinese, then as English.
 const SURE_SECONDS: f32 = 2.0;
 const SURE_SHARE: f32 = 0.75;
+/// A phrase of a longer talk is whole words between two pauses, so less speech tells: "Did you
+/// talk to Ramesh?" among Hindi has 1.6 seconds, and was read as Hindi.
+const PHRASE_SECONDS: f32 = 1.5;
 /// How long a sure pick stands in for clips too short to tell.
 const RECENT_FOR: Duration = Duration::from_secs(5 * 60);
 
 /// English or Hindi: whichever Whisper finds likelier, counting Urdu as Hindi. Returns the pick
-/// and whether it is sure.
-fn choose(en: f32, hindi: f32, speech_seconds: f32) -> (&'static str, bool) {
+/// and whether it is sure. Of a `phrase` in a longer talk it isn't when a third language is likely
+/// too: a mumbled Hindi one was half English and a third something else, and came out as English
+/// nobody had said.
+fn choose(en: f32, hindi: f32, speech_seconds: f32, phrase: bool) -> (&'static str, bool) {
     let lang = if hindi > en { "hi" } else { "en" };
-    let total = en + hindi;
+    let total = if phrase { 1.0 } else { en + hindi };
     let share = if total > 0.0 { en.max(hindi) / total } else { 0.0 };
-    (lang, speech_seconds >= SURE_SECONDS && share >= SURE_SHARE)
+    let enough = if phrase { PHRASE_SECONDS } else { SURE_SECONDS };
+    (lang, speech_seconds >= enough && share >= SURE_SHARE)
 }
 
 /// A clip too short or too mixed to tell takes the last sure pick, if it is recent.
@@ -340,7 +442,7 @@ impl Transcriber {
     /// (spoken they are nearly the same language, written in different scripts), which writes
     /// Hindi in Urdu script, and short clips come out as anything. So whisp asks Whisper how likely
     /// each language is, counts Urdu as Hindi, and lets a short clip follow the last sure pick.
-    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool) -> &'static str {
+    fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool, phrase: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
         // SAFETY: it only sets a number for this thread.
@@ -357,7 +459,7 @@ impl Transcriber {
             }
         };
         let at = |code: &str| whisper_rs::get_lang_id(code).and_then(|i| p.get(i as usize)).copied().unwrap_or(0.0);
-        let pick = choose(at("en"), at("hi") + at("ur"), seconds);
+        let pick = choose(at("en"), at("hi") + at("ur"), seconds, phrase);
         let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         let lang = settle(pick, *recent);
         if pick.1 {
@@ -366,6 +468,18 @@ impl Transcriber {
         log::debug!("language: en {:.2}, hi {:.2}, ur {:.2}, {seconds:.1}s -> {lang}", at("en"), at("hi"), at("ur"));
         lang
     }
+}
+
+/// Neighbours in the same language made one.
+fn runs(phrases: impl Iterator<Item = (Range<usize>, &'static str)>) -> Vec<(Range<usize>, &'static str)> {
+    let mut out: Vec<(Range<usize>, &'static str)> = Vec::new();
+    for (phrase, lang) in phrases {
+        match out.last_mut() {
+            Some((run, l)) if *l == lang => run.end = phrase.end,
+            _ => out.push((phrase, lang)),
+        }
+    }
+    out
 }
 
 /// The audible parts of a clip, up to the 30 s Whisper looks at, so a chunk that starts with
@@ -464,6 +578,73 @@ fn is_sentence_echo(text: &str, hints: &[String]) -> bool {
     let (before, after) = (&said[..at], &said[at + 2..]);
     let names = after.iter().filter(|w| *w != "and").count();
     names >= 4 && before.iter().chain(after).all(|w| w == "and" || known.contains(w))
+}
+
+/// Whisper writes when a sentence ended and listens on from there. Now and then that time is wrong
+/// (fifteen seconds of talk in a sixth of a second, or in no time at all), so it hears the same
+/// words again, often as several shorter pieces. What it wrote the first time is left out.
+fn without_repeats(pieces: Vec<Piece>) -> Vec<Piece> {
+    // Nobody says more letters a second than this; 19 was the most in our recordings.
+    const LETTERS_A_SECOND: u64 = 40;
+    let again: Vec<bool> = pieces
+        .iter()
+        .enumerate()
+        .map(|(at, piece)| {
+            let words = whole_words(&piece.text);
+            let time = piece.end_ms.saturating_sub(piece.start_ms);
+            // A short word's time can be a little off, but not nothing.
+            let room = if time == 0 { 0 } else { 20 + time * LETTERS_A_SECOND / 1000 };
+            if words.is_empty() || piece.text.chars().count() as u64 <= room {
+                return false;
+            }
+            // What follows, for about as many words.
+            let mut next: Vec<String> = Vec::new();
+            for later in &pieces[at + 1..] {
+                if next.len() > words.len() * 3 / 2 {
+                    break;
+                }
+                next.extend(whole_words(&later.text));
+            }
+            let said_again = words.iter().filter(|x| next.contains(x)).count();
+            !next.is_empty() && said_again * 2 >= words.len()
+        })
+        .collect();
+    let mut again = again.into_iter();
+    pieces.into_iter().filter(|_| !again.next().unwrap_or(false)).collect()
+}
+
+/// The words of `text`, Hindi ones with their vowel signs, which are not letters to Rust.
+fn whole_words(text: &str) -> Vec<String> {
+    let in_word = |c: char| c.is_alphanumeric() || (('\u{900}'..='\u{97f}').contains(&c) && c != '।' && c != '॥');
+    text.split(|c: char| !in_word(c)).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// Hindi with its letters whole. whisp's own model now and then writes a part of a letter twice
+/// ("थोडड़ा", "फ्लााइट", about 1 word in 120), half of its bytes, or a letter of a neighbouring script.
+fn whole_letters(text: &str) -> String {
+    // The vowels as signs on a letter, and standing alone.
+    const SIGNS: &str = "ािीुूृॅेैॉोौ";
+    const ALONE: &str = "आइईउऊऋऍएऐऑओऔ";
+    const VIRAMA: char = '्';
+    let hindi = text.contains(|c| ('\u{900}'..='\u{97f}').contains(&c));
+    // Bengali, Gurmukhi and Gujarati have the same letters in the same places.
+    let own_script = |c: char| match c {
+        '\u{980}'..='\u{aff}' if hindi => char::from_u32(0x900 + (c as u32 & 0x7f)).unwrap_or(c),
+        _ => c,
+    };
+    let mut out = String::with_capacity(text.len());
+    let text: String = text.chars().map(own_script).collect();
+    let text = text.replace(char::REPLACEMENT_CHARACTER, "").replace("डड़", "ड़").replace("डड\u{93c}", "ड\u{93c}");
+    for c in text.replace("ढढ़", "ढ़").replace("ढढ\u{93c}", "ढ\u{93c}").chars() {
+        let after_sign = out.chars().next_back().filter(|b| SIGNS.contains(*b));
+        match (SIGNS.chars().position(|s| s == c), after_sign) {
+            (Some(_), Some(before)) if before == c => {}
+            (Some(i), Some(_)) => out.extend(ALONE.chars().nth(i)),
+            _ if c == VIRAMA && out.ends_with(VIRAMA) => {}
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn plain_words(text: &str) -> Vec<String> {
@@ -590,6 +771,79 @@ mod tests {
     }
 
     #[test]
+    fn hindi_letters_are_made_whole() {
+        for (wrote, meant) in [
+            ("थोडड़ा सा", "थोड़ा सा"),
+            ("थोड\u{921}\u{93c}ी", "थोड\u{93c}ी"),
+            ("फ्लााइट", "फ्लाइट"),
+            ("इनििशियली", "इनिशियली"),
+            ("सेकंड स्लािड?", "सेकंड स्लाइड?"),
+            ("मॉर्\u{fffd}्निंग", "मॉर्निंग"),
+            ("मजা\u{995}", "मजाक"),
+            ("মিটিং", "মিটিং"),
+            ("हाँ, गड्डा और लड़ाई। Let's go", "हाँ, गड्डा और लड़ाई। Let's go"),
+        ] {
+            assert_eq!(whole_letters(wrote), meant);
+        }
+    }
+
+    #[test]
+    fn words_heard_twice_are_written_once() {
+        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8 };
+        let first = piece(3060, 3220, "प्लस फिर पहले मैं सोच रही थी कि flatmates देखूँ पर flatmates में भी");
+        let again = piece(3220, 9840, "पहले मैं सोच रही थी कि flatmates देखूँ, बट flatmates में भी आगे है।");
+        let before = piece(1020, 3060, "ये समझ नहीं आ रहा।");
+        assert_eq!(without_repeats(vec![before.clone(), first.clone(), again.clone()]), [before, again.clone()]);
+        // The last words, other words, and words said twice at an ordinary speed all stay.
+        let other = piece(3220, 9840, "तो इसलिए मैंने अकेले रहने का सोचा।");
+        let slowly = piece(1000, 5000, &first.text);
+        for kept in [vec![first.clone()], vec![first.clone(), other.clone()], vec![slowly, again.clone()]] {
+            assert_eq!(without_repeats(kept.clone()), kept);
+        }
+        // Written in no time at all, and then again in several pieces: a sentence, and a few words.
+        let all = piece(5000, 5000, "इसलिए मेरे को ये समझ नहीं आ रहा। प्लस फिर पहले मैं सोच रही थी कि फ्लैटमेट देखो");
+        let parts = [piece(5100, 7600, "इसलिए मेरे को ये समझ नहीं आ रहा। प्लस फिर"), piece(7600, 9500, "पहले मैं सोच रही थी कि फ्लैटमेट देखो,")];
+        let cut = piece(9500, 9500, "मेरा फ्रेंड र");
+        let whole = piece(9500, 13300, "मेरा फ्रेंड रहने आ रहे हैं या पेरेंट्स आ रहे हैं");
+        let heard = vec![all, parts[0].clone(), parts[1].clone(), cut.clone(), whole.clone()];
+        assert_eq!(without_repeats(heard), [parts[0].clone(), parts[1].clone(), whole]);
+        // A word in no time that is not said again stays.
+        assert_eq!(without_repeats(vec![cut.clone(), other.clone()]), [cut, other]);
+        let yes = piece(9500, 9500, "हाँ");
+        let is = piece(9500, 11000, "है ना, यही तो है।");
+        assert_eq!(without_repeats(vec![yes.clone(), is.clone()]), [yes, is]);
+    }
+
+    #[test]
+    fn hindi_goes_to_the_second_model_once_it_is_on_this_mac() {
+        let second = std::env::temp_dir().join(format!("whisp-hindi-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&second);
+        let stt = Transcriber::new("main.bin".into(), "vad.bin".into(), 0).with_hindi(Some(second.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let missed = |stt: &Transcriber| rt.block_on(async { tokio::time::timeout(Duration::from_millis(20), stt.hindi_missed()).await.is_ok() });
+        let seconds = |s: usize| s * WHISPER_RATE as usize;
+        assert!(std::ptr::eq(stt.for_hindi(seconds(5)), &stt), "not here yet: the main model does it");
+        assert!(!missed(&stt), "a phrase that may not have been Hindi at all");
+        assert!(std::ptr::eq(stt.for_hindi(seconds(25)), &stt));
+        assert!(missed(&stt), "half a minute of it: worth downloading the model");
+        std::fs::write(&second, "a model").unwrap();
+        assert!(std::ptr::eq(stt.for_hindi(seconds(60)), &**stt.hindi.as_ref().unwrap()));
+        assert!(!missed(&stt));
+        // It frees itself when idle though the main model stays loaded for good.
+        assert_eq!(stt.hindi.as_ref().unwrap().idle_unload, Some(Duration::from_secs(600)));
+        let plain = Transcriber::new("main.bin".into(), "vad.bin".into(), 0);
+        assert!(std::ptr::eq(plain.for_hindi(seconds(60)), &plain) && !missed(&plain), "without one, nothing is asked for");
+        std::fs::remove_file(second).unwrap();
+    }
+
+    #[test]
+    fn phrases_in_one_language_stay_together() {
+        let got = runs([(0..5, "hi"), (5..9, "hi"), (9..12, "en"), (12..20, "hi")].into_iter());
+        assert_eq!(got, vec![(0..9, "hi"), (9..12, "en"), (12..20, "hi")]);
+        assert!(runs(std::iter::empty()).is_empty());
+    }
+
+    #[test]
     fn hindi_prompt_shows_hinglish() {
         assert_eq!(initial_prompt("hi", &[], false), HINGLISH_STYLE);
         let p = initial_prompt("hi", &["Bedrock".into()], false);
@@ -600,10 +854,15 @@ mod tests {
     #[test]
     fn urdu_counts_as_hindi() {
         // Whisper's own pick here would be Urdu (0.45) and write Hindi in Urdu script.
-        assert_eq!(choose(0.10, 0.40 + 0.45, 5.0), ("hi", true));
-        assert_eq!(choose(0.90, 0.05 + 0.03, 5.0), ("en", true));
-        assert_eq!(choose(0.90, 0.05, 1.0), ("en", false), "too short to be sure");
-        assert_eq!(choose(0.45, 0.40, 5.0), ("en", false), "too close to be sure");
+        assert_eq!(choose(0.10, 0.40 + 0.45, 5.0, false), ("hi", true));
+        assert_eq!(choose(0.90, 0.05 + 0.03, 5.0, false), ("en", true));
+        assert_eq!(choose(0.90, 0.05, 1.0, false), ("en", false), "too short to be sure");
+        assert_eq!(choose(0.45, 0.40, 5.0, false), ("en", false), "too close to be sure");
+        assert_eq!(choose(0.49, 0.16, 5.0, false), ("en", true));
+        assert_eq!(choose(0.49, 0.16, 5.0, true), ("en", false), "it may be a third language");
+        assert_eq!(choose(0.86, 0.13, 1.6, true), ("en", true), "a short question among Hindi");
+        assert_eq!(choose(0.86, 0.13, 1.6, false), ("en", false));
+        assert_eq!(choose(0.90, 0.05, 1.0, true), ("en", false));
     }
 
     #[test]

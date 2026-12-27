@@ -128,6 +128,9 @@ impl Focus {
 /// Below this nothing is audible (dBFS, after the high-pass): a muted call's comfort noise sits
 /// near -70, a quiet voice across a meeting room near -45.
 const AUDIBLE_DB: f32 = -55.0;
+/// The soft words of a sentence are up to this much quieter than its loud ones. Whole phrases of
+/// people far from the microphone were left out before: 1 word in 15 of one recording.
+const SOFT_DB: f32 = 12.0;
 
 /// The stretches with audible sound standing out from the rest, for audio with no person at the
 /// microphone to compare with (the call's own audio). Nothing at all when it is silent: Whisper
@@ -137,9 +140,13 @@ pub fn audible(samples: &[f32]) -> Vec<Range<usize>> {
     if levels.is_empty() {
         return Vec::new();
     }
-    let floor = percentile(&levels, 0.10);
-    let threshold = (floor + SPEECH_CONTRAST_DB).max(AUDIBLE_DB);
-    let above: Vec<bool> = levels.iter().map(|l| *l >= threshold).collect();
+    let (floor, loud) = (percentile(&levels, 0.10), percentile(&levels, 0.90));
+    let mut threshold = floor + SPEECH_CONTRAST_DB;
+    if loud - floor >= SPEECH_CONTRAST_DB {
+        // Someone talks most of the time: without a pause the quietest tenth is talk too.
+        threshold = threshold.min(loud - SOFT_DB);
+    }
+    let above: Vec<bool> = levels.iter().map(|l| *l >= threshold.max(AUDIBLE_DB)).collect();
     stretches(&above, samples.len())
 }
 
@@ -221,6 +228,20 @@ pub struct Joined {
 }
 
 impl Joined {
+    /// The part `r` of `samples`, still knowing where it came from.
+    pub fn part(&self, r: Range<usize>) -> Joined {
+        let pieces = self
+            .pieces
+            .iter()
+            .filter(|(j, _, n)| *j < r.end && j + n > r.start)
+            .map(|&(j, o, n)| {
+                let skipped = r.start.saturating_sub(j);
+                (j + skipped - r.start, o + skipped, n.min(r.end - j) - skipped)
+            })
+            .collect();
+        Joined { samples: self.samples[r].to_vec(), pieces }
+    }
+
     /// The sample in the original audio for sample `i` of `samples`. A sample in a pause maps to
     /// the end of the stretch before it.
     pub fn original(&self, i: usize) -> usize {
@@ -247,6 +268,60 @@ pub fn join_mapped(samples: &[f32], keep: &[Range<usize>]) -> Joined {
         out.samples.extend(faded(samples, r));
     }
     out
+}
+
+/// A phrase is at least this long and at most that long, in frames: long enough to tell its
+/// language, short enough that people taking turns mostly get one each.
+const PHRASE_FRAMES: Range<usize> = 100..250;
+/// A pause is judged over this many frames, so a gap between two syllables isn't one.
+const PAUSE_FRAMES: usize = 15;
+
+/// The level around each frame, over `PAUSE_FRAMES` of them.
+fn smoothed(levels: &[f32]) -> Vec<f32> {
+    let half = PAUSE_FRAMES / 2;
+    (0..levels.len())
+        .map(|i| {
+            let around = &levels[i.saturating_sub(half)..(i + half + 1).min(levels.len())];
+            around.iter().sum::<f32>() / around.len() as f32
+        })
+        .collect()
+}
+
+/// The first of the quietest values.
+fn quietest(levels: &[f32]) -> Option<usize> {
+    levels.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i)
+}
+
+/// `samples` cut into phrases of 2 to 5 seconds, each cut at the quietest moment there is.
+pub fn phrases(samples: &[f32]) -> Vec<Range<usize>> {
+    let levels = smoothed(&frame_levels(samples));
+    let (mut out, mut from) = (Vec::new(), 0);
+    while levels.len() - from > PHRASE_FRAMES.end {
+        let window = from + PHRASE_FRAMES.start..from + PHRASE_FRAMES.end;
+        let cut = window.start + quietest(&levels[window]).unwrap_or(0);
+        out.push(from * FRAME..cut * FRAME);
+        from = cut;
+    }
+    out.push(from * FRAME..samples.len());
+    out
+}
+
+/// Where to stop reading two tracks on one clock so no word is cut in two: the last of the
+/// quietest moments in the final `within_s` seconds.
+pub fn pause_near_end(a: &[f32], b: &[f32], within_s: f32) -> usize {
+    let len = a.len().max(b.len());
+    let from = len.saturating_sub((within_s * WHISPER_RATE as f32) as usize) / FRAME * FRAME;
+    let tail = |t: &[f32]| frame_levels(t.get(from..).unwrap_or_default());
+    let (a, b) = (tail(a), tail(b));
+    let louder: Vec<f32> = (0..a.len().max(b.len()))
+        .map(|i| a.get(i).copied().unwrap_or(f32::MIN).max(b.get(i).copied().unwrap_or(f32::MIN)))
+        .collect();
+    let mut levels = smoothed(&louder);
+    levels.reverse();
+    match quietest(&levels) {
+        Some(back) => from + (levels.len() - back) * FRAME,
+        None => len,
+    }
 }
 
 #[cfg(test)]
@@ -358,6 +433,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn soft_words_in_talk_without_a_pause_are_audible() {
+        // Far from the microphone, so the room is only 14 dB quieter than the talk.
+        let talk = [voice(6.0, 0.1, 0), voice(2.0, 0.045, 0), voice(6.0, 0.1, 0)].concat();
+        let audio = mix(&talk, &hiss(14.0, 0.025));
+        let levels = frame_levels(&audio);
+        let above_the_room = percentile(&levels, 0.9) - percentile(&levels, 0.1);
+        assert!((11.0..16.0).contains(&above_the_room), "{above_the_room}");
+        let keep = audible(&audio);
+        assert!(keep.iter().any(|r| r.start <= s(6.0) && r.end >= s(8.0)), "{keep:?}");
+        // A pause of someone near is still a pause.
+        let audio = mix(&[voice(5.0, 0.3, 0), vec![0.0; s(3.0)], voice(5.0, 0.3, 0)].concat(), &hiss(13.0, 0.03));
+        let between = audible(&audio).iter().map(|r| r.end.min(s(7.5)).saturating_sub(r.start.max(s(5.5)))).sum::<usize>();
+        assert_eq!(between, 0, "{:?}", audible(&audio));
+    }
+
+    #[test]
     fn a_muted_call_has_nothing_audible() {
         assert!(audible(&vec![0.0; s(30.0)]).is_empty(), "digital silence");
         assert!(audible(&hiss(30.0, 0.0005)).is_empty(), "comfort noise at -70 dB");
@@ -388,5 +479,42 @@ pub(crate) mod tests {
         assert_eq!(j.original(4200), 600);
         assert_eq!(j.original(4250), 650);
         assert_eq!(join_mapped(&audio, &[]).samples.len(), 0);
+    }
+
+    #[test]
+    fn phrases_are_cut_in_the_pauses() {
+        let audio = [voice(3.0, 0.3, 0), vec![0.0; s(0.5)], voice(3.4, 0.3, 2), vec![0.0; s(0.5)], voice(3.0, 0.3, 1)].concat();
+        let got = phrases(&audio);
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!((s(3.0)..s(3.5)).contains(&got[0].end), "{got:?}");
+        assert!((s(6.9)..s(7.4)).contains(&got[1].end), "{got:?}");
+        assert_eq!((got[0].start, got[2].end), (0, audio.len()));
+        assert!(got.windows(2).all(|w| w[0].end == w[1].start), "nothing is lost: {got:?}");
+        assert_eq!(phrases(&audio[..s(4.0)]), vec![0..s(4.0)], "too short to cut");
+        assert_eq!(phrases(&[]), vec![0..0]);
+    }
+
+    #[test]
+    fn a_part_of_what_was_joined_knows_its_place() {
+        let audio = vec![0.1; s(10.0)];
+        let joined = join_mapped(&audio, &[s(1.0)..s(3.0), s(6.0)..s(9.0)]);
+        // The second stretch starts at 2.25 s of what was joined: 2 s of speech, a 0.25 s pause.
+        let part = joined.part(s(1.0)..s(3.25));
+        assert_eq!(part.samples.len(), s(2.25));
+        assert_eq!(part.original(0), s(2.0));
+        assert_eq!(part.original(s(1.5)), s(6.25));
+        assert_eq!(joined.part(s(2.25)..s(5.25)).original(s(1.0)), s(7.0));
+    }
+
+    #[test]
+    fn reading_stops_in_a_pause_of_both_tracks() {
+        let them = [voice(11.0, 0.3, 0), vec![0.0; s(1.0)], voice(3.0, 0.3, 0)].concat();
+        let end = pause_near_end(&vec![0.0; them.len()], &them, 5.0);
+        assert!((s(11.5)..=s(12.1)).contains(&end), "{}", end as f32 / RATE as f32);
+        let me = [vec![0.0; s(10.8)], voice(1.4, 0.3, 1), vec![0.0; s(2.8)]].concat();
+        let end = pause_near_end(&me, &them, 5.0);
+        assert!(!(s(11.0)..s(12.0)).contains(&end), "I talk in their pause: {}", end as f32 / RATE as f32);
+        assert_eq!(pause_near_end(&[], &[], 5.0), 0);
+        assert_eq!(pause_near_end(&vec![0.0; s(15.0)], &[], 5.0), s(15.0), "silence to the end is read");
     }
 }

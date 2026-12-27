@@ -2,11 +2,10 @@
 //! acts on. Whisper is a function that notes what it was given; people are tones (`listen::tests`).
 
 use super::listen::tests::{model, room, talk, ANA, OWNER};
-use super::tests::{reads_with, silent_session};
+use super::tests::{reads_with, silent_session, SOON};
 use super::*;
 
 const RATE: f32 = audio::WHISPER_RATE as f32;
-const SOON: Duration = Duration::from_secs(10);
 
 struct Office {
     s: Session,

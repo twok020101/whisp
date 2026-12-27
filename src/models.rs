@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 
-use crate::config::{self, Config, Models, OLD_SPEECH_MODEL, SPEECH_MODEL};
+use crate::config::{self, Config, Models, HINDI_MODEL, OLD_SPEECH_MODEL, SPEECH_MODEL};
 use crate::stt::Transcriber;
 
 pub struct ModelFile {
@@ -28,15 +28,27 @@ pub struct ModelFile {
 const SPEECH_MODEL_URL: &str = "https://github.com/twok020101/whisp/releases/download/speech-model-1/ggml-large-v3-turbo-whisp-q5_0.bin";
 const SPEECH_MODEL_SHA256: &str = "839d87a8b9a60795f6ffeb06f778e30c626dd6665556edf64fc124d58db322df";
 
+/// The same for the model that hears the Hindi in a meeting (TheWhisper, made smaller).
+const HINDI_MODEL_URL: &str = "https://github.com/twok020101/whisp/releases/download/hindi-model-1/ggml-large-v3-turbo-thewhisper-q5_0.bin";
+const HINDI_MODEL_SHA256: &str = "dde6a0548179a15e2af15e129456fec89b070a0934f6a2e997e464057c877ad4";
+
 fn whisper_file(name: &str) -> ModelFile {
-    let own = name == SPEECH_MODEL;
+    // The two whisp publishes itself, and anything else from whisper.cpp's own collection.
+    let ours = [(SPEECH_MODEL, SPEECH_MODEL_URL, SPEECH_MODEL_SHA256), (HINDI_MODEL, HINDI_MODEL_URL, HINDI_MODEL_SHA256)];
+    let ours = ours.iter().find(|(file, ..)| *file == name);
     ModelFile {
-        url: if own { SPEECH_MODEL_URL.into() } else { format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}") },
+        url: ours.map_or_else(|| format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{name}"), |(_, url, _)| (*url).into()),
         min_bytes: if name.contains("tiny") { 30_000_000 } else { 100_000_000 },
         name: name.to_owned(),
         archive: false,
-        sha256: own.then_some(SPEECH_MODEL_SHA256),
+        sha256: ours.map(|(.., sha256)| *sha256),
     }
+}
+
+/// The model for the Hindi in a meeting, when this Mac is to have one. It is not among `wanted`:
+/// most people never need it, so it comes down the first time a meeting has Hindi in it.
+pub fn hindi(models: &Models) -> Option<ModelFile> {
+    models.hindi_path().map(|_| whisper_file(models.hindi.trim()))
 }
 
 pub fn wanted(models: &Models) -> Vec<ModelFile> {
@@ -204,6 +216,22 @@ pub async fn change_over(models: Models, stt: Arc<Transcriber>) {
     }
 }
 
+/// Brings down the model for Hindi once meetings had half a minute of Hindi in them. Until it is
+/// here, and on a Mac that never hears Hindi, whisp's own model does everything.
+pub async fn hindi_when_heard(models: Models, stt: Arc<Transcriber>) {
+    let Some(file) = hindi(&models) else { return };
+    if models.dir.join(&file.name).exists() {
+        return;
+    }
+    stt.hindi_missed().await;
+    log::info!("meetings have Hindi in them: downloading the model that hears Hindi better (about 570 MB, once)");
+    while let Err(e) = fetch_quietly(&models, &file).await {
+        log::info!("the model for Hindi is not here yet: {e:#}");
+        tokio::time::sleep(TRY_AGAIN).await;
+    }
+    log::info!("the model for Hindi is here: meetings use it from the next Hindi sentence on");
+}
+
 async fn download(file: &ModelFile, dest: &Path) -> Result<()> {
     println!("↓ {} from {}", file.name, file.url);
     let resp = reqwest::get(&file.url).await?.error_for_status()?;
@@ -284,6 +312,12 @@ mod tests {
         assert!(w[0].sha256.is_some());
         let stock = &wanted(&Models { whisper: "ggml-small.bin".into(), ..Models::default() })[0];
         assert!(stock.url.ends_with("ggerganov/whisper.cpp/resolve/main/ggml-small.bin") && stock.sha256.is_none());
+        // The model for Hindi is whisp's own publication too, and is not fetched with the rest.
+        let hindi = hindi(&m).expect("on by default");
+        assert!(hindi.url.starts_with("https://github.com/twok020101/whisp/") && hindi.url.ends_with(&format!("/{HINDI_MODEL}")) && hindi.sha256.is_some());
+        assert!(w.iter().all(|f| f.name != HINDI_MODEL));
+        assert!(super::hindi(&Models { hindi: String::new(), ..Models::default() }).is_none(), "turned off");
+        assert!(super::hindi(&Models { whisper: "ggml-small.bin".into(), ..Models::default() }).is_none(), "not beside another model");
         assert!(w[1].url.contains("whisper-vad"));
         assert!(w[2].archive && w[2].url.ends_with("pyannote-segmentation-3-0.tar.bz2"));
         assert!(w[3].url.ends_with("campplus_sv_zh_en_16k-common_advanced.onnx"));

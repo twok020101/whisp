@@ -253,6 +253,10 @@ pub struct Models {
     pub dir: PathBuf,
     /// Whisper model file name (ggml format).
     pub whisper: String,
+    /// A second Whisper model, for the Hindi in a meeting (docs/speech-model.md). Downloaded the
+    /// first time a meeting has Hindi in it, and only used beside whisp's own model. Empty: one
+    /// model for everything.
+    pub hindi: String,
     /// Voice activity model file name (ggml Silero), used to skip silence in meetings.
     pub vad: String,
     /// Speaker segmentation model folder (sherpa-onnx pyannote), for telling voices apart.
@@ -338,6 +342,8 @@ impl Default for Meeting {
 
 /// whisp's own speech model (docs/speech-model.md).
 pub const SPEECH_MODEL: &str = "ggml-large-v3-turbo-whisp-q5_0.bin";
+/// The model that hears Hindi best, for the Hindi in a meeting (docs/speech-model.md).
+pub const HINDI_MODEL: &str = "ggml-large-v3-turbo-thewhisper-q5_0.bin";
 /// The one whisp used up to 2.6: OpenAI's Whisper as it is.
 pub const OLD_SPEECH_MODEL: &str = "ggml-large-v3-turbo-q5_0.bin";
 
@@ -346,6 +352,7 @@ impl Default for Models {
         Self {
             dir: data_dir().join("models"),
             whisper: SPEECH_MODEL.into(),
+            hindi: HINDI_MODEL.into(),
             vad: "ggml-silero-v5.1.2.bin".into(),
             segmentation: "sherpa-onnx-pyannote-segmentation-3-0".into(),
             speaker_embedding: "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx".into(),
@@ -374,6 +381,11 @@ impl Default for Llm {
 impl Models {
     pub fn whisper_path(&self) -> PathBuf {
         self.dir.join(&self.whisper)
+    }
+    /// Where the model for Hindi is or will be. None when it is off, or the main model is not
+    /// whisp's own: a Mac given a smaller model should not load a large one beside it.
+    pub fn hindi_path(&self) -> Option<PathBuf> {
+        (!self.hindi.trim().is_empty() && self.whisper == SPEECH_MODEL).then(|| self.dir.join(self.hindi.trim()))
     }
     pub fn segmentation_path(&self) -> PathBuf {
         self.dir.join(&self.segmentation).join("model.onnx")

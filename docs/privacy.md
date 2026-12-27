@@ -40,7 +40,7 @@ happens the next time it starts. The last ten requests to the voice agent are ke
 | Host | Why | How to avoid it |
 |---|---|---|
 | `huggingface.co` | Downloads the voice activity model, the wake-word model, the natural voice and any other Whisper model you choose, the first time each is needed | Copy the files in with `whisp models pull --from <folder>` |
-| `github.com` (and the hosts its downloads redirect to) | Downloads [whisp's speech model](speech-model.md), the speaker models, the GPU library for the natural voice, and updates for a copy that was not installed through npm | Same as above; `[update] auto = "off"` |
+| `github.com` (and the hosts its downloads redirect to) | Downloads [whisp's speech model](speech-model.md) and, once your meetings have Hindi in them, the one for Hindi, the speaker models, the GPU library for the natural voice, and updates for a copy that was not installed through npm | Same as above; `[update] auto = "off"` |
 | `raw.githubusercontent.com` | Once a day, LiteLLM's public model price list (the one `ccusage` reads), for the cost estimates | `[update] auto = "off"`; the price list built into whisp is used |
 | `registry.npmjs.org` | Once a day, asks which version is the latest. A newer one is installed through `npm` | `[update] auto = "off"` |
 

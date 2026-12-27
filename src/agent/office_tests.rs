@@ -7,11 +7,10 @@ use super::ears::{tests::{in_a_room, speech, Outcome}, Ears, Guard, Whose};
 use super::listen::tests::{model, room, talk, ANA, OWNER};
 use super::meant::testing::{lines, OFFICE_TALK};
 use super::overhear::{Overhear, Said};
-use super::tests::{mic_for, reads_with, Desk, Order};
+use super::tests::{mic_for, reads_with, Desk, Order, SOON};
 use super::*;
 
 const RATE: usize = audio::WHISPER_RATE as usize;
-const SOON: Duration = Duration::from_secs(10);
 const ASKED: &str = "Mail the March budget to Asha.";
 
 const SEND: &str = "press \"Send\" in Mail (send)";
@@ -246,12 +245,19 @@ impl Office {
             assert!(started.elapsed() < SOON);
             std::thread::sleep(Duration::from_millis(2));
         }
-        // Ten times as fast as in life: the microphone is open for a second here, not for ten.
+        // A second of sound each time whisp looks, ten times as fast as in life. With a clock of its
+        // own this was too slow for whisp on a slow Mac, or too fast: the next words came before it
+        // had asked again.
+        let question = &s.core.tools.question;
         let hears = |sound: &[f32]| {
-            for piece in sound.chunks(RATE / 10) {
+            for piece in sound.chunks(RATE) {
+                let looks = question.looks();
                 mic.push(piece);
-                if closed.recv_timeout(Duration::from_millis(10)).is_ok() {
-                    return false;
+                while question.looks() == looks {
+                    if closed.recv_timeout(Duration::from_millis(1)).is_ok() {
+                        return false;
+                    }
+                    assert!(started.elapsed() < SOON);
                 }
             }
             true
@@ -269,7 +275,6 @@ impl Office {
             open = open && hears(&room(2.0));
         }
         while open {
-            assert!(started.elapsed() < 2 * SOON);
             open = hears(&room(1.0));
         }
         // The microphone is closed. Without an answer the question stands on the card.

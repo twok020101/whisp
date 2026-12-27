@@ -3327,7 +3327,7 @@ mod tests {
             let _ = self.0.send(user.to_owned());
             let started = Instant::now();
             while !cancel.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < Duration::from_secs(20), "never stopped");
+                assert!(started.elapsed() < 2 * SOON, "never stopped");
                 std::thread::sleep(Duration::from_millis(5));
             }
             Ok("Let me see.".into())
@@ -3441,7 +3441,7 @@ mod tests {
             let mut said = String::new();
             let started = Instant::now();
             while !cancel.load(Ordering::Relaxed) {
-                assert!(started.elapsed() < Duration::from_secs(30), "no more orders");
+                assert!(started.elapsed() < 2 * SOON, "no more orders");
                 match self.orders.recv_timeout(Duration::from_millis(5)) {
                     Ok(Order::Step(command)) => {
                         self.tools.meanwhile.new_reply();
@@ -3512,8 +3512,11 @@ mod tests {
         pub fn answers(&mut self, text: &'static str) {
             self.order(Order::Say(text));
             self.order(Order::Finish);
+            // The last sentence is handed over after the model has finished. A test that silenced the
+            // voice before that waited for a sentence that is held and never ends.
+            let last = text.rsplit(' ').next().unwrap();
             let started = Instant::now();
-            while self.s.core.tools.meanwhile.is_open() || !self.s.speaker.speaking() || self.left().is_empty() {
+            while self.s.core.tools.meanwhile.is_open() || !self.s.speaker.speaking() || !self.left().ends_with(last) {
                 assert!(started.elapsed() < SOON);
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -3541,7 +3544,9 @@ mod tests {
         Input::Heard(Request::new(Kind::Key, text.into(), None))
     }
 
-    const SOON: Duration = Duration::from_secs(10);
+    /// Longer than anything here takes, also on GitHub's Macs, which are five times as slow as a
+    /// laptop and stopped a release at ten seconds. Only a test that hangs waits this long.
+    pub(super) const SOON: Duration = Duration::from_secs(60);
 
     #[test]
     fn talk_beside_a_task_never_replaces_or_stops_it() {
@@ -3769,17 +3774,8 @@ mod tests {
         /// It answered, and the ear is open for a moment. `asked`: with a question.
         fn after(name: &str, asked: bool) -> Self {
             let mut d = Self::new(name, "what is on today?");
-            d.order(Order::Say(if asked { "Two match. March or April?" } else { "One meeting, at five." }));
-            d.order(Order::Finish);
+            d.answers(if asked { "Two match. March or April?" } else { "One meeting, at five." });
             // The voice is held in these tests: it was said, as far as they go.
-            let started = Instant::now();
-            while !d.s.speaker.speaking() {
-                assert!(started.elapsed() < SOON);
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            while d.s.core.tools.meanwhile.is_open() {
-                std::thread::sleep(Duration::from_millis(5));
-            }
             d.s.speaker.stop();
             assert!(d.ends(), "it listens for a reply");
             d.s.working = None;
