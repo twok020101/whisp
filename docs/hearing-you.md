@@ -274,7 +274,9 @@ tell, stops, replaces or confirms anything by itself. One in ten makes it pause 
 - **Long pauses in the middle of a request.** After 2.2 seconds, or sooner after words that sound
   finished ("find the invoice from last week … and forward it"), the first half is sent.
 - **A pause after the name.** After a second of silence the name is read by itself. About one time in
-  ten the bigger model doesn't recognise it, and whisp goes back to waiting without a word.
+  ten the bigger model doesn't recognise it. There is no chime then, but whisp goes on listening for
+  eight seconds: say your request. If Whisper leaves the name out of that too, clear words still
+  count, unless they start like the sentences it mistakes for the name ("Hey, what's up?").
 - **The seconds after an answer.** A colleague's sentence can use them up: nothing comes of it, but
   whisp no longer listens. Use the name or the key.
 - **No voice model on the Mac** (`whisp models pull` fetches it). It then goes by loudness and words

@@ -969,3 +969,16 @@ fn a_reply_that_was_due_while_they_went_on_is_listened_for_afterwards() {
     assert!(o.d.told().contains("<went_on>"));
     o.d.s.on_escape();
 }
+
+#[test]
+fn corrections_it_was_not_sure_of_are_answered_once_when_there_were_too_many() {
+    let mut o = Office::at_work("too-many-doubts", true);
+    let doubts = |o: &Office| o.d.s.working.as_ref().unwrap().doubts;
+    for (n, said) in [(1, "No, the April file."), (2, "No, the other folder."), (3, "No, the last sheet."), (4, "No, the first page."), (4, "No, the big chart.")] {
+        o.d.hears(Kind::CutIn, said, Is::Unsure);
+        // The fourth is told on the card what it takes, and the ones after it say nothing new.
+        assert_eq!(doubts(&o), n, "{said}");
+    }
+    let handed = o.d.s.core.tools.meanwhile.before_step(&AtomicBool::new(false)).unwrap();
+    assert!(handed.contains("the last sheet") && !handed.contains("the first page") && !handed.contains("the big chart"), "{handed}");
+}
