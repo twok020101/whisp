@@ -65,8 +65,8 @@ TheWhisper as it is, only made smaller. The average above is there for the sake 
 and it costs Hindi. The English stretches, and everything outside meetings, stay with whisp's own
 model. The second model is about 570 MB. whisp downloads it by itself once your meetings had half
 a minute of Hindi in them, so a Mac that never hears Hindi never gets it; it is loaded only while
-a meeting has Hindi in it and takes about as much memory as the first for that time; and it is
-used beside whisp's own model only. `[models] hindi = ""` or Settings → Models → Hindi in meetings
+a meeting has Hindi in it and takes about 550 MB of memory for that time; and it is used beside
+whisp's own model only. `[models] hindi = ""` or Settings → Models → Hindi in meetings
 keeps to one model, and `whisp models pull --hindi` downloads it at once.
 
 Words written wrong, counting a word as right in either script when it sounds the same:
@@ -89,6 +89,11 @@ wrong, but writes every English sentence of the made-up meeting in Hindi letters
 The recordings are from [indic-diarbench](https://huggingface.co/datasets/sarvamai/indic-diarbench)
 (CC BY 4.0). All of it was measured on a Linux computer with whisp's own code, except the 2.6
 column, which is that model read 15 seconds at a time by a test script.
+
+On a MacBook Air (M3, 16 GB) with the second model, whisp reads these conversations 3.1 times
+faster than they are spoken and takes 1.4 GB of memory at the peak: 4.0 times and 0.8 GB with one
+model, 3.7 times and 0.8 GB with 2.7.0. The more often a meeting changes language, the more work
+it is.
 
 ## Silence
 
