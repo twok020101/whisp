@@ -117,6 +117,12 @@ pub struct Listen {
     pass: Option<Pass>,
     /// A reading had the name in it, so it needn't be read by itself (again).
     named: bool,
+    /// So many seconds of their words were read without it. With more of them read the same way it was
+    /// a `false_call`.
+    unnamed_s: Option<f32>,
+    false_call: bool,
+    /// Where in `sound` the last reading began.
+    looked: usize,
     last: Option<(Vec<Range<usize>>, String)>,
     /// Somebody else said something to somebody else while it waited for them.
     others: bool,
@@ -125,7 +131,7 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None, others: false }
+        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, unnamed_s: None, false_call: false, looked: 0, last: None, others: false }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -213,6 +219,9 @@ impl Listen {
             }
             _ => Step::Nothing,
         };
+        if self.false_call && !self.named {
+            return Step::Nobody;
+        }
         let Some(floor) = &self.floor else { return news };
         let heard_s = self.sound.len() as f32 / RATE as f32;
         match floor.now() {
@@ -221,7 +230,7 @@ impl Listen {
             Now::Done => return Step::Done,
             // They have paused, and what counts as theirs is no longer what was read (somebody else's last syllable
             // has gone from it): it is read again now, not once they have finished.
-            Now::Talking if self.paused() => self.start_reading(self.yours()),
+            Now::Talking if self.paused() || self.unnamed_so_far() => self.start_reading(self.yours()),
             Now::Talking => {}
             now => {
                 let alone = self.last.as_ref().filter(|(of, _)| of.is_empty());
@@ -238,6 +247,25 @@ impl Listen {
             }
         }
         news
+    }
+
+    /// They talk on without a pause to read them in, and nobody has read whisp's name yet.
+    fn unnamed_so_far(&self) -> bool {
+        const LOOKS_EVERY: usize = 5 * RATE;
+        self.begin.opened == Opened::Wake && !self.named && self.sound.len() - self.looked >= LOOKS_EVERY
+    }
+
+    /// Their words were read, and whisp's name isn't in them. That may be a slip of Whisper's, once.
+    /// Without it in a second or more on top of that, somebody's "they whisper all day" sounded like it:
+    /// they may talk on for long, and while whisp listens to that nobody can call it.
+    fn has_no_name(&mut self, of: &[Range<usize>], text: &str) {
+        const MORE_S: f32 = 1.0;
+        // (Clear words may be a request that Whisper left the name out of.)
+        if self.begin.opened != Opened::Wake || of.is_empty() || text.trim().is_empty() || wake::nameless(text).is_some() {
+            return;
+        }
+        let read_s = focus::seconds(of);
+        self.false_call |= read_s >= *self.unnamed_s.get_or_insert(read_s) + MORE_S;
     }
 
     /// The time for a first word is over.
@@ -336,6 +364,7 @@ impl Listen {
             let _ = tell.send(read(&sound));
         });
         if started.is_ok() {
+            self.looked = self.sound.len();
             self.pass = Some(Pass { upto: self.sound.len(), of, text });
         }
     }
@@ -356,6 +385,9 @@ impl Listen {
             floor.words(pass.upto.saturating_sub(self.anew), if self.begin.by_words { asked.as_deref().unwrap_or("") } else { "" });
         }
         self.named |= asked.is_some();
+        if !self.named {
+            self.has_no_name(&pass.of, &text);
+        }
         self.last = Some((pass.of, text));
         Step::Read(asked)
     }

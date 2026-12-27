@@ -1020,7 +1020,7 @@ fn after_an_answer_the_name_gets_anybody_in() {
         o.opens(Kind::FollowUp, vec![]);
         o.d.s.recording.as_ref().unwrap().spoke.store(spoke, Ordering::Relaxed);
         o.takes(Event::Tick);
-        assert!(!o.d.s.busy.load(Ordering::Relaxed), "nobody listens for the name");
+        assert_eq!(o.d.s.busy.load(Ordering::Relaxed), spoke, "whether nobody listens for the name");
         o.takes(Event::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE))));
         // (There is no microphone here, so the name's own recording doesn't begin.) Once the asker has begun,
         // the name is among their words.
@@ -1124,4 +1124,61 @@ fn a_stop_counts_however_the_half_before_it_is_read_the_second_time() {
         assert_eq!(o.d.s.current.load(Ordering::Relaxed), 0, "not stopped by {whole:?}");
         o.d.s.on_escape();
     }
+}
+
+#[test]
+fn a_false_call_is_over_soon_however_long_they_talk_on() {
+    // Something they said sounded like the name. Nobody can call whisp until that is over, and its voice waits.
+    let mut no_breath = room(60.0);
+    talk(&mut no_breath, ANA, NEAR, 0.0, 60.0);
+    for voice in [true, false] {
+        for sound in [&minute(ANA, 60.0), &no_breath] {
+            let mut o = Office::new("false-call", voice);
+            o.line(ANA, "They whisper all day about the budget.");
+            let (mic, listen) = o.opens(Kind::Wake, name(ANA));
+            let over = sound.chunks(RATE / 10).position(|fresh| {
+                mic.push(fresh);
+                let mut listen = listen.lock().unwrap();
+                let step = listen.step(&mic, true);
+                listen.settle();
+                matches!(step, Step::Done | Step::Nobody)
+            });
+            assert!(over.is_some_and(|tenths| tenths <= 105), "voice model: {voice}, {over:?}");
+        }
+    }
+    // A name that was read wrong once is no false call.
+    let mut o = Office::new("misread-once", true);
+    let mut sound = room(12.0);
+    [(0.3, 1.2), (1.8, 4.0)].into_iter().for_each(|(from, to)| talk(&mut sound, OWNER, NEAR, from, to));
+    let reads = |sound: &[f32]| if seconds_of(OWNER, sound) < 2.2 { "Hey, what's open" } else { "Hey Wisp, open the budget sheet." };
+    reads_with(&o.d.s.stt, Arc::new(move |sound| (reads(sound).into(), 0.9)));
+    assert_eq!(o.records(Kind::Wake, name(OWNER), &sound), Step::Done);
+    assert!(o.d.told().contains("open the budget sheet"));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn after_wait_a_colleague_who_talks_on_holds_the_task_for_half_a_minute_at_most() {
+    let mut o = Office::at_work("wait-for-ever", false);
+    let id = o.d.id();
+    o.asks(Kind::Wake, OWNER, "Hey Wisp, wait.");
+    assert!(o.d.s.pausing.is_some());
+    o.line(ANA, "So I told him that the numbers are fine and he said they are not.");
+    let (mic, listen) = o.opens(Kind::More, vec![]);
+    for fresh in minute(ANA, 30.5).chunks(RATE / 10) {
+        mic.push(fresh);
+        let mut listen = listen.lock().unwrap();
+        assert!(!matches!(listen.step(&mic, true), Step::Done | Step::Nobody), "without a voice model it may be the asker");
+        listen.settle();
+    }
+    o.takes(Event::Tick);
+    assert!(o.d.s.recording.is_some());
+    let half_a_minute = Instant::now().checked_sub(Duration::from_millis(30_500));
+    o.d.s.recording.as_mut().unwrap().began = half_a_minute.unwrap();
+    o.takes(Event::Tick);
+    assert!(o.d.s.recording.is_none() && o.d.s.hearing == 1);
+    let words = o.d.rx.recv_timeout(SOON).unwrap();
+    o.takes(words);
+    assert!(o.goes_on(id) && o.d.s.pausing.is_none() && !o.d.s.speaker.held(Hold::Waiting) && !o.d.s.speaker.held(Hold::Listening));
+    o.d.s.on_escape();
 }

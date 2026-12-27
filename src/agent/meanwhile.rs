@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// "Wait" never holds a step longer than this, whatever happens to the one who should let go.
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
+pub const LONGEST_WAIT: Duration = Duration::from_secs(30);
 /// Steps kept for "carry on".
 const STEPS_KEPT: usize = 20;
 

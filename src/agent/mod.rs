@@ -2007,9 +2007,9 @@ impl Session {
             if self.recording.is_none() && self.hearing == 0 && self.speaker.held(Hold::Listening) {
                 self.give_floor_back();
             }
-            // The wake word stays on while whisp works and talks, and in calls: only a recording that
-            // somebody asked for turns it off.
-            let busy = self.recording.as_ref().is_some_and(|r| r.kind != Kind::FollowUp);
+            // The wake word stays on while whisp works and talks, and in calls. Only a recording turns it off,
+            // and one that whisp opened after an answer not before the asker says something in it (`meter`).
+            let busy = self.recording.as_ref().is_some_and(|r| r.kind != Kind::FollowUp || r.spoke.load(Ordering::Relaxed));
             self.busy.store(busy, Ordering::Relaxed);
             // In a call everything said is for the others there: only the name and the key count.
             let goes_on = self.goes_on.as_ref().is_some_and(|on| on.sure);
@@ -2588,9 +2588,10 @@ impl Session {
         let hearing = Hearing { cfg: self.cfg.clone(), stt: self.stt.clone(), around: self.around.clone(), kind, voice: source.voice(), answer: false };
         let listen = self.listen(&hearing, &source, &meter_stop);
         {
-            let (mic, listen, stop, free, spoke, tx) = (source.buffer(), listen.clone(), meter_stop.clone(), free.clone(), spoke.clone(), self.tx.clone());
+            let (mic, listen, stop, free, tx) = (source.buffer(), listen.clone(), meter_stop.clone(), free.clone(), self.tx.clone());
+            let (spoke, busy) = (spoke.clone(), self.busy.clone());
             let chime = self.cfg.dictation.sounds && kind == Kind::Wake;
-            std::thread::Builder::new().name("whisp-agent-meter".into()).spawn(move || meter(id, &listen, &mic, &stop, &free, &spoke, chime, &tx)).ok();
+            std::thread::Builder::new().name("whisp-agent-meter".into()).spawn(move || meter(id, &listen, &mic, &stop, &free, (&spoke, &busy), chime, &tx)).ok();
         }
         // Get the brain and the speech model ready while the user speaks.
         {
@@ -2752,6 +2753,12 @@ impl Session {
             self.end_pause();
             self.go_on();
         }
+        // "Wait", and somebody talks on and on: the task and the voice have waited long enough for the rest.
+        if self.recording.as_ref().is_some_and(|r| r.kind == Kind::More && r.began.elapsed() > meanwhile::LONGEST_WAIT) {
+            if let Some(rec) = self.recording.take() {
+                self.finish(rec, Ended::Sent);
+            }
+        }
         let idle = self.recording.is_none() && self.working.is_none() && !self.speaker.speaking();
         if self.ticks % 3 == 0 {
             let state = platform::call_state(&self.cfg.meeting.apps).unwrap_or_default();
@@ -2809,8 +2816,8 @@ fn meter(
     mic: &SharedBuffer,
     stop: &AtomicBool,
     free: &AtomicBool,
-    // Set once something was said, for the key.
-    spoke: &AtomicBool,
+    // Set once something was said: for the key, and so that the name in it is not taken for one more call.
+    (spoke, busy): (&AtomicBool, &AtomicBool),
     // Sound a chime when only the name was said.
     mut chime: bool,
     tx: &Sender<Event>,
@@ -2845,6 +2852,9 @@ fn meter(
             _ => {}
         }
         spoke.store(listen.spoke(), Ordering::Relaxed);
+        if listen.spoke() && !stop.load(Ordering::Relaxed) {
+            busy.store(true, Ordering::Relaxed);
+        }
         crowded |= listen.crowded();
         push_level(&mut levels, display_level(listen.level()));
         drop(listen);

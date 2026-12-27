@@ -293,9 +293,10 @@ fn a_name_read_wrong_ends_no_recording_and_what_follows_decides() {
         let listen = o.s.listen(&hearing, &source, &stop.0);
         let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
         let (tx, over) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
         let metered = {
-            let (mic, listen, stop, free, spoke) = (o.mic.clone(), listen.clone(), stop.0.clone(), free.clone(), spoke.clone());
-            std::thread::spawn(move || meter(1, &listen, &mic, &stop, &free, &spoke, false, &tx))
+            let (mic, listen, stop, free, spoke, busy) = (o.mic.clone(), listen.clone(), stop.0.clone(), free.clone(), spoke.clone(), busy.clone());
+            std::thread::spawn(move || meter(1, &listen, &mic, &stop, &free, (&spoke, &busy), false, &tx))
         };
         o.mic.push(&room(1.5));
         let started = Instant::now();
@@ -305,6 +306,7 @@ fn a_name_read_wrong_ends_no_recording_and_what_follows_decides() {
         }
         assert!(over.recv_timeout(Duration::from_millis(400)).is_err(), "that ends nothing");
         assert_eq!(o.read.lock().unwrap().len(), 1, "nor is it read again");
+        assert!(!busy.load(Ordering::Relaxed));
         let mut rest = room(6.0);
         talk(&mut rest, OWNER, -20.0, 0.3, 2.3);
         o.mic.push(&rest);
