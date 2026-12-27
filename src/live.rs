@@ -428,20 +428,17 @@ mod tests {
         let tone = move |secs: f32, amp: f32| -> Vec<f32> {
             (0..(secs * rate as f32) as usize).map(|i| amp * (i as f32 * 0.07).sin() * if i % 1600 < 800 { 1.0 } else { 0.6 }).collect()
         };
-        let feeder = std::thread::spawn(move || {
-            let started = Instant::now();
-            // 0.3 s of room, 1 s of "speech", then quiet, in 100 ms pieces like a real mic.
-            let script = [tone(0.3, 0.002), tone(1.0, 0.2), tone(3.0, 0.002)].concat();
-            for chunk in script.chunks(rate as usize / 10) {
-                buffer.push(chunk);
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            started
-        });
+        // 0.3 s of room, 1 s of "speech", then quiet, in 100 ms pieces like a real mic.
+        let script = [tone(0.3, 0.002), tone(1.0, 0.2), tone(3.0, 0.002)].concat();
+        for chunk in script.chunks(rate as usize / 10) {
+            buffer.push(chunk);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // It had two seconds of quiet more than it needs. The wait is counted from here: on a busy
+        // Mac the pieces come at half the speed, and five seconds from the start weren't enough.
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("auto-stop");
         assert_eq!(got.0, 7);
         drop(session);
-        let _ = feeder.join();
     }
 
     /// Colleagues talking behind you: words 16 dB below your voice, with gaps between them.
