@@ -71,6 +71,15 @@ impl Queue {
         }
         s.marks.iter().take_while(|(at, _)| *at <= s.taken).last().map(|(_, t)| t.clone())
     }
+    /// The sentences not heard to their end yet, the one being heard first.
+    pub fn left(&self) -> Vec<String> {
+        let s = self.sound();
+        if s.waiting.is_empty() {
+            return Vec::new();
+        }
+        let begun = s.marks.iter().take_while(|(at, _)| *at <= s.taken).count();
+        s.marks.iter().skip(begun.saturating_sub(1)).map(|(_, t)| t.clone()).collect()
+    }
     /// Falls silent within milliseconds, keeping what was still to be said.
     pub fn hold(&self) {
         self.sound().held = true;
@@ -238,6 +247,7 @@ mod tests {
         q.extend(&vec![0.5; 2_000]);
         q.mark("Two.");
         q.extend(&vec![0.25; 2_000]);
+        assert_eq!(q.left(), ["One.", "Two."]);
         assert_eq!(play(&q, 1_000)[999], 0.5);
         assert_eq!(q.saying().as_deref(), Some("One."));
         q.hold();
@@ -250,8 +260,10 @@ mod tests {
         assert!(on[10..].iter().all(|x| *x == 0.5));
         play(&q, 200);
         assert_eq!(q.saying().as_deref(), Some("Two."));
+        assert_eq!(q.left(), ["Two."]);
         q.clear();
         assert_eq!(q.saying(), None);
+        assert!(q.left().is_empty());
         assert!(play(&q, 10).iter().all(|x| *x == 0.0));
     }
 

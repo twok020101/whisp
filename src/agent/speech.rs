@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Cuts streamed text into pieces worth speaking: whole sentences, or a long clause.
 #[derive(Debug, Default)]
@@ -141,7 +141,7 @@ pub fn speakable(text: &str) -> String {
     joined.trim_start_matches(['-', '•', ' ']).trim().to_owned()
 }
 
-/// Who is keeping the voice quiet. Each lets go of its own hold; the voice goes on when both have.
+/// Who is keeping the voice quiet. Each lets go of its own hold; the voice goes on when all have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Hold {
@@ -149,6 +149,10 @@ pub enum Hold {
     Checking = 1,
     /// The user has the floor: they are being listened to.
     Listening = 2,
+    /// They said "wait", or something that may have been "stop": what comes next decides.
+    Waiting = 4,
+    /// They may be going on with what they asked.
+    GoingOn = 8,
 }
 
 /// Says sentences in order on a background thread. `stop` cuts it off mid-word.
@@ -161,6 +165,8 @@ struct Inner {
     wake: Condvar,
     child: Mutex<Option<Child>>,
     speaking: AtomicBool,
+    /// When it last stopped speaking.
+    silent_since: Mutex<Option<Instant>>,
     /// Bumped by `stop`, so a sentence queued before it is never said after it.
     epoch: AtomicU64,
     voice: String,
@@ -204,6 +210,7 @@ impl Speaker {
             wake: Condvar::new(),
             child: Mutex::new(None),
             speaking: AtomicBool::new(false),
+            silent_since: Mutex::default(),
             epoch: AtomicU64::new(0),
             voice: voice.to_owned(),
             rate: rate.clamp(90, 400),
@@ -239,17 +246,40 @@ impl Speaker {
             q.clear();
         }
         self.inner.audio.clear();
+        if let Ok(mut c) = self.inner.current.lock() {
+            c.clear();
+        }
         if let Ok(mut c) = self.inner.child.lock() {
             if let Some(child) = c.as_mut() {
                 let _ = child.kill();
             }
         }
-        self.inner.speaking.store(false, Ordering::SeqCst);
+        self.inner.fall_silent();
     }
 
     /// True while something is being said or waiting to be.
     pub fn speaking(&self) -> bool {
         self.inner.speaking.load(Ordering::SeqCst)
+    }
+
+    /// It is being heard, or about to be: it has something to say and nobody holds it.
+    pub fn aloud(&self) -> bool {
+        self.speaking() && self.inner.holds.load(Ordering::SeqCst) == 0
+    }
+
+    /// As if it were being heard: there is no sound in a test.
+    #[cfg(test)]
+    pub fn pretends(&self) {
+        self.inner.holds.store(0, Ordering::SeqCst);
+        self.inner.speaking.store(true, Ordering::SeqCst);
+    }
+
+    /// For how long it has been silent. None when it never spoke.
+    pub fn silent_for(&self) -> Option<Duration> {
+        if self.speaking() {
+            return Some(Duration::ZERO);
+        }
+        self.inner.silent_since.lock().unwrap_or_else(|e| e.into_inner()).map(|at| at.elapsed())
     }
 
     /// Falls silent at once but forgets nothing: `release` goes on from the same place.
@@ -291,6 +321,18 @@ impl Speaker {
         self.inner.current.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
+    /// What was not heard to its end yet, the sentence being said first.
+    pub fn left(&self) -> Vec<String> {
+        let mut left = self.inner.audio.left();
+        // Being made into sound, or said by the macOS voice.
+        let current = self.inner.current.lock().map(|c| c.clone()).unwrap_or_default();
+        if !current.is_empty() && self.speaking() && left.last() != Some(&current) {
+            left.push(current);
+        }
+        left.extend(self.inner.queue.lock().map(|q| q.iter().cloned().collect::<Vec<_>>()).unwrap_or_default());
+        left
+    }
+
     /// Waits until everything queued has been said (or `stop` was called).
     pub fn wait(&self) {
         while self.speaking() {
@@ -308,9 +350,15 @@ impl Drop for Speaker {
 }
 
 impl Inner {
+    fn fall_silent(&self) {
+        if self.speaking.swap(false, Ordering::SeqCst) {
+            *self.silent_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+
     fn run(&self) {
         // No voice set: the most natural one installed, else the system's own.
-        let voice = if self.voice.is_empty() && cfg!(target_os = "macos") {
+        let voice = if self.voice.is_empty() && HAS_SAY {
             let list = Command::new("/usr/bin/say").args(["-v", "?"]).stderr(Stdio::null()).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
             let best = best_voice(&list);
             log::info!("agent voice: {}", best.as_deref().unwrap_or("the system voice"));
@@ -332,7 +380,7 @@ impl Inner {
                     // The natural voice runs ahead of the speaker: still speaking until it drains.
                     let playing = natural.playing();
                     if !playing {
-                        self.speaking.store(false, Ordering::SeqCst);
+                        self.fall_silent();
                         if let Ok(mut c) = self.current.lock() {
                             c.clear();
                         }
@@ -499,10 +547,14 @@ fn wav_samples(bytes: &[u8]) -> Vec<f32> {
     Vec::new()
 }
 
+/// The Mac has a voice of its own. Tests say nothing: dozens of them speak at once, and that is
+/// both heard and so much work that a slow Mac has no time left for the tests themselves.
+const HAS_SAY: bool = cfg!(target_os = "macos") && !cfg!(test);
+
 /// The command that says one sentence, where the system has a voice. With an empty sentence,
 /// the caller adds the rest.
 fn voice_command(voice: &str, rate: u32, sentence: &str) -> Option<Command> {
-    if !cfg!(target_os = "macos") {
+    if !HAS_SAY {
         return None;
     }
     let mut cmd = Command::new("/usr/bin/say");
@@ -609,9 +661,12 @@ Lekha               hi_IN    # नमस्ते\n";
     #[test]
     fn stop_clears_the_queue() {
         let sp = Speaker::new("", 200);
+        assert_eq!(sp.silent_for(), None);
         sp.say("hello there");
+        assert_eq!(sp.silent_for(), Some(Duration::ZERO));
         sp.stop();
         sp.wait();
         assert!(!sp.speaking());
+        assert!(sp.silent_for().is_some_and(|s| s < Duration::from_secs(10)));
     }
 }

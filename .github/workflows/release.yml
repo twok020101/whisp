@@ -96,7 +96,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      # whisper.cpp is compiled for the very processor it is built on, and the runners differ: one
+      # that gets another's build from the cache stops at an unknown instruction.
+      - name: Which processor
+        id: cpu
+        run: echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ steps.cpu.outputs.flags }}
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --locked
 

@@ -61,19 +61,11 @@ pub struct Pause {
     speech_s: f32,
     silence_s: f32,
     listened_s: f32,
-    /// Sound must be at least this loud to be speech, however quiet the room (0: `LOUD_ENOUGH`).
-    at_least: f32,
-    /// The voice heard right now is someone else's (`someone_else`): not speech.
-    not_you: bool,
 }
 
 const FLOOR_FRAMES: usize = 30;
 /// Quieter than this is not speech (about -42 dBFS): ordinary talk at a laptop is well above it.
 const LOUD_ENOUGH: f32 = 0.008;
-/// The same for a listener that takes whispers (about -54 dBFS). A whisper reaches the
-/// microphone 20 to 30 dB below talk, so `LOUD_ENOUGH` hears none of it. The sound must
-/// still stand four times above the room, which is what keeps a noisy room from counting.
-pub const WHISPER_ENOUGH: f32 = 0.002;
 /// Frames of speech the level of your voice is taken from (8 s).
 const VOICE_FRAMES: usize = 80;
 
@@ -94,21 +86,6 @@ impl Pause {
         Self { quieter_db, ..Self::default() }
     }
 
-    /// A detector that takes whispers as speech, and leaves telling you from others to
-    /// `someone_else` (the voiceprint), since a whisper is far quieter than your own talk.
-    pub fn for_whispers() -> Self {
-        Self {
-            at_least: WHISPER_ENOUGH,
-            ..Self::default()
-        }
-    }
-
-    /// Says whether the voice heard right now is someone else's. While it is, nothing counts
-    /// as speech: other people talking neither start a request nor hold one open.
-    pub fn someone_else(&mut self, yes: bool) {
-        self.not_you = yes;
-    }
-
     /// Feeds one frame (its RMS and length) and says where the dictation is, given the pause
     /// that ends it (`stop_after` seconds; None: pauses never end it, as while the key is held).
     pub fn frame(&mut self, rms: f32, secs: f32, stop_after: Option<f32>) -> Heard {
@@ -118,12 +95,7 @@ impl Pause {
         }
         self.recent.push_back(rms);
         let floor = self.recent.iter().copied().fold(f32::MAX, f32::min);
-        let at_least = if self.at_least > 0.0 {
-            self.at_least
-        } else {
-            LOUD_ENOUGH
-        };
-        let mut speech = rms > (floor * 4.0).max(at_least) && !self.not_you;
+        let mut speech = rms > (floor * 4.0).max(LOUD_ENOUGH);
         if let (true, Some(q)) = (speech, self.quieter_db) {
             if self.voices.len() >= VOICE_FRAMES {
                 self.voices.pop_front();
@@ -164,10 +136,6 @@ impl Pause {
     /// How long it has been quiet, in seconds.
     pub fn silence_seconds(&self) -> f32 {
         self.silence_s
-    }
-
-    pub fn heard_speech(&self) -> bool {
-        self.speech_s >= 0.3
     }
 }
 
@@ -266,7 +234,7 @@ fn meter(
         };
         status::set_auto_stop_in(countdown);
         if show_overlay {
-            overlay::show(&overlay::State {
+            overlay::show_unless(&stop, &overlay::State {
                 phase: overlay::Phase::Listening,
                 text: partial.lock().map(|p| p.clone()).unwrap_or_default(),
                 levels: levels.clone(),
@@ -405,49 +373,6 @@ mod tests {
     }
 
     #[test]
-    fn a_whisper_counts_only_for_a_listener_that_takes_whispers() {
-        // A quiet room (0.0004) and a whisper at 0.003, far below ordinary talk.
-        let mut plain = Pause::default();
-        feed(&mut plain, 0.0004, 1.0, 1.4);
-        feed(&mut plain, 0.003, 2.0, 1.4);
-        assert!(
-            !plain.heard_speech(),
-            "dictation's detector hears no speech in it"
-        );
-        let mut soft = Pause::for_whispers();
-        feed(&mut soft, 0.0004, 1.0, 1.4);
-        assert_eq!(feed(&mut soft, 0.003, 2.0, 1.4), Heard::Talking);
-        assert!(soft.heard_speech());
-        assert_eq!(
-            feed(&mut soft, 0.0004, 1.5, 1.4),
-            Heard::Done,
-            "and the pause after it ends the request"
-        );
-        // A noisy room's own hiss is not a whisper.
-        let mut noisy = Pause::for_whispers();
-        feed(&mut noisy, 0.003, 4.0, 1.4);
-        assert!(!noisy.heard_speech());
-    }
-
-    #[test]
-    fn someone_elses_talk_neither_starts_nor_holds_a_request() {
-        let mut p = Pause::for_whispers();
-        feed(&mut p, 0.0004, 1.0, 1.4);
-        p.someone_else(true);
-        feed(&mut p, 0.05, 3.0, 1.4);
-        assert!(!p.heard_speech(), "a colleague talking is not you speaking");
-        feed(&mut p, 0.0004, 0.2, 1.4);
-        p.someone_else(false);
-        assert_eq!(feed(&mut p, 0.05, 2.0, 1.4), Heard::Talking, "you");
-        p.someone_else(true);
-        assert_eq!(
-            feed(&mut p, 0.05, 1.5, 1.4),
-            Heard::Done,
-            "the colleague carries on: your request has ended"
-        );
-    }
-
-    #[test]
     fn a_pause_after_speech_counts_down_then_finishes() {
         let mut p = Pause::default();
         assert_eq!(feed(&mut p, 0.002, 1.0, 2.0), Heard::Talking, "room noise before speaking");
@@ -482,9 +407,9 @@ mod tests {
     fn a_noisy_room_raises_the_bar() {
         let mut p = Pause::default();
         feed(&mut p, 0.02, 3.0, 2.0);
-        assert!(!p.heard_speech(), "steady fan noise is learned as the floor");
+        assert!(p.speech_seconds() < 0.3, "steady fan noise is learned as the floor");
         feed(&mut p, 0.2, 0.5, 2.0);
-        assert!(p.heard_speech());
+        assert!(p.speech_seconds() >= 0.3);
     }
 
     /// The meter thread end to end, on a fake microphone: speech, then a pause, then AutoStop.
@@ -503,20 +428,17 @@ mod tests {
         let tone = move |secs: f32, amp: f32| -> Vec<f32> {
             (0..(secs * rate as f32) as usize).map(|i| amp * (i as f32 * 0.07).sin() * if i % 1600 < 800 { 1.0 } else { 0.6 }).collect()
         };
-        let feeder = std::thread::spawn(move || {
-            let started = Instant::now();
-            // 0.3 s of room, 1 s of "speech", then quiet, in 100 ms pieces like a real mic.
-            let script = [tone(0.3, 0.002), tone(1.0, 0.2), tone(3.0, 0.002)].concat();
-            for chunk in script.chunks(rate as usize / 10) {
-                buffer.push(chunk);
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            started
-        });
+        // 0.3 s of room, 1 s of "speech", then quiet, in 100 ms pieces like a real mic.
+        let script = [tone(0.3, 0.002), tone(1.0, 0.2), tone(3.0, 0.002)].concat();
+        for chunk in script.chunks(rate as usize / 10) {
+            buffer.push(chunk);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // It had two seconds of quiet more than it needs. The wait is counted from here: on a busy
+        // Mac the pieces come at half the speed, and five seconds from the start weren't enough.
         let got = rx.recv_timeout(Duration::from_secs(5)).expect("auto-stop");
         assert_eq!(got.0, 7);
         drop(session);
-        let _ = feeder.join();
     }
 
     /// Colleagues talking behind you: words 16 dB below your voice, with gaps between them.

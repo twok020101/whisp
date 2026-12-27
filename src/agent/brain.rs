@@ -78,6 +78,9 @@ asked, or when you need one detail from them. Plain words: no Markdown, lists, c
 read out unless asked.
 - They can talk over you. A message marked <cut_in> did: they heard only up to where you broke off. Take what they \
 say as a correction, a question about it, or their next request, and answer that alone.
+- What is said while you work comes to you in the result of a step, marked <meanwhile>: do as the note there says, \
+and call a step that was not run again if it still fits. A message marked <maybe> may have been said to someone else \
+in the room: if it is not for you, reply with nothing at all.
 - A short message right after an exchange continues it. A lone name, a word, or \"no, X\" corrects or \
 completes your last request, or answers what you asked: do that request again with it. If you could not find \
 \"Rowan\" and they say \"Rohan\", look again for Rohan and carry on with what they first asked. Never \
@@ -281,6 +284,7 @@ impl<M: Model> Brain for Conversation<M> {
                     out(&std::mem::take(&mut held));
                 }
             };
+            self.tools.meanwhile.new_reply();
             let reply = match self.model.reply(&self.system, &self.history, &specs, &mut gate, cancel) {
                 Ok(r) => r,
                 Err(e) => {
