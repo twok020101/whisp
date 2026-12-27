@@ -1063,3 +1063,65 @@ fn what_colleagues_say_after_an_answer_shows_that_others_talk() {
     }
     o.d.s.on_escape();
 }
+
+#[test]
+fn a_request_that_is_carried_on_keeps_its_words() {
+    let mut o = Office::at_work("carry-on-and", true);
+    goes_on::tests::ear_of(&o.d.s.stt);
+    o.asks(Kind::Key, OWNER, "Stop.");
+    assert!(o.d.s.stopped.is_some());
+    o.asks(Kind::Key, OWNER, "Carry on.");
+    assert!(o.d.told().contains(ASKED));
+    o.goes_on_to("Carry on. And copy Ravi on it.", &mut no_look);
+    // "Carry on" is no half of a request: it is about one that was whole.
+    assert_eq!(o.d.s.working.as_ref().and_then(|w| w.asked.clone()), Some((Kind::Key, ASKED.to_owned())));
+    assert!(o.d.s.goes_on.is_none());
+    o.asks(Kind::Key, OWNER, "Stop.");
+    o.takes(Event::CarryOn);
+    assert!(o.d.told().contains(ASKED), "and it is still all there");
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_half_whose_turn_comes_while_they_go_on_waits_for_the_rest() {
+    let mut o = Office::at_work("turn-comes", true);
+    goes_on::tests::ear_of(&o.d.s.stt);
+    o.asks(Kind::Key, OWNER, HALF);
+    o.line(OWNER, WHOLE);
+    let mut sound = room(1.5);
+    talk(&mut sound, OWNER, -20.0, 0.2, 1.5);
+    assert_eq!(o.hears_on(&sound, &mut no_look), (15, true));
+    assert!(o.waits());
+    o.answers("Sent.");
+    assert!(o.d.told().contains(HALF));
+    o.d.order(Order::Step("echo half"));
+    o.d.told_nothing();
+    o.goes_on_to(WHOLE, &mut no_look);
+    assert!(o.d.told().contains(WHOLE));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn thanks_after_a_request_is_not_more_of_it() {
+    for more in ["Thanks.", "Okay.", "Okay, thank you."] {
+        let mut o = Office::half("thanks", true);
+        o.goes_on_to(&format!("{HALF} {more}"), &mut no_look);
+        o.hears_on(&room(1.5), &mut no_look);
+        assert!(!o.waits());
+        o.d.order(Order::Step("echo done"));
+        let told = o.d.told();
+        assert!(told.contains("done") && !told.contains("meanwhile"), "{more:?}: {told}");
+        assert_eq!(o.d.s.working.as_ref().and_then(|w| w.asked.clone()).map(|a| a.1).as_deref(), Some(HALF));
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn a_stop_counts_however_the_half_before_it_is_read_the_second_time() {
+    for whole in ["Send Anita message. Stop.", "Send Anita a message stop.", "Send an e to message. Stop.", "Send Anita a a message. Stop."] {
+        let mut o = Office::half("stop-reread", true);
+        o.goes_on_to(whole, &mut no_look);
+        assert_eq!(o.d.s.current.load(Ordering::Relaxed), 0, "not stopped by {whole:?}");
+        o.d.s.on_escape();
+    }
+}

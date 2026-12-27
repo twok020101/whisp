@@ -10,7 +10,7 @@
 //! Only with a voice model on this Mac: without one nobody is ever surely the asker. Whatever else opens a microphone,
 //! talks or asks ends it: the key, the name, Esc, whisp's own voice, a question on the card, a dictation, a call.
 
-use super::after::Then;
+use super::after::{letters, Then};
 use super::*;
 
 /// "They go on" is told again this often: a task never waits for longer than a while on one word of it.
@@ -136,6 +136,8 @@ pub(super) struct GoingOn {
     pub sure: bool,
     /// The half was answered while they talked: a reply may come once this is over.
     pub reply: bool,
+    /// They may be going on right now.
+    waits: bool,
     _ear: MeterStop,
 }
 
@@ -150,7 +152,7 @@ impl Session {
     /// The microphone stays open. Gives what listens to it.
     pub(super) fn listen_on(&mut self, rec: (u64, Kind), mic: Mic, hearing: &Hearing, listen: &Arc<Mutex<Listen>>) -> Ear {
         let ((id, kind), stop, since) = (rec, Arc::new(AtomicBool::new(false)), Instant::now());
-        self.goes_on = Some(GoingOn { id, kind, since, half: None, sure: false, reply: false, _ear: MeterStop(stop.clone()) });
+        self.goes_on = Some(GoingOn { id, kind, since, half: None, sure: false, reply: false, waits: false, _ear: MeterStop(stop.clone()) });
         let (speaker, core, tx) = (self.speaker.clone(), self.core.clone(), self.tx.clone());
         Ear { id, listen: listen.clone(), mic, hearing: hearing.clone(), speaker, core, stop, dictating: crate::status::dictating, tx, told: (None, since) }
     }
@@ -168,11 +170,14 @@ impl Session {
             return;
         }
         let surely = words.kind.asks() || words.kind == Kind::Called || words.whose == Is::Them;
-        let (last, waiting) = (self.ids.load(Ordering::Relaxed), self.queue.len());
+        let (last, waiting, said) = (self.ids.load(Ordering::Relaxed), self.queue.len(), words.text.clone().unwrap_or_default());
         self.core.tools.meanwhile.listen_on(self.never_asks());
         self.on_heard(words);
         let begun = self.working.as_ref().filter(|w| w.id > last && !w.doubt).and_then(|w| w.asked.as_ref().map(|(_, text)| text));
-        let half = begun.or(self.queue.get(waiting).map(|(_, text, _)| text)).filter(|_| surely && self.recording.is_none()).cloned();
+        // ("Carry on" begins on what was asked before that, which isn't what they have just said half of.)
+        let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let just_said = |half: &&String| one_line(&said).contains(&one_line(half));
+        let half = begun.or(self.queue.get(waiting).map(|(_, text, _)| text)).filter(just_said).filter(|_| surely && self.recording.is_none()).cloned();
         match (&mut self.goes_on, half) {
             (Some(on), Some(half)) => {
                 on.half = Some(half);
@@ -190,8 +195,18 @@ impl Session {
 
     /// Task and voice go on. (Where nothing asks first, the task waits for as long as the microphone is open.)
     fn let_go(&mut self) {
-        self.core.tools.meanwhile.listen_on(self.never_asks() && self.works_on_half());
+        if let Some(on) = &mut self.goes_on {
+            on.waits = false;
+        }
+        self.half_waits();
         self.speaker.release(Hold::GoingOn);
+    }
+
+    /// Holds the next step of the task that works on the half, or no step. Also when that task has only just begun,
+    /// because the one before it is done.
+    pub(super) fn half_waits(&self) {
+        let waits = self.goes_on.as_ref().is_some_and(|on| on.waits) || self.never_asks();
+        self.core.tools.meanwhile.listen_on(waits && self.works_on_half());
     }
 
     /// Nobody goes on any more, or something else listens now.
@@ -207,11 +222,9 @@ impl Session {
             // It has begun to answer: what they say now is said over its voice, and heard as that.
             News::Wait { .. } if self.speaker.aloud() => self.close_ear(),
             News::Wait { sure } => {
-                on.sure = sure;
+                (on.sure, on.waits) = (sure, true);
                 self.speaker.hold(Hold::GoingOn);
-                if self.works_on_half() {
-                    self.core.tools.meanwhile.listen_on(true);
-                }
+                self.half_waits();
             }
             News::Free => {
                 on.sure = false;
@@ -242,6 +255,11 @@ impl Session {
         };
         let doing = self.doing(kind);
         let meant = meant::meant(&rest, Now { doing, how: How::Unasked(Is::Them), again: false, more: false });
+        // "Open the report … thanks."
+        if meant == Meant::Nothing {
+            self.let_go();
+            return;
+        }
         if matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. } | Meant::Wait) {
             // "Open the report … stop." The rest is not for the task: it is about it.
             self.close_ear();
@@ -280,22 +298,17 @@ pub(super) const NOTE: &str = "<went_on>They had only paused in what they asked 
      of it. Do what it asks as a whole. What was done for the first half stays done: don't do it again. They may not have heard what you \
      said to it. If the new part was plainly said to somebody else in the room, do nothing and reply with nothing at all.</went_on>\n";
 
-/// What the whole request has that the half hadn't. None when that is nothing. (Read again in one piece, the half may be
-/// written another way.)
+/// What the whole request has that the half hadn't: what comes after as many letters. None when that is nothing. (Read
+/// again in one piece, the half may be written another way, and with a word more or less.)
 fn rest(half: &str, whole: &str) -> Option<String> {
-    let plain = |word: &str| word.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-    let words = |text: &str| text.split_whitespace().filter(|w| !plain(w).is_empty()).count();
-    let (had, all) = (words(half), words(whole));
-    let same = half.split_whitespace().map(plain).filter(|w| !w.is_empty()).eq(whole.split_whitespace().map(plain).filter(|w| !w.is_empty()));
-    if same || all <= had {
-        return None;
-    }
-    let mut said = 0;
-    let from = whole.split_whitespace().position(|w| {
-        said += usize::from(!plain(w).is_empty());
-        said > had
-    })?;
-    Some(whole.split_whitespace().skip(from).collect::<Vec<_>>().join(" "))
+    let (had, words) = (letters(half), whole.split_whitespace().collect::<Vec<_>>());
+    let mut read = 0;
+    let ends = words.iter().map(|word| {
+        read += letters(word);
+        read
+    });
+    let from = std::iter::once(0).chain(ends).enumerate().min_by_key(|(_, read)| read.abs_diff(had))?.0;
+    Some(words[from..].join(" ")).filter(|rest| letters(rest) > 0)
 }
 
 #[cfg(test)]
@@ -322,6 +335,9 @@ pub(super) mod tests {
         assert_eq!(r("Send Anita a message.", "Send Anita a message saying I'm late.").as_deref(), Some("saying I'm late."));
         assert_eq!(r("Open the report.", "Open the report. Stop.").as_deref(), Some("Stop."));
         assert_eq!(r("Open the rapport -", "Open the report, and read it").as_deref(), Some("and read it"), "read another way");
+        assert_eq!(r("Send Anita a message.", "Send Anita message. Stop.").as_deref(), Some("Stop."), "a word less");
+        assert_eq!(r("Send Anita a message.", "Send an e to message. Stop.").as_deref(), Some("Stop."), "a word more");
+        assert_eq!(r("Email Shweta the deck.", "E-mail Sweta the deck. No.").as_deref(), Some("No."));
         assert_eq!(r("Open Chrome.", "open chrome"), None);
         assert_eq!(r("Open Chrome now.", "Open Chrome."), None, "less than there was");
         assert_eq!(r("", "Wait."), Some("Wait.".into()));

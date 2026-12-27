@@ -1973,6 +1973,7 @@ impl Session {
                         self.last_active = Instant::now();
                         if let Some((kind, text, by)) = self.queue.pop_front() {
                             self.begin(Input::Heard(Request { by, ..Request::new(kind, text, self.call.note(kind)) }));
+                            self.half_waits();
                         } else if listen && self.hearing == 0 && self.cfg.agent.follow_up_seconds > 0.0 && self.recording.is_none() && !self.quiet.load(Ordering::Relaxed) && self.call == Call::None {
                             match self.goes_on.as_mut().filter(|on| on.sure) {
                                 Some(on) => on.reply = true,

@@ -172,7 +172,7 @@ impl After {
     }
 }
 
-fn letters(text: &str) -> usize {
+pub fn letters(text: &str) -> usize {
     text.chars().filter(|c| c.is_alphanumeric()).count()
 }
 
