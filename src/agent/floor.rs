@@ -52,7 +52,7 @@ struct Level {
 const LEVEL: Level = Level { per_db: 0.35, even_db: -5.0, least: -2.0, most: 1.0 };
 /// The same when no voice was ever looked at (no model on this Mac): with nothing else to go by,
 /// soft words would be lost.
-const LEVEL_ALONE: Level = Level { per_db: 0.23, even_db: -7.0, least: -1.6, most: 1.6 };
+const LEVEL_ALONE: Level = Level { per_db: 0.234, even_db: -7.0, least: -1.56, most: 1.56 };
 /// So much louder than the owner is known to be says nothing any more, and more than that is
 /// somebody closer: nobody goes from a whisper to full voice.
 const LEVEL_LOUDER_DB: f32 = 14.0;
