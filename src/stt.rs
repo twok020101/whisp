@@ -7,7 +7,7 @@ use std::ffi::{c_int, c_void};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Result};
@@ -79,7 +79,7 @@ pub struct Transcriber {
     /// The last language "auto" was sure of, for clips too short to tell.
     recent: Mutex<Option<(&'static str, Instant)>>,
     /// A model that hears Hindi better, for the Hindi in a meeting (docs/speech-model.md).
-    hindi: Option<Box<Transcriber>>,
+    hindi: OnceLock<Box<Transcriber>>,
     /// Told when meetings had enough Hindi in them and that model was not on this Mac yet.
     hindi_missed: tokio::sync::Notify,
     /// How much Hindi that was so far, in samples.
@@ -104,7 +104,7 @@ impl Transcriber {
             state: Mutex::new(None),
             closed: Default::default(),
             recent: Mutex::new(None),
-            hindi: None,
+            hindi: OnceLock::new(),
             hindi_missed: Default::default(),
             hindi_heard: Default::default(),
         }
@@ -112,15 +112,23 @@ impl Transcriber {
 
     /// With a second model for the Hindi in a meeting, used from the moment its file is there.
     /// It is only loaded while meetings have Hindi in them, so it always frees itself when idle.
-    pub fn with_hindi(mut self, model: Option<PathBuf>) -> Self {
-        let minutes = self.idle_unload.map_or(HINDI_IDLE_MINUTES, |d| (d.as_secs() / 60) as u32);
-        self.hindi = model.map(|m| Box::new(Transcriber::new(m, self.vad_model.clone(), minutes)));
+    pub fn with_hindi(self, model: Option<PathBuf>) -> Self {
+        self.add_hindi(model);
         self
+    }
+
+    /// The same for one that is at work already: it began with a model the second one doesn't go
+    /// with, and changed over since. A second model it has stays.
+    pub fn add_hindi(&self, model: Option<PathBuf>) {
+        let minutes = self.idle_unload.map_or(HINDI_IDLE_MINUTES, |d| (d.as_secs() / 60) as u32);
+        if let Some(m) = model {
+            let _ = self.hindi.set(Box::new(Transcriber::new(m, self.vad_model.clone(), minutes)));
+        }
     }
 
     /// The model for `samples` of Hindi: the second one when it is on this Mac.
     fn for_hindi(&self, samples: usize) -> &Transcriber {
-        match &self.hindi {
+        match self.hindi.get() {
             Some(hindi) if hindi.model.lock().unwrap_or_else(|e| e.into_inner()).exists() => hindi,
             Some(_) => {
                 // A phrase taken for Hindi by mistake is not worth a download of 570 MB.
@@ -132,6 +140,11 @@ impl Transcriber {
             }
             None => self,
         }
+    }
+
+    #[cfg(test)]
+    pub fn heard_hindi(&self, seconds: usize) {
+        self.for_hindi(seconds * WHISPER_RATE as usize);
     }
 
     /// Returns once meetings had enough Hindi in them that the second model would have heard
@@ -163,7 +176,7 @@ impl Transcriber {
                 log::info!("speech model unloaded after {} idle minutes", limit.as_secs() / 60);
             }
         }
-        if let Some(hindi) = &self.hindi {
+        if let Some(hindi) = self.hindi.get() {
             hindi.unload_if_idle();
         }
     }
@@ -175,7 +188,7 @@ impl Transcriber {
         self.closed.store(true, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *guard = None;
-        if let Some(hindi) = &self.hindi {
+        if let Some(hindi) = self.hindi.get() {
             hindi.unload();
         }
     }
@@ -827,10 +840,10 @@ mod tests {
         assert!(std::ptr::eq(stt.for_hindi(seconds(25)), &stt));
         assert!(missed(&stt), "half a minute of it: worth downloading the model");
         std::fs::write(&second, "a model").unwrap();
-        assert!(std::ptr::eq(stt.for_hindi(seconds(60)), &**stt.hindi.as_ref().unwrap()));
+        assert!(std::ptr::eq(stt.for_hindi(seconds(60)), &**stt.hindi.get().unwrap()));
         assert!(!missed(&stt));
         // It frees itself when idle though the main model stays loaded for good.
-        assert_eq!(stt.hindi.as_ref().unwrap().idle_unload, Some(Duration::from_secs(600)));
+        assert_eq!(stt.hindi.get().unwrap().idle_unload, Some(Duration::from_secs(600)));
         let plain = Transcriber::new("main.bin".into(), "vad.bin".into(), 0);
         assert!(std::ptr::eq(plain.for_hindi(seconds(60)), &plain) && !missed(&plain), "without one, nothing is asked for");
         std::fs::remove_file(second).unwrap();
