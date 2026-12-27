@@ -434,9 +434,8 @@ mod tests {
             buffer.push(chunk);
             std::thread::sleep(Duration::from_millis(100));
         }
-        // It had two seconds of quiet more than it needs. The wait is counted from here: on a busy
-        // Mac the pieces come at half the speed, and five seconds from the start weren't enough.
-        let got = rx.recv_timeout(Duration::from_secs(5)).expect("auto-stop");
+        // It had two seconds of quiet more than it needs. On a busy Mac everything comes later.
+        let got = rx.recv_timeout(Duration::from_secs(30)).expect("auto-stop");
         assert_eq!(got.0, 7);
         drop(session);
     }

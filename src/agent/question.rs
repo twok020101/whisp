@@ -60,6 +60,9 @@ struct State {
     dropped: bool,
     /// The last question and its answer, kept after it is gone.
     last: Option<(String, bool, Instant)>,
+    /// How often `listen` was called.
+    #[cfg(test)]
+    looks: usize,
 }
 
 /// What ended the wait for an answer.
@@ -148,9 +151,19 @@ impl Question {
     /// From here on they are listened to. True when the key asked for it since the last time.
     pub fn listen(&self) -> bool {
         let mut s = self.state();
+        #[cfg(test)]
+        {
+            s.looks += 1;
+        }
         s.said &= !s.speak;
         s.pressed |= s.speak;
         std::mem::take(&mut s.speak)
+    }
+
+    /// Goes up each time whisp looks at what the microphone heard while it listens for the answer.
+    #[cfg(test)]
+    pub fn looks(&self) -> usize {
+        self.state().looks
     }
 
     /// The key is down: a pause doesn't end the answer.
