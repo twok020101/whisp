@@ -14,7 +14,7 @@ use super::after::{After, Then};
 use super::floor::{Floor, Now, Opened, Start};
 use super::overhear::VoiceModel;
 use super::owner::{Is, Owner, Print};
-use super::turn;
+use super::{turn, wake};
 use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::focus;
 use crate::voice::player::Resampler;
@@ -61,6 +61,8 @@ pub struct Begin {
     pub by_words: bool,
     /// It gives up after so long without a word. None: as long as the floor thinks right.
     pub patience_s: Option<f32>,
+    /// What whisp is called: whoever says that is asking, whoever's turn it was.
+    pub names: Vec<String>,
 }
 
 /// What came of the last moments.
@@ -116,12 +118,14 @@ pub struct Listen {
     /// A reading had the name in it, so it needn't be read by itself (again).
     named: bool,
     last: Option<(Vec<Range<usize>>, String)>,
+    /// Somebody else said something to somebody else while it waited for them.
+    others: bool,
 }
 
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None }
+        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, last: None, others: false }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -213,7 +217,7 @@ impl Listen {
         let heard_s = self.sound.len() as f32 / RATE as f32;
         match floor.now() {
             Now::Read => self.start_reading(self.yours()),
-            Now::Done if self.only_a_noise(heard_s) || self.somebody_else() => {}
+            Now::Done if self.only_a_noise() || self.somebody_else() => {}
             Now::Done => return Step::Done,
             // They have paused, and what counts as theirs is no longer what was read (somebody else's last syllable
             // has gone from it): it is read again now, not once they have finished.
@@ -225,7 +229,7 @@ impl Listen {
                 if self.begin.opened == Opened::CutIn && alone.is_some_and(|(_, text)| heard_s >= self.wait_after(text)) {
                     return Step::Done;
                 }
-                if self.begin.patience_s.map_or(now == Now::Nobody, |p| heard_s > p) {
+                if self.too_late() || (now == Now::Nobody && self.begin.patience_s.is_none()) {
                     return Step::Nobody;
                 }
                 if !self.begin.lead.is_empty() && heard_s >= ALONE_S && (!self.named || self.begin.opened == Opened::CutIn) {
@@ -236,14 +240,19 @@ impl Listen {
         news
     }
 
+    /// The time for a first word is over.
+    fn too_late(&self) -> bool {
+        self.sound.len() as f32 / RATE as f32 > self.begin.patience_s.unwrap_or(PATIENCE_S)
+    }
+
     /// They have finished, but with what? whisp's own chime, a click of the key or a cough is
     /// short, and has no words in it. Then it goes on waiting for the first word, for as long as it
     /// would have. Its reading may still be under way: the end of the recording waits for it too.
-    fn only_a_noise(&mut self, heard_s: f32) -> bool {
+    fn only_a_noise(&mut self) -> bool {
         const SHORT_S: f32 = 1.0;
         const SAME_NOISE_S: f32 = 0.3;
         let of = self.yours();
-        if heard_s > self.begin.patience_s.unwrap_or(PATIENCE_S) || focus::seconds(&of) > SHORT_S {
+        if self.too_late() || focus::seconds(&of) > SHORT_S {
             return false;
         }
         let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_NOISE_S;
@@ -259,12 +268,13 @@ impl Listen {
     }
 
     /// Whisp waits for a reply to its answer, and somebody else said something to somebody else. That
-    /// is no reply, and doesn't use up the time for one.
+    /// is no reply, and doesn't use up the time for one. With whisp's name in it, it is for whisp.
     fn somebody_else(&mut self) -> bool {
         // As much of the asker, and of this voice, as it takes to tell them apart. Who has only said
         // the name isn't known so well.
         const KNOWN_S: f32 = 1.5;
         const HEARD_S: f32 = 1.0;
+        const SAME_WORDS_S: f32 = 0.3;
         let of = self.yours();
         let known = |o: &&mut Owner| o.them.first().is_some_and(|p| p.speech_s >= KNOWN_S);
         let Some(owner) = self.begin.owner.as_mut().filter(known).filter(|_| self.begin.opened == Opened::FollowUp) else { return false };
@@ -274,9 +284,19 @@ impl Listen {
         if owner.is(&voice, speech_s) != Is::Another {
             return false;
         }
+        match self.last.as_ref().filter(|(read, _)| differ_s(read, &of) <= SAME_WORDS_S) {
+            Some((_, text)) if wake::is_called(text, &self.begin.names) => return false,
+            Some(_) => {}
+            // What they said is still being read, and has to be known first.
+            None if self.pass.as_ref().is_none_or(|p| self.sound.len() - p.upto < READ_WAIT.as_secs() as usize * RATE) => {
+                self.start_reading(of);
+                return true;
+            }
+            None => {}
+        }
         // From now on whisp knows them.
         owner.room.push(Print { voice: normalized(&voice), speech_s });
-        (self.pass, self.last) = (None, None);
+        (self.pass, self.last, self.others) = (None, None, true);
         self.start_anew(&of);
         true
     }
@@ -413,6 +433,12 @@ impl Listen {
         self.floor.as_ref().is_some_and(Floor::crowded)
     }
 
+    /// Somebody else said something in it, from about as close as the one it is for.
+    pub fn others(&self) -> bool {
+        const A_FEW_WORDS_S: f32 = 0.7;
+        self.others || self.floor.as_ref().is_some_and(|f| f.others_s() >= A_FEW_WORDS_S)
+    }
+
     /// How loud it is right now. Other people's talk is a flat line: whisp isn't taking it in.
     pub fn level(&self) -> f32 {
         const LATELY: usize = 4 * PIECE;
@@ -474,7 +500,7 @@ pub(super) mod tests {
     }
 
     pub fn begin(opened: Opened) -> Begin {
-        Begin { opened, rate: WHISPER_RATE, from: 0, before: room(3.0), lead: vec![], prints: vec![], owner: None, voice: model, wait_s: 1.4, by_words: true, patience_s: None }
+        Begin { opened, rate: WHISPER_RATE, from: 0, before: room(3.0), lead: vec![], prints: vec![], owner: None, voice: model, wait_s: 1.4, by_words: true, patience_s: None, names: vec!["hey wisp".into()] }
     }
 
     fn name() -> Vec<f32> {
@@ -601,6 +627,31 @@ pub(super) mod tests {
         assert!((6.9..8.4).contains(&heard_s), "{heard_s}");
         let (words, text) = listen.end(&sound, Ended::Itself);
         assert!((1.4..2.2).contains(&(words.len() as f32 / RATE as f32)) && text.is_some(), "{} {text:?}", words.len());
+    }
+
+    #[test]
+    fn after_an_answer_whisps_name_counts_in_any_voice() {
+        let owner = || Some(Owner { them: vec![Print { voice: vec![1.0, 0.0], speech_s: 3.0 }], room: vec![], level: Some(-20.0) });
+        let mut sound = room(12.0);
+        // A voice between the two: while it talks it may be the asker's, and at the end it isn't.
+        talk(&mut sound, 410.0, -20.0, 0.8, 3.8);
+        for (says, came_to) in [("And what about Friday?", Step::Nobody), ("Hey Wisp, what about Friday?", Step::Done)] {
+            let (listen, over, ..) = hears(Begin { patience_s: Some(6.0), owner: owner(), ..begin(Opened::FollowUp) }, says, &sound, 0.0, true);
+            assert_eq!(over, came_to, "{says}");
+            assert!(listen.others() == (over == Step::Nobody), "{says}");
+        }
+    }
+
+    #[test]
+    fn a_cough_leaves_the_time_for_the_first_word_as_it_was() {
+        for (at, lead) in [(2.0, vec![]), (5.0, vec![]), (5.0, name())] {
+            let mut sound = room(20.0);
+            talk(&mut sound, OWNER, -20.0, at, at + 0.2);
+            let opened = if lead.is_empty() { Opened::Key } else { Opened::Wake };
+            let (_, over, heard_s, _) = hears(Begin { lead, ..begin(opened) }, "", &sound, 0.0, true);
+            assert_eq!(over, Step::Nobody);
+            assert!((8.0..8.3).contains(&heard_s), "{heard_s}");
+        }
     }
 
     #[test]

@@ -394,6 +394,7 @@ fn begin(hearing: &Hearing, mic: &SharedBuffer) -> Begin {
         wait_s: cfg.agent.pause_seconds.clamp(0.5, 3.0),
         by_words: cfg.agent.flexible_pause,
         patience_s: None,
+        names: cfg.agent.wake_words.clone(),
     }
 }
 
@@ -989,7 +990,7 @@ impl VoiceFront {
             return (String::new(), Is::Unsure, false, false);
         }
         let whose = hearing.whose(&sound);
-        (read.unwrap_or_else(|| hearing.words(&sound, whose)), whose, ended.is_some(), heard.crowded())
+        (read.unwrap_or_else(|| hearing.words(&sound, whose)), whose, ended.is_some(), heard.crowded() || heard.others())
     }
 
     /// Listens once. None when that was neither a yes nor a no, or has to be said again. `before`:
@@ -1905,6 +1906,11 @@ impl Session {
                 Event::Wake(capture) => {
                     // whisp saying the word itself is not the user calling it.
                     let own_voice = self.speaker.speaking() && sounds_like_wake_word(&self.speaker.saying());
+                    // After an answer it listens for the one who asked, and to no other voice. The name gets
+                    // anybody in, and them too when whisp doesn't know them.
+                    if !own_voice && self.recording.as_ref().is_some_and(|r| r.kind == Kind::FollowUp && !r.spoke.load(Ordering::Relaxed)) {
+                        self.recording = None;
+                    }
                     if self.recording.is_none() && !own_voice {
                         self.take_floor();
                         self.start_recording(Kind::Wake, Some(capture));
@@ -1937,6 +1943,10 @@ impl Session {
                 Event::GoesOn(id, news) => self.on_news(id, news),
                 Event::Finished(id) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
                     let Some(rec) = self.recording.take() else { continue };
+                    // Theirs is all that is read, so what others said has to be asked for.
+                    if rec.kind.by_itself() && rec.listen.lock().unwrap_or_else(|e| e.into_inner()).others() {
+                        self.others.heard();
+                    }
                     if let Event::Finished(_) = event {
                         self.finish(rec, Ended::Itself);
                     } else {
@@ -1992,13 +2002,13 @@ impl Session {
                 overlay::work(None);
             }
             overlay::next(pill::next(self.queue.iter().map(|(_, text, _)| text.as_str())));
-            // The wake word stays on while whisp works and talks, and in calls: only a recording
-            // turns it off.
-            let busy = self.recording.is_some();
             // Nobody is being listened to any more: the voice is free again, whatever happened.
-            if !busy && self.hearing == 0 && self.speaker.held(Hold::Listening) {
+            if self.recording.is_none() && self.hearing == 0 && self.speaker.held(Hold::Listening) {
                 self.give_floor_back();
             }
+            // The wake word stays on while whisp works and talks, and in calls: only a recording that
+            // somebody asked for turns it off.
+            let busy = self.recording.as_ref().is_some_and(|r| r.kind != Kind::FollowUp);
             self.busy.store(busy, Ordering::Relaxed);
             // In a call everything said is for the others there: only the name and the key count.
             let goes_on = self.goes_on.as_ref().is_some_and(|on| on.sure);

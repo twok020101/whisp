@@ -95,8 +95,8 @@ impl Office {
         self.d.s.run(rx);
     }
 
-    /// A recording of this kind that hears `sound`. Gives how it ended; its words were acted on.
-    fn records(&mut self, kind: Kind, lead: Vec<f32>, sound: &[f32]) -> Step {
+    /// Opens a recording of this kind. Gives its microphone and what listens to it.
+    fn opens(&mut self, kind: Kind, lead: Vec<f32>) -> (SharedBuffer, Arc<Mutex<Listen>>) {
         let s = &mut self.d.s;
         let mic = SharedBuffer::new(audio::WHISPER_RATE);
         let hearing = Hearing { cfg: s.cfg.clone(), stt: s.stt.clone(), around: s.around.clone(), kind, voice: Is::Unsure, answer: false };
@@ -107,6 +107,12 @@ impl Office {
         let listen = s.listen(&hearing, &source, &meter.0);
         let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
         s.recording = Some(Recording { id: 7, kind, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen: listen.clone() });
+        (mic, listen)
+    }
+
+    /// A recording of this kind that hears `sound`. Gives how it ended; its words were acted on.
+    fn records(&mut self, kind: Kind, lead: Vec<f32>, sound: &[f32]) -> Step {
+        let (mic, listen) = self.opens(kind, lead);
         let mut over = Step::Nothing;
         for fresh in sound.chunks(RATE / 10) {
             mic.push(fresh);
@@ -219,6 +225,11 @@ impl Office {
     /// Whisp asks whether to send the mail, aloud, and this is said in the room: who, how loud
     /// and what, one after the other. Gives what it took for the answer.
     fn asked_to_send(&mut self, said: &Spoken) -> Answer {
+        self.asked_to_send_while(&said.iter().map(|(who, db, words)| (Some((*who, *words)), says(*who, *db, 0.8))).collect::<Vec<_>>())
+    }
+
+    /// And this is heard: whose line changes before it, and the sound.
+    fn asked_to_send_while(&mut self, heard: &[(Option<(f32, &'static str)>, Vec<f32>)]) -> Answer {
         let s = &self.d.s;
         s.speaker.release(Hold::Checking);
         s.quiet.store(false, Ordering::Relaxed);
@@ -242,9 +253,11 @@ impl Office {
             true
         };
         let mut open = hears(&room(3.0));
-        for (who, db, words) in said {
-            self.line(*who, words);
-            open = open && hears(&says(*who, *db, 0.8));
+        for (line, sound) in heard {
+            if let Some((who, words)) = line {
+                self.line(*who, words);
+            }
+            open = open && hears(sound);
             // It may be asking again.
             while open && s.speaker.speaking() {
                 open = hears(&room(0.1));
@@ -981,4 +994,72 @@ fn corrections_it_was_not_sure_of_are_answered_once_when_there_were_too_many() {
     }
     let handed = o.d.s.core.tools.meanwhile.before_step(&AtomicBool::new(false)).unwrap();
     assert!(handed.contains("the last sheet") && !handed.contains("the first page") && !handed.contains("the big chart"), "{handed}");
+}
+
+/// The asker is known by three seconds of their voice, and got an answer.
+fn answered(name: &str, answer: &'static str) -> Office {
+    let mut o = Office::new(name, true);
+    o.line(OWNER, ASKED);
+    o.records(Kind::Key, vec![], &says(OWNER, NEAR, 3.0));
+    assert!(o.d.told().contains(ASKED));
+    goes_on::tests::ear_of(&o.d.s.stt);
+    o.answers(answer);
+    o
+}
+
+#[test]
+fn after_an_answer_the_name_gets_anybody_in() {
+    // Whisp listens for the one who asked, and doesn't even read what another voice says. (It may be the
+    // asker's own: it takes one short reply in four for somebody else's.)
+    let mut o = answered("name-after-answer", "Sent.");
+    o.line(ANA, "Hey Wisp, open Slack.");
+    assert_eq!(o.records(Kind::FollowUp, vec![], &says(ANA, NEAR, 1.5)), Step::Nothing);
+    // So the wake word listens as well, and what it hears counts for more.
+    let of = |o: &Office| o.d.s.recording.as_ref().map(|r| r.kind);
+    for (spoke, name_counts) in [(false, true), (true, false)] {
+        o.opens(Kind::FollowUp, vec![]);
+        o.d.s.recording.as_ref().unwrap().spoke.store(spoke, Ordering::Relaxed);
+        o.takes(Event::Tick);
+        assert!(!o.d.s.busy.load(Ordering::Relaxed), "nobody listens for the name");
+        o.takes(Event::Wake(wake::Capture::of(SharedBuffer::new(audio::WHISPER_RATE))));
+        // (There is no microphone here, so the name's own recording doesn't begin.) Once the asker has begun,
+        // the name is among their words.
+        assert_eq!(of(&o), (!name_counts).then_some(Kind::FollowUp), "the asker spoke: {spoke}");
+    }
+    // While somebody is asking, a name is part of what they say.
+    o.opens(Kind::Key, vec![]);
+    o.takes(Event::Tick);
+    assert!(o.d.s.busy.load(Ordering::Relaxed));
+    o.d.s.recording = None;
+    o.asks(Kind::Wake, ANA, "Hey Wisp, open Slack.");
+    assert!(o.d.told().contains("open Slack"));
+    o.d.s.on_escape();
+}
+
+#[test]
+fn a_yes_to_a_colleague_is_no_yes_to_whisp() {
+    // "Send it?" stands, and somebody asks the asker something.
+    for (asks_s, db, said, answer) in [(2.0, NEAR, "Yes.", Answer::Unclear), (0.9, NEAR - 6.0, "Yes.", Answer::Unclear), (2.0, NEAR, "Send it.", Answer::Yes), (2.0, NEAR - 26.0, "Yes.", Answer::Yes)] {
+        let mut o = answered("yes-to-a-colleague", "Sent.");
+        o.asks(Kind::Key, OWNER, ASKED);
+        assert!(o.d.told().contains(ASKED));
+        goes_on::tests::ear_of(&o.d.s.stt);
+        (o.line(ANA, "Did you book the room?"), o.line(OWNER, said));
+        let mut sound = room(asks_s + 4.5);
+        talk(&mut sound, ANA, db, 0.3, 0.3 + asks_s);
+        talk(&mut sound, OWNER, NEAR, 0.7 + asks_s, 1.5 + asks_s);
+        assert_eq!(o.asked_to_send_while(&[(None, sound)]), answer, "{said:?} after {asks_s} s of a colleague at {db} dB");
+        o.d.s.on_escape();
+    }
+}
+
+#[test]
+fn what_colleagues_say_after_an_answer_shows_that_others_talk() {
+    let mut o = answered("others-talk", "Sent. Anything else?");
+    o.line(ANA, "So did you send him the invoice?");
+    for others in [false, true] {
+        assert_eq!(o.records(Kind::FollowUp, vec![], &[says(ANA, NEAR, 2.0), room(4.0)].concat()), Step::Nobody);
+        assert_eq!(o.d.s.others.talk(), others, "two such sentences are people talking");
+    }
+    o.d.s.on_escape();
 }

@@ -411,6 +411,13 @@ impl Floor {
         n >= LATELY && (n - LATELY..n).filter(|&i| !self.is_quiet(i) && self.speaking[i] < 0.2).count() > LATELY * 3 / 5
     }
 
+    /// For how long somebody else talked in this recording about as loud as the owner, so at the same
+    /// desk and maybe to them (seconds).
+    pub fn others_s(&self) -> f32 {
+        let near = (self.room.quiet + 8.0).max(self.own_level - 14.0);
+        self.levels.iter().zip(&self.speaking).filter(|(level, theirs)| **level > near && **theirs < 0.2).count() as f32 / 10.0
+    }
+
     fn is_quiet(&self, i: usize) -> bool {
         self.levels[i] < self.room.quiet + 6.0 && self.levels[i] < self.own_level - 14.0
     }
