@@ -29,14 +29,19 @@ pub struct Listening<'a> {
     pub key: &'a str,
 }
 
+/// Whoever has talked for so long without a pause that ended it is told how to: a colleague may sound just like them.
+const LONG_S: f32 = 20.0;
+
 /// The pill while whisp listens. In a quiet room it needs no explaining: a pause sends it, and
-/// so does the button. With others talking it says how to be sure.
+/// so does the button. With others talking, or after a long while, it says how to be sure.
 pub fn listening(l: Listening) -> State {
     let crowded = l.crowded && l.hands_free; // held, letting go sends it whatever the room does
-    let hint = match (crowded, l.key) {
-        (false, _) => String::new(),
-        (true, "") => "Others are talking. Press Send when you are done.".into(),
-        (true, key) => format!("Others are talking. Tap {key} to send."),
+    let hint = match (crowded, l.hands_free && l.seconds > LONG_S, l.key) {
+        (false, false, _) => String::new(),
+        (true, _, "") => "Others are talking. Press Send when you are done.".into(),
+        (true, _, key) => format!("Others are talking. Tap {key} to send."),
+        (false, true, "") => "Press Send when you are done.".into(),
+        (false, true, key) => format!("Tap {key} to send."),
     };
     State {
         phase: Phase::Listening,
@@ -144,6 +149,14 @@ mod tests {
         assert_eq!(crowd(true, "").hint, "Others are talking. Press Send when you are done.");
         // Letting go of the key sends it, whoever talks.
         assert_eq!((crowd(false, "right ⌘").hint.as_str(), crowd(false, "right ⌘").crowded), ("", false));
+    }
+
+    #[test]
+    fn after_a_long_while_it_says_how_to_send_whoever_talks() {
+        let after = |seconds, hands_free, key| listening(Listening { hands_free, key, seconds, ..Default::default() });
+        assert_eq!(after(19.0, true, "right ⌘").hint, "");
+        assert_eq!((after(21.0, true, "right ⌘").hint.as_str(), after(21.0, true, "").hint.as_str()), ("Tap right ⌘ to send.", "Press Send when you are done."));
+        assert_eq!((after(21.0, false, "right ⌘").hint.as_str(), after(21.0, true, "right ⌘").crowded), ("", false));
     }
 
     #[test]

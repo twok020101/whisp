@@ -194,7 +194,7 @@ name, it is left out for that request.
 
 - **While it listens**, the pill shows your words as they are read at each pause. Once you have
   spoken, its level bars lie flat while only other people talk. When others talk a lot it adds one
-  line: "Others are talking. Tap right ⌘ to send." A tap on the key or **Send** sends at once; the
+  line: "Others are talking. Tap right ⌘ to send." After twenty seconds it says how to send in any case. A tap on the key or **Send** sends at once; the
   small × forgets it and leaves the running work alone. While you hold the key, letting go sends.
 - **After an answer** it listens for a few seconds. Hold the key in that time and only what you say
   from the press on counts, not what the room said before.
