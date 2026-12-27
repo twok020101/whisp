@@ -51,6 +51,21 @@ pub struct MicRecorder {
     thread: Option<JoinHandle<()>>,
 }
 
+/// A microphone opens in a second or two. While a question from macOS waits on the screen it may
+/// never, and a recording that says nothing about it looks as if it had started.
+const MIC_OPENS_WITHIN: std::time::Duration = std::time::Duration::from_secs(20);
+
+fn opened(ready: &mpsc::Receiver<Result<SharedBuffer>>, within: std::time::Duration) -> Result<SharedBuffer> {
+    match ready.recv_timeout(within) {
+        Ok(buffer) => buffer,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("microphone thread ended")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
+            "the microphone did not open in {} seconds. If macOS is asking something on the screen, answer it and try again",
+            within.as_secs()
+        )),
+    }
+}
+
 impl MicRecorder {
     /// A microphone that hears what a test puts in, and tells it when it is closed.
     #[cfg(test)]
@@ -83,7 +98,8 @@ impl MicRecorder {
                 let _ = stop_rx.recv();
                 drop(stream);
             })?;
-        let buffer = ready_rx.recv().map_err(|_| anyhow!("microphone thread ended"))??;
+        // Given up, `stop_tx` goes too: a microphone that opens later is closed at once.
+        let buffer = opened(&ready_rx, MIC_OPENS_WITHIN)?;
         Ok(Self { buffer, stop: Some(stop_tx), thread: Some(thread) })
     }
 
@@ -408,6 +424,18 @@ pub fn decode_file(path: &Path) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_microphone_that_never_opens_is_given_up_with_a_reason() {
+        let short = std::time::Duration::from_millis(10);
+        let (tx, rx) = mpsc::channel();
+        let said = opened(&rx, short).err().expect("nothing came").to_string();
+        assert!(said.contains("did not open") && said.contains("on the screen"), "{said}");
+        tx.send(Ok(SharedBuffer { inner: Default::default(), rate: 48_000 })).unwrap();
+        assert_eq!(opened(&rx, short).unwrap().rate, 48_000);
+        drop(tx);
+        assert!(opened(&rx, short).is_err());
+    }
 
     #[test]
     fn built_in_microphones_by_name() {
