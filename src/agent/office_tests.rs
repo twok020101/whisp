@@ -1150,11 +1150,11 @@ fn a_false_call_is_over_soon_however_long_they_talk_on() {
             assert!(over.is_some_and(|tenths| tenths <= 105), "voice model: {voice}, {over:?}");
         }
     }
-    // A name that was read wrong once is no false call.
-    let mut o = Office::new("misread-once", true);
+    // A name that was read wrong at the first two pauses is no false call yet.
+    let mut o = Office::new("misread-twice", true);
     let mut sound = room(12.0);
-    [(0.3, 1.2), (1.8, 4.0)].into_iter().for_each(|(from, to)| talk(&mut sound, OWNER, NEAR, from, to));
-    let reads = |sound: &[f32]| if seconds_of(OWNER, sound) < 2.2 { "Hey, what's open" } else { "Hey Wisp, open the budget sheet." };
+    [(0.3, 1.2), (1.8, 3.2), (3.9, 6.0)].into_iter().for_each(|(from, to)| talk(&mut sound, OWNER, NEAR, from, to));
+    let reads = |sound: &[f32]| if seconds_of(OWNER, sound) < 3.5 { "Hey, what's open" } else { "Hey Wisp, open the budget sheet." };
     reads_with(&o.d.s.stt, Arc::new(move |sound| (reads(sound).into(), 0.9)));
     assert_eq!(o.records(Kind::Wake, name(OWNER), &sound), Step::Done);
     assert!(o.d.told().contains("open the budget sheet"));

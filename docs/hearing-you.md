@@ -45,11 +45,13 @@ not teach it anything first.
   "um", "saying", "को" or "कि" (`src/agent/turn.rs`).
 - The hard limit: 2.2 seconds after the last word it was sure was yours, it sends, however many
   people go on talking. (Longer only if somebody who may be you begins right then, by 0.8 seconds at
-  most, or if you set `pause_seconds` above 1.7.)
+  most, or if you set `pause_seconds` above 1.7.) A colleague as loud as you is the exception: whisp can
+  take their words for yours and listen for as long as they talk. Tap the key or press **Send**.
 
 **When it is unsure, it sends.** It acts on what it took for yours rather than wait for the room to
 go quiet. If it heard nothing of you for eight seconds it gives up; after a key press it says
-"No speech heard".
+"No speech heard". When somebody's sentence only sounded like its name, it stops after eight to ten
+seconds, even if they talk on: by then it has read them twice without finding the name.
 
 How a recording started decides the rest:
 
@@ -67,7 +69,7 @@ How a recording started decides the rest:
 | --- | --- | --- |
 | Stop it | "Stop", "cancel that", "ruk jao", "band karo", Esc, or Stop on the card. "Carry on" picks it up again for ten minutes. | The same words stop it. A new user must be able to. |
 | Stop it with everyday words | "Leave it", "enough", "ruko", "bas", "rehne do" | A pause of three seconds, and the card says "Say it again to stop, or press Esc". The same words again within six seconds count. |
-| Hold it | "Wait", "ek minute": it holds still for ten seconds and listens for the rest. | A pause of three seconds. |
+| Hold it | "Wait", "ek minute": it holds still for ten seconds and listens for the rest, thirty at most if somebody talks on. | A pause of three seconds. |
 | Correct it | "No, the other file", "wait, on Thursday": the task hears it with its next step. | Said over its voice, the task hears it with the note that it may not be for it, three times a task at most. Said while it works in silence, nothing. |
 | Add something | The name or the key, then the request. It waits its turn ("Next: …"); three can wait. Without the name the card says "For me? Then say "Hey Wisp" first". | Not without the name or the key. |
 | Replace the task | "Stop and open Slack" | Never. |
@@ -282,11 +284,13 @@ tell, stops, replaces or confirms anything by itself. One in ten makes it pause 
   ten the bigger model doesn't recognise it. There is no chime then, but whisp goes on listening for
   eight seconds: say your request. If Whisper leaves the name out of that too, clear words still
   count, unless they start like the sentences it mistakes for the name ("Hey, what's up?").
-- **The seconds after an answer.** A colleague's sentence no longer uses them up, but your own short reply can
-  be taken for a colleague's: 36 of 48 were heard in the test. Use the name or the key.
+- **The seconds after an answer.** They run on while a colleague talks, and your own short reply can be
+  taken for a colleague's: 36 of 48 were heard in the test. Use the name, which counts there in any
+  voice, or the key.
 - **No voice model on the Mac** (`whisp models pull` fetches it). It then goes by loudness and words
   alone: more of colleagues' speech gets in, "stop" without the name is not heard while it works in
-  silence, and a yes needs the action's own word. Anyone's "yes, send it" then counts.
+  silence, and a yes needs the action's own word. Anyone's "yes, send it" then counts. After an answer
+  only a correction, or a reply to whisp's own question, counts without the name or the key.
 - **Soft last words** are the ones that get cut.
 - **Real rooms.** None of this has run in one. Real whispers, real headsets and a real open-plan
   floor are not measured.

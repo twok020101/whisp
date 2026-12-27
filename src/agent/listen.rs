@@ -219,7 +219,8 @@ impl Listen {
             }
             _ => Step::Nothing,
         };
-        if self.false_call && !self.named {
+        // (Not before it would give up without a word: the next reading may have the name after all.)
+        if self.false_call && !self.named && self.too_late() {
             return Step::Nobody;
         }
         let Some(floor) = &self.floor else { return news };
