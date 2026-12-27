@@ -98,6 +98,25 @@ fn subdirs(dir: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The names of what is in a folder, for the agent to go on with.
+pub fn contents(dir: &Path) -> String {
+    const SHOWN: usize = 40;
+    let Ok(read) = std::fs::read_dir(dir) else { return "it can't be opened".to_owned() };
+    let mut names: Vec<String> = read
+        .flatten()
+        .map(|e| format!("{}{}", e.file_name().to_string_lossy(), if e.path().is_dir() { "/" } else { "" }))
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    let more = names.len().saturating_sub(SHOWN);
+    names.truncate(SHOWN);
+    match (names.is_empty(), more) {
+        (true, _) => "nothing".to_owned(),
+        (_, 0) => names.join(", "),
+        _ => format!("{} and {more} more", names.join(", ")),
+    }
+}
+
 /// The projects whose name sounds like `spoken`, best first. Speech recognition spells names
 /// its own way ("open whisper" for openwhispr), so close spellings count.
 pub fn find(spoken: &str, projects: &[Project]) -> Vec<Project> {
@@ -112,6 +131,15 @@ pub fn find(spoken: &str, projects: &[Project]) -> Vec<Project> {
         scored.truncate(1);
     }
     scored.into_iter().take(5).map(|(_, p)| p.clone()).collect()
+}
+
+/// The folder right under `home` with the very name that was said. Nothing else is opened for it:
+/// macOS asks the user before a program may look into Desktop, Documents or Downloads.
+pub fn right_under(home: &Path, spoken: &str) -> Option<Project> {
+    let bare = |s: &str| s.split_whitespace().map(squash).filter(|w| !["the", "my", "folder", "directory"].contains(&w.as_str())).collect::<String>();
+    let want = bare(spoken);
+    let named = |p: &PathBuf| p.file_name().is_some_and(|n| bare(&n.to_string_lossy()) == want);
+    (want.len() >= 3).then(|| subdirs(home).into_iter().find(named)).flatten().map(|p| project(&p))
 }
 
 /// Folders anywhere under `tops` (a few levels down) whose name sounds like `spoken`, for a
@@ -386,6 +414,22 @@ mod tests {
         let listed = [project(&home.join("office/kcp2/wakanda-be")), project(&home.join("office/kcp2/wakanda-fe")), project(&home.join("office/kcp2/vision"))];
         assert_eq!(find("Wakanda brokerage", &listed).len(), 2);
         assert!(search("atlantis", std::slice::from_ref(&home)).is_empty());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_folder_right_under_home_is_found_by_its_name() {
+        let home = std::env::temp_dir().join(format!("whisp-projects-near-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for d in ["office-test", "Documents/mango prices"] {
+            std::fs::create_dir_all(home.join(d)).unwrap();
+        }
+        for said in ["Office test", "the office test folder", "my office-test folder."] {
+            assert_eq!(right_under(&home, said).map(|p| p.path), Some(home.join("office-test")), "{said}");
+        }
+        for said in ["mango prices", "office", "the folder"] {
+            assert!(right_under(&home, said).is_none(), "{said}");
+        }
         std::fs::remove_dir_all(home).unwrap();
     }
 }

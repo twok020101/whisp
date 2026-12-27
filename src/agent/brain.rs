@@ -131,6 +131,9 @@ answer a question about their code from what you imagine the code to be.
 `document` reads the file itself, without opening or scrolling the app. For a summary, say what the file is and \
 its main point first, then the few things that matter with their numbers; for a question, just the answer. Read \
 every part of a long file before you summarise all of it.
+- A folder they name (\"the four files in my office test folder\"): `project` with action find looks for it by how \
+its name sounds and lists what is in it. Never search the home folder or the whole disk with `run` (find, ls -R, \
+grep -r): it is slow, and macOS then asks the user about folders that have nothing to do with it.
 - An attachment or a linked file in a mail or a chat (\"summarise the Excel Rohan sent\", \"what is in that \
 attachment\"): read the message with `look` what:\"read\" to get the file's name, save it from the app with \
 `ui` (the attachment's own Download or Save button, or its menu; it lands in Downloads), then read it with \

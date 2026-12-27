@@ -169,7 +169,7 @@ impl Toolbox {
             },
             Spec {
                 name: "project",
-                description: "The user's coding projects. action find: where a project is and how it runs (read from its own files); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task; ask: answer a `question` about how the project's code works (\"how does brokerage work in Wakanda\", \"where do we validate the OTP\") by reading through the code in the background, which takes a minute or two and comes back to you as the answer to tell; claude: open a new terminal tab in the project and start Claude Code there on `task` (\"on my Claude in Veronica, start a code clean-up\"), where the user can watch it and take over. Names are matched loosely, as heard.",
+                description: "The user's coding projects, and any other folder they name. action find: where a project is and how it runs (read from its own files), or where a folder is and what is in it (\"the office test folder\"); list: all projects; start: run its dev server (or `command`) as a background task; stop: stop that task; ask: answer a `question` about how the project's code works (\"how does brokerage work in Wakanda\", \"where do we validate the OTP\") by reading through the code in the background, which takes a minute or two and comes back to you as the answer to tell; claude: open a new terminal tab in the project and start Claude Code there on `task` (\"on my Claude in Veronica, start a code clean-up\"), where the user can watch it and take over. Names are matched loosely, as heard.",
                 schema: json!({"type":"object","properties":{
                     "action":{"type":"string","enum":["find","list","start","stop","ask","claude"]},
                     "name":{"type":"string"},
@@ -627,6 +627,11 @@ impl Toolbox {
 
     fn project(&self, input: &Value) -> Result<ToolOutput> {
         let action = text(input, "action")?;
+        if action == "find" {
+            if let Some(near) = projects::right_under(&self.home, &text(input, "name")?) {
+                return Ok(ToolOutput::ok(where_it_is(&near)));
+            }
+        }
         let all = projects::list(&projects::roots(&self.project_roots, &self.home));
         if action == "list" {
             if all.is_empty() {
@@ -662,13 +667,8 @@ impl Toolbox {
             return Ok(ToolOutput::ok(format!("several projects fit \"{name}\"; ask which one, or call again with the exact name:\n{list}")));
         }
         let commands = projects::detect(&first.path);
-        let listed = if commands.is_empty() {
-            "no run command found in its files; look at its README or ask".to_owned()
-        } else {
-            commands.iter().map(|c| format!("- {}: {}", c.label, c.command)).collect::<Vec<_>>().join("\n")
-        };
         match action.as_str() {
-            "find" => Ok(ToolOutput::ok(format!("{} is at {}\nHow it runs:\n{listed}", first.name, first.path.display()))),
+            "find" => Ok(ToolOutput::ok(where_it_is(first))),
             "start" => {
                 let command = match opt(input, "command") {
                     Some(c) => c,
@@ -676,7 +676,7 @@ impl Toolbox {
                         .iter()
                         .find(|c| c.label == "dev" || c.label == "start")
                         .map(|c| c.command.clone())
-                        .ok_or_else(|| anyhow!("{} is at {} but I found no way to start it:\n{listed}", first.name, first.path.display()))?,
+                        .ok_or_else(|| anyhow!("{} is at {} but I found no way to start it:\n{}", first.name, first.path.display(), how_it_runs(&commands)))?,
                 };
                 self.allow(self.policy.shell(&command))?;
                 self.front.acting(&format!("Starting {}", first.name));
@@ -910,6 +910,20 @@ fn ask_command(claude: &std::path::Path, question: &str, also: &[&std::path::Pat
 /// One shell word, whatever it holds.
 fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn how_it_runs(commands: &[projects::RunCommand]) -> String {
+    if commands.is_empty() {
+        return "no run command found in its files; look at its README or ask".to_owned();
+    }
+    commands.iter().map(|c| format!("- {}: {}", c.label, c.command)).collect::<Vec<_>>().join("\n")
+}
+
+/// Where a project or any other folder is, how it runs or else what is in it.
+fn where_it_is(found: &projects::Project) -> String {
+    let commands = projects::detect(&found.path);
+    let more = if commands.is_empty() { format!("In it: {}", projects::contents(&found.path)) } else { format!("How it runs:\n{}", how_it_runs(&commands)) };
+    format!("{} is at {}\n{more}", found.name, found.path.display())
 }
 
 /// Claude Code started on a task, as typed into a shell. One line: a line break would run it early.
@@ -1210,6 +1224,12 @@ mod tests {
             // No `make` on this machine: the failure must be said, not hidden.
             assert!(started.text.contains("failed") || started.error, "{started:?}");
         }
+        // Any folder they name, not just code.
+        let plain = b.dir.join("home/office-test");
+        std::fs::create_dir_all(plain.join("old")).unwrap();
+        std::fs::write(plain.join("c.txt"), "mangoes").unwrap();
+        let folder = b.tools.call("project", &json!({"action":"find","name":"the Office test folder"}));
+        assert_eq!(folder.text, format!("office-test is at {}\nIn it: c.txt, old/", plain.display()));
         let none = b.tools.call("project", &json!({"action":"start","name":"atlantis"}));
         assert!(none.error && none.text.contains("inside one: wakanda"), "{none:?}");
         std::fs::remove_dir_all(&b.dir).unwrap();

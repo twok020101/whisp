@@ -316,3 +316,36 @@ fn what_a_meeting_writes() {
     }
     stt.unload();
 }
+
+/// What the microphone's side of a room meeting writes while the Mac plays a call on its speakers.
+/// `rooms/NAME.call.wav` is what the Mac plays, `rooms/NAME.mic.wav` what the microphone hears.
+///
+/// ```sh
+/// WHISP_EVAL_DIR=/path cargo test --release what_a_room_writes -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "needs the Whisper model and recordings"]
+fn what_a_room_writes() {
+    let dir = PathBuf::from(std::env::var("WHISP_EVAL_DIR").expect("WHISP_EVAL_DIR")).join("rooms");
+    let mut mics: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.to_string_lossy().ends_with(".mic.wav")).collect();
+    mics.sort();
+    let stt = engine();
+    let opts = Options { language: "auto", words: &[], i_use: false, vad: true };
+    let chunk = Config::default().meeting.chunk_seconds as usize * WHISPER_RATE as usize;
+    for mic_file in mics {
+        let name = mic_file.file_name().unwrap().to_string_lossy().replace(".mic.wav", "");
+        let mut mic = decode_file(&mic_file).unwrap();
+        let mut call = decode_file(&mic_file.with_file_name(format!("{name}.call.wav"))).unwrap();
+        let len = mic.len().min(call.len());
+        (mic.truncate(len), call.truncate(len));
+        let mut echo = crate::echo::Echo::new();
+        for (i, (m, c)) in mic.chunks(chunk).zip(call.chunks(chunk)).enumerate() {
+            let keep = echo.strip(m, c, crate::focus::audible(m));
+            let kept = keep.iter().map(|r| r.len()).sum::<usize>() as f32 / WHISPER_RATE as f32;
+            let pieces = crate::meeting::transcribe_kept(&stt, &crate::room::evened(m, &keep), &keep, &opts).unwrap();
+            let said: Vec<String> = pieces.iter().map(|p| format!("{} ({}, {:.2})", p.text, p.lang, p.confidence)).collect();
+            println!("ROOM {name} {:>3} s: {kept:.1} s kept: {}", i * chunk / WHISPER_RATE as usize, said.join(" | "));
+        }
+    }
+    stt.unload();
+}

@@ -206,14 +206,24 @@ pub async fn change_over(models: Models, stt: Arc<Transcriber>) {
     match Config::load(None) {
         // Unless another one was chosen while it came down.
         Ok(cfg) if cfg.models.whisper == SPEECH_MODEL => {
-            stt.change_model(cfg.models.whisper_path());
-            let _ = std::fs::remove_file(cfg.models.dir.join(OLD_SPEECH_MODEL));
+            let models = cfg.models.clone();
+            use_own_model(&models, &stt);
+            let _ = std::fs::remove_file(models.dir.join(OLD_SPEECH_MODEL));
             config::set_live(Arc::new(cfg));
             log::info!("changed over to whisp's own speech model");
+            // whisp started with a model the one for Hindi doesn't go with, so nobody waits for
+            // Hindi yet.
+            hindi_when_heard(models, stt).await;
         }
         Ok(_) => {}
         Err(e) => log::warn!("the new speech model is used after a restart: {e:#}"),
     }
+}
+
+/// From the next transcription on, whisp's own speech model, and with it the one for Hindi.
+fn use_own_model(models: &Models, stt: &Transcriber) {
+    stt.change_model(models.whisper_path());
+    stt.add_hindi(models.hindi_path());
 }
 
 /// Brings down the model for Hindi once meetings had half a minute of Hindi in them. Until it is
@@ -303,6 +313,23 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seen on a Mac that updated from 2.6: it changed over while whisp ran, and Hindi in meetings
+    /// didn't bring down the model for it until whisp was started again.
+    #[test]
+    fn a_mac_that_changed_over_asks_for_the_hindi_model_without_a_restart() {
+        let dir = std::env::temp_dir().join(format!("whisp-change-over-{}", std::process::id()));
+        let old = Models { dir, whisper: OLD_SPEECH_MODEL.into(), ..Models::default() };
+        let new = Models { whisper: SPEECH_MODEL.into(), ..old.clone() };
+        let stt = Transcriber::new(old.whisper_path(), old.vad_path(), 0).with_hindi(old.hindi_path());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let asked = || rt.block_on(async { tokio::time::timeout(Duration::from_millis(20), stt.hindi_missed()).await.is_ok() });
+        stt.heard_hindi(60);
+        assert!(!asked(), "the old model does everything by itself");
+        use_own_model(&new, &stt);
+        stt.heard_hindi(60);
+        assert!(asked());
+    }
 
     #[test]
     fn urls_follow_the_configured_names() {
