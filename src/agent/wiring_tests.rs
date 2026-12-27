@@ -273,3 +273,56 @@ fn a_reading_that_breaks_still_ends() {
     o.s.send_now(None, false);
     assert_eq!(o.heard().text.as_deref(), Some(""), "or the wake word would stay off");
 }
+
+#[test]
+fn a_name_read_wrong_ends_no_recording_and_what_follows_decides() {
+    // "Hey Wisp", and then nothing for a second: Whisper reads the name by itself as something else.
+    let asked = |after: &'static str| move |sound: &[f32]| (if seconds_of(OWNER, sound) > 1.0 { after } else { "Hey, Louis." }, 0.9);
+    for (after, taken) in [
+        ("Hey Wisp, open the budget sheet.", Some("open the budget sheet.")),
+        ("Open the budget sheet.", Some("Open the budget sheet.")),
+        ("Hey, Louis. Are you coming for lunch?", None),
+    ] {
+        let mut o = Office::new("misread", asked(after));
+        let mut capture = wake::Capture::of(o.mic.clone());
+        capture.name = room(0.7);
+        talk(&mut capture.name, OWNER, -20.0, 0.1, 0.6);
+        let hearing = Hearing { cfg: o.s.cfg.clone(), stt: o.s.stt.clone(), around: o.s.around.clone(), kind: Kind::Wake, voice: Is::Unsure, answer: false };
+        let source = Source::Wake(capture);
+        let stop = MeterStop(Default::default());
+        let listen = o.s.listen(&hearing, &source, &stop.0);
+        let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(false)));
+        let (tx, over) = mpsc::channel();
+        let metered = {
+            let (mic, listen, stop, free, spoke) = (o.mic.clone(), listen.clone(), stop.0.clone(), free.clone(), spoke.clone());
+            std::thread::spawn(move || meter(1, &listen, &mic, &stop, &free, &spoke, false, &tx))
+        };
+        o.mic.push(&room(1.5));
+        let started = Instant::now();
+        while o.read.lock().unwrap().is_empty() {
+            assert!(started.elapsed() < SOON, "the name is read by itself");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(over.recv_timeout(Duration::from_millis(400)).is_err(), "that ends nothing");
+        let mut rest = room(6.0);
+        talk(&mut rest, OWNER, -20.0, 0.3, 2.3);
+        o.mic.push(&rest);
+        assert!(matches!(over.recv_timeout(SOON), Ok(Event::Finished(1))), "{after}");
+        metered.join().unwrap();
+        o.s.finish(Recording { id: 1, kind: Kind::Wake, began: Instant::now(), source, _meter: stop, free, spoke, hearing, listen }, Ended::Itself);
+        assert_eq!(o.heard().text.as_deref(), taken, "{after}");
+    }
+}
+
+#[test]
+fn words_the_name_was_left_out_of_are_nobodys_while_others_talk_on() {
+    let o = Office::new("left-out", |_| ("", 0.0));
+    let hearing = |kind| Hearing { cfg: o.s.cfg.clone(), stt: o.s.stt.clone(), around: o.s.around.clone(), kind, voice: Is::Unsure, answer: false };
+    let said = "Open the budget sheet.";
+    assert_eq!(hearing(Kind::Wake).whole_request(said, false).as_deref(), Some(said));
+    assert_eq!(hearing(Kind::Wake).whole_request(said, true), None, "it may be theirs");
+    assert_eq!(hearing(Kind::Wake).request(said), None, "nor is anything opened for it while it is still being said");
+    // With its name it counts either way, and with the key nobody needs a name.
+    assert_eq!(hearing(Kind::Wake).whole_request("Hey Wisp, open the budget sheet.", true).as_deref(), Some("open the budget sheet."));
+    assert_eq!(hearing(Kind::Key).whole_request("Hey, what's up?", true).as_deref(), Some("Hey, what's up?"));
+}
