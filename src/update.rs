@@ -143,13 +143,6 @@ fn archive(os: &str, arch: &str, to: Version) -> Result<String> {
     })
 }
 
-/// The program that unpacks a release. Windows has one of its own, that also reads zip files;
-/// another `tar` that is found first (Git's) doesn't.
-fn tar() -> std::process::Command {
-    let own = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(|root| Path::new(&root).join(r"System32\tar.exe"));
-    std::process::Command::new(own.unwrap_or_else(|| "tar".into()))
-}
-
 /// The running whisp, moved out of the way of the one that takes its place. Windows neither
 /// overwrites nor deletes a program that is running (npm then leaves the old one behind), but it
 /// lets it be moved. Elsewhere a running program is no obstacle, and this does nothing.
@@ -221,7 +214,7 @@ async fn replace_binary(path: &Path, to: Version) -> Result<()> {
         let bytes = resp.error_for_status()?.bytes().await?;
         let archive = work.join(&name);
         std::fs::write(&archive, &bytes)?;
-        let status = tar().arg("-xf").arg(&archive).arg("-C").arg(&work).status()?;
+        let status = crate::os::tar().arg("-xf").arg(&archive).arg("-C").arg(&work).status()?;
         if !status.success() {
             bail!("could not unpack {url}");
         }

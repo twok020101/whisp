@@ -257,6 +257,12 @@ fn start(mut cmd: Command) {
     }
 }
 
+/// Windows' own `tar` reads and writes zip files too; another one that is found first (Git's) doesn't.
+pub fn tar() -> Command {
+    let own = std::env::var_os("SystemRoot").filter(|_| cfg!(windows)).map(|root| Path::new(&root).join(r"System32\tar.exe"));
+    Command::new(own.unwrap_or_else(|| "tar".into()))
+}
+
 /// Makes `zip` out of `folder`, which stays the zip's top folder.
 pub fn zip_folder(folder: &Path, zip: &Path) -> io::Result<std::process::ExitStatus> {
     if cfg!(target_os = "macos") {
@@ -264,8 +270,7 @@ pub fn zip_folder(folder: &Path, zip: &Path) -> io::Result<std::process::ExitSta
     }
     let (parent, name) = (folder.parent().unwrap_or(folder), folder.file_name().unwrap_or_default());
     if cfg!(windows) {
-        // Windows' own tar writes zip files.
-        return Command::new("tar").arg("-a").arg("-cf").arg(zip).arg("-C").arg(parent).arg(name).status();
+        return tar().arg("-a").arg("-cf").arg(zip).arg("-C").arg(parent).arg(name).status();
     }
     Command::new("zip").arg("-qr").arg(zip).arg(name).current_dir(parent).status()
 }
