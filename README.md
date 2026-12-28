@@ -386,7 +386,8 @@ one. While others talk, in a call, or in a voice whisp can't tell, it takes the 
 question says which (`Say "send it", or no.`); in a voice it can't tell, twice. The question waits up to
 ten minutes; without an answer nothing is done. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or
 the keychain, never types into password fields, and never changes whisp's own settings or permissions. Files are
-only written under `write_roots` (your projects by default) without asking.
+only written under `write_roots` (your projects by default) without asking. When macOS refuses it a folder,
+it stops and says so; it doesn't try to get there another way.
 
 The rules read the command or script itself, also when one command starts another. One they can't see
 through (code on the command line, a name put together as it runs) is asked about, and so is running a file

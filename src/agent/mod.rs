@@ -41,6 +41,7 @@ mod pill;
 pub mod policy;
 pub mod projects;
 pub mod question;
+pub mod refusals;
 pub mod screen_names;
 pub mod seen;
 pub mod shell;

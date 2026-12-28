@@ -8,6 +8,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use serde_json::Value;
+
+use super::refusals::{self, Place};
+
 /// How much of what was read is kept for looking up addresses.
 const KEPT: usize = 400_000;
 
@@ -18,6 +22,7 @@ struct Inner {
     heard: String,
     wrote: Vec<PathBuf>,
     made: Vec<String>,
+    refused: Vec<Place>,
 }
 
 #[derive(Debug, Default)]
@@ -46,9 +51,34 @@ impl Seen {
         });
     }
 
-    /// The user's own words.
+    /// What came back from a step, for the places macOS refused it. Whether there were any.
+    pub fn refused(&self, input: &Value, output: &str) -> bool {
+        let new = refusals::places(input, output);
+        let any = !new.is_empty();
+        self.with(|i| i.refused.extend(new));
+        any
+    }
+
+    /// The refused place a step would go to, if it does.
+    pub fn refused_place(&self, input: &Value) -> Option<Place> {
+        self.with(|i| refusals::meets(&i.refused, input).cloned())
+    }
+
+    /// The user said yes to going there (`open`), or did not.
+    pub fn settle_place(&self, place: Place, open: bool) {
+        self.with(|i| {
+            i.refused.retain(|p| *p != place);
+            if !open {
+                i.refused.push(place);
+            }
+        });
+    }
+
+    /// The user's own words. They may ask again for what was refused: they can have allowed it
+    /// since.
     pub fn heard(&self, words: &str) {
         self.with(|i| {
+            i.refused.clear();
             i.heard.extend(words.to_lowercase().chars().filter(|c| c.is_alphanumeric()));
             i.heard.push(' ');
         });
