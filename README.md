@@ -28,8 +28,8 @@ your own Mac.
 
 whisp is built for workplaces that allow only their own AI accounts.
 
-- **Nothing new to approve.** There is no whisp account, no whisp server and no analytics. whisp
-  uses the AWS profile already on your Mac (Amazon Bedrock), the Claude Code you are already
+- **Nothing new to approve.** There is no whisp account and no whisp server, and nothing about how
+  you use it is sent unless you say yes. whisp uses the AWS profile already on your Mac (Amazon Bedrock), the Claude Code you are already
   signed in to, or your company's own gateway, Azure or Vertex. There are no credentials in this
   repo or in the config.
 - **Fully offline if you want.** Point it at Ollama or LM Studio and nothing leaves the Mac. See
@@ -516,6 +516,9 @@ instant = true               # "open Chrome", "next tab", menu commands: done by
 pause_seconds = 1.4          # hands-free: a pause this long means you have finished
 flexible_pause = true        # read at each pause; wait less after a whole command, more after "and…"
 screen_names = false         # try: expect the people and channels in the window in front (read on this Mac only)
+
+[usage]
+share = ""                     # "yes" sends numbers about how whisp did, once a day (docs/privacy.md)
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"

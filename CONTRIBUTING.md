@@ -26,8 +26,10 @@ would rewrite every file. Match the style of the code around your change.
 
 ## Rules that keep whisp what it is
 
-1. **Nothing leaves the Mac unless the user's own model needs it.** No analytics, no telemetry, no
-   accounts.
+1. **Nothing leaves the Mac unless the user's own model needs it.** No accounts, and no
+   analytics except the numbers on
+   [the privacy page](docs/privacy.md#sharing-how-whisp-is-doing), sent only after a yes. A new
+   number goes on that page in the same pull request, and is never text, a name or a file.
 2. **A new network host is documented.** If your change contacts a host that
    [docs/privacy.md](docs/privacy.md) does not list, add it there in the same pull request.
 3. **Don't guess.** When whisp cannot tell who spoke or what was said, it says so (`Speaker 1`,

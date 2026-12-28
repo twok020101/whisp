@@ -15,6 +15,10 @@ use anyhow::{Context, Result};
 use chrono::{Local, NaiveDate};
 
 use crate::config;
+use crate::stats::Level;
+
+/// The log target of crash messages.
+const CRASH: &str = "whisp::crash";
 
 /// Days of logs kept.
 const KEEP_DAYS: i64 = 14;
@@ -96,6 +100,11 @@ impl log::Log for Tee {
         }
         if r.level() <= self.level && r.target().starts_with("whisp") {
             self.write_line(&format_line(Local::now(), r.level(), self.who, &r.args().to_string()));
+            // Counted by where it was logged, without what it said. A crash is counted below.
+            if r.level() <= log::Level::Warn && r.target() != CRASH {
+                let level = if r.level() == log::Level::Error { Level::Error } else { Level::Warning };
+                crate::usage::trouble(level, r.file().unwrap_or(""), r.line().unwrap_or(0));
+            }
         }
     }
 
@@ -132,7 +141,10 @@ fn file_day(name: &str) -> Option<NaiveDate> {
 pub fn log_panics() {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("whisp crashed: {info}");
+        log::error!(target: CRASH, "whisp crashed: {info}");
+        if let Some(at) = info.location() {
+            crate::usage::trouble(Level::Crash, at.file(), at.line());
+        }
         default(info);
     }));
 }

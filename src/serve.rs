@@ -475,6 +475,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             let m = agent::memory::Memory::open(&agent::dir().join("agent-memory.json"));
             json!(m.forget(key)?)
         }
+        "usage" => json!({"available": crate::usage::available(), "share": cfg().usage.share, "today": crate::usage::preview(&cfg())}),
         "meetings" => {
             let limit = req.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
             let all = notes::list(&cfg().meeting.notes_dir);

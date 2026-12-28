@@ -74,6 +74,7 @@ fn handle(dir: &Path, msg: &Value) -> Option<Value> {
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({ "tools": tools() })),
         "tools/call" => {
+            crate::stats::note(crate::stats::Noted::NotesRead);
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match call(dir, name, &args) {

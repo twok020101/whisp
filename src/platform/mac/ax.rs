@@ -281,7 +281,7 @@ fn retained(el: &Element) -> Element {
 }
 
 /// Text of a string, boolean or number attribute (a checkbox's value is 0 or 1).
-fn value_text(v: &CFType) -> Option<String> {
+pub(super) fn value_text(v: &CFType) -> Option<String> {
     if let Some(t) = as_text(v) {
         return Some(t);
     }
@@ -317,7 +317,7 @@ fn element_list(value: Option<CFType>) -> Vec<Element> {
 }
 
 /// The AXUIElement a single-element attribute holds (the menu bar).
-fn element_one(value: Option<CFType>) -> Option<Element> {
+pub(super) fn element_one(value: Option<CFType>) -> Option<Element> {
     let value = value?;
     let ptr = value.as_CFTypeRef();
     if unsafe { CFGetTypeID(ptr) } != unsafe { AXUIElementGetTypeID() } {

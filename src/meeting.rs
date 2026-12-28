@@ -510,10 +510,21 @@ fn record(
     };
     let mut langs = std::collections::BTreeMap::new();
     let (mut words_me, mut words_others) = (0u32, 0u32);
+    let mut who = stats::Who { app: if room_from_ms.is_some() { "room".into() } else { source.app.clone() }, ..Default::default() };
+    let mut voices_seen = std::collections::BTreeSet::new();
     for l in transcript.lines() {
         *langs.entry(l.lang.clone()).or_insert(0u32) += 1;
         let n = l.text.split_whitespace().count() as u32;
-        if l.speaker == cfg.meeting.my_name { words_me += n } else { words_others += n }
+        if l.speaker == cfg.meeting.my_name {
+            words_me += n;
+            continue;
+        }
+        words_others += n;
+        let unnamed = voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker);
+        *(if unnamed { &mut who.unnamed_words } else { &mut who.named_words }) += n;
+        if voices_seen.insert(l.speaker.clone()) {
+            *(if unnamed { &mut who.unnamed } else { &mut who.named }) += 1;
+        }
     }
     stats::record(stats::Event::Meeting {
         at: started_wall,
@@ -523,6 +534,7 @@ fn record(
         confidence: if conf_len > 0.0 { (conf_sum / conf_len) as f32 } else { 0.0 },
         langs,
         notes: notes.is_some(),
+        who,
     });
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
@@ -1031,6 +1043,12 @@ impl Manual {
     /// Records a room meeting: everyone around the laptop and whatever the Mac plays. A recording
     /// already in progress (a Teams call whisp picked up) keeps going and takes in the room too.
     pub fn room(&self) -> Result<Toggled> {
+        let begun = self.take_in_room()?;
+        crate::stats::note(crate::stats::Noted::RoomMeeting);
+        Ok(begun)
+    }
+
+    fn take_in_room(&self) -> Result<Toggled> {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = slot.as_ref() {
             anyhow::ensure!(!s.hears_room(), "the room is already being recorded");
@@ -1128,7 +1146,7 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         match watch.step(&state, recording.as_deref(), window, Instant::now()) {
             Action::Start(call) => {
                 let title = format!("{} call {}", call.app, chrono::Local::now().format("%H:%M"));
-                let source = Source { objects: call.objects.clone(), teams: call.is_teams() };
+                let source = call.source();
                 match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, source, false) {
                     Ok(s) => {
                         session = Some((s, call.app, call.objects));

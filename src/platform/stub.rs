@@ -113,3 +113,15 @@ pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
 pub fn footprint_bytes() -> Option<u64> {
     None
 }
+
+pub struct Field;
+
+pub fn focused_field() -> Option<Field> {
+    None
+}
+
+impl Field {
+    pub fn text(&self) -> Option<String> {
+        None
+    }
+}

@@ -2397,7 +2397,12 @@ impl Session {
                 self.aside("Waiting for the rest");
                 self.listen_for_more();
             }
-            Meant::Change { sure } => self.change(kind, text, sure, whose, by),
+            Meant::Change { sure } => {
+                if sure {
+                    crate::stats::note(crate::stats::Noted::AgentCorrected);
+                }
+                self.change(kind, text, sure, whose, by);
+            }
             Meant::GoOn if self.pausing.is_some() => {
                 self.end_pause();
                 self.go_on();

@@ -32,5 +32,6 @@ reader as a model (see [CONTRIBUTING.md](CONTRIBUTING.md)):
 ## Not planned
 
 - Accounts or a hosted service run by this project.
-- Analytics or telemetry in the app.
+- Analytics that run without asking, or that carry anything you said, wrote or asked. whisp can
+  share [a page of numbers](docs/privacy.md#sharing-how-whisp-is-doing), and only after a yes.
 - A bot that joins calls.

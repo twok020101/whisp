@@ -353,6 +353,14 @@ struct SettingsView: View {
             Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
                 Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
             }
+            if m.canShare {
+                Row("Share how whisp does", "Once a day, numbers for whisp's developer: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names.") {
+                    HStack(spacing: 8) {
+                        SeeReportButton()
+                        Toggle("", isOn: Binding(get: { m.sharing == "yes" }, set: { m.share($0) })).labelsHidden().toggleStyle(.switch)
+                    }
+                }
+            }
         }
     }
 
@@ -512,6 +520,47 @@ struct Row<Control: View>: View {
     }
 }
 
+// MARK: Sharing how whisp does
+
+/// Asked once, in setup or on Home after an update. Nothing is sent until it is answered yes.
+struct ShareQuestion: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        CardBox {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Share how whisp does?").font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                    Text("Once a day, numbers for whisp's developer: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names.")
+                        .font(Night.font(10)).foregroundStyle(Night.innerMeta).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    SeeReportButton()
+                    Button("No") { m.share(false) }.buttonStyle(GhostButton())
+                    Button("Share") { m.share(true) }.buttonStyle(PrimaryButton())
+                }
+                .fixedSize()
+            }
+        }
+    }
+}
+
+/// Shows today's report as it would be sent.
+struct SeeReportButton: View {
+    @EnvironmentObject var m: AppModel
+    @State private var shown = false
+    var body: some View {
+        Button("See it") { m.refreshSharing(); shown = true }.buttonStyle(GhostButton())
+            .popover(isPresented: $shown) {
+                ScrollView {
+                    Text(m.shareReport).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                }
+                .frame(width: 380, height: 420)
+            }
+    }
+}
+
 // MARK: First run
 
 struct SetupView: View {
@@ -578,6 +627,10 @@ struct SetupView: View {
             .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
             .padding(.top, 20)
 
+            if m.canShare && m.sharing.isEmpty {
+                ShareQuestion().padding(.top, 20)
+            }
+
             HStack {
                 Text("You can change all of this later in Settings.").font(Night.font(11)).foregroundStyle(Night.innerMeta)
                 Spacer()
@@ -596,7 +649,7 @@ struct SetupView: View {
         }
         .frame(width: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { m.refreshPermissions(); m.refreshModels(); m.refreshVoice() }
+        .onAppear { m.refreshPermissions(); m.refreshModels(); m.refreshVoice(); m.refreshSharing() }
         .onReceive(timer) { _ in m.refreshPermissions() }
     }
 

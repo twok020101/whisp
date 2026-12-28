@@ -47,6 +47,7 @@ mod stt;
 mod theme;
 mod transcript;
 mod update;
+mod usage;
 mod ui;
 mod voice;
 mod voices;
@@ -138,6 +139,12 @@ enum Command {
         /// Only the last N days.
         #[arg(long)]
         days: Option<i64>,
+    },
+    /// Sharing how whisp is doing with its developer, as numbers only: `on`, `off`, or nothing to
+    /// see whether it is on and exactly what today's report would hold.
+    Usage {
+        #[arg(value_parser = ["on", "off"])]
+        share: Option<String>,
     },
     /// Show what the calling apps are doing right now (call or not, which processes).
     Calls,
@@ -562,6 +569,7 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("cost         ${:.4} estimated", s.cost_usd);
             Ok(())
         }
+        Command::Usage { share } => usage::command(&cfg, cli.config.as_deref(), share.as_deref()),
         Command::TestLlm => {
             let llm = llm::from_config(&cfg.llm, runtime())?;
             print!("{}", llm.ping()?);
@@ -775,7 +783,8 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     if cfg.update.auto.trim() != "off" {
         runtime().spawn(models::hindi_when_heard(cfg.models.clone(), stt.clone()));
     }
-    setup::in_background(config_file);
+    setup::in_background(config_file.clone());
+    usage::in_background(config_file);
     if cfg.update.auto.trim() != "off" {
         prices::refresh_in_background();
     }

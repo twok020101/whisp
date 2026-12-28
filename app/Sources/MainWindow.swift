@@ -188,6 +188,8 @@ struct HomeView: View {
                 }
             }
 
+            if m.canShare && m.sharing.isEmpty { ShareQuestion() }
+
             VStack(alignment: .leading, spacing: 0) {
                 SectionHead(title: "Meetings", link: "See all") { m.screen = .meetings }
                 HStack(alignment: .top, spacing: 20) {
