@@ -1,5 +1,5 @@
-//! whisp: local dictation and meeting notes for macOS. Speech is transcribed on the Mac; only
-//! text goes to your organization's model.
+//! whisp: local dictation and meeting notes for macOS, Windows and Linux. Speech is transcribed on the
+//! computer; only text goes to your organization's model.
 
 mod agent;
 mod app;
@@ -172,7 +172,7 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Keep the same dictionary and settings on your Macs through a folder they all see
+    /// Keep the same dictionary and settings on your computers through a folder they all see
     /// (iCloud Drive, OneDrive, a git checkout). Without a folder: sync now with the one set.
     Sync {
         folder: Option<PathBuf>,
@@ -186,7 +186,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["folder", "people", "no_people"])]
         off: bool,
     },
-    /// Write your dictionary and settings to a file, for another Mac.
+    /// Write your dictionary and settings to a file, for another computer.
     Export {
         #[arg(default_value = "whisp-setup.json")]
         file: PathBuf,
@@ -194,7 +194,7 @@ enum Command {
         #[arg(long)]
         people: bool,
     },
-    /// Read a file made by `whisp export`. What it has wins; what only this Mac has stays.
+    /// Read a file made by `whisp export`. What it has wins; what only this computer has stays.
     Import {
         file: PathBuf,
         /// Take the voiceprints and people in it too.

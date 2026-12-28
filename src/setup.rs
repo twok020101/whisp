@@ -439,7 +439,7 @@ pub fn export(config_file: Option<&Path>, file: &Path, people: bool) -> Result<(
     let entries: Entries = local.into_iter().map(|(k, v)| (k, Entry { at, value: Some(v) })).collect();
     let n = entries.len();
     write_whole(file, &serde_json::to_string_pretty(&Setup { whisp_setup: VERSION, mac: "export".into(), entries })?)?;
-    println!("wrote {} ({n} entries). On the other Mac: whisp import {}", file.display(), file.display());
+    println!("wrote {} ({n} entries). On the other computer: whisp import {}", file.display(), file.display());
     if people {
         println!("It holds voiceprints of people you named: send it only to yourself.");
     }

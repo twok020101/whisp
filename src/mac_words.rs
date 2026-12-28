@@ -41,7 +41,7 @@ pub fn get(cfg: &Config) -> Vec<String> {
         let roots = cfg.agent.project_roots.clone();
         let started = std::thread::Builder::new().name("whisp-mac-words".into()).spawn(move || {
             let words = look(&roots);
-            log::info!("names on this Mac for the speech model: {}", words.len());
+            log::info!("names on this computer for the speech model: {}", words.len());
             *FOUND.lock().unwrap_or_else(|e| e.into_inner()) = Some(Found { at: Instant::now(), words });
             LOOKING.store(false, Ordering::SeqCst);
         });
