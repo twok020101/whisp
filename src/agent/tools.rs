@@ -289,7 +289,7 @@ impl Toolbox {
     }
 
     /// Asks before a step into a place that macOS refused a moment ago.
-    fn not_refused_before(&self, name: &str, input: &Value) -> Result<()> {
+    pub(super) fn not_refused_before(&self, name: &str, input: &Value) -> Result<()> {
         let Some(place) = self.policy.seen.refused_place(input).filter(|_| name != "memory") else { return Ok(()) };
         let answer = self.allow(self.policy.settle(Verdict::Ask(format!("try another way into {}, which macOS refused", place.said))));
         self.policy.seen.settle_place(place, answer.is_ok());

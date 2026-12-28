@@ -37,6 +37,7 @@ const WORDS: &[(&str, &[&str])] = &[
     ("agent.brain", &["auto", "bedrock", "claude-code"]),
     ("llm.provider", &["auto", "bedrock", "claude-code", "openai", "none", "off"]),
     ("update.auto", &["install", "notify", "off"]),
+    ("usage.share", &["yes", "no"]),
 ];
 
 /// Where macOS puts the settings of a configuration profile for whisp.
@@ -362,6 +363,17 @@ pub mod tests {
         assert_eq!(m.unknown(), ["agent.enable", "pries.x"]);
         let m = Managed::parse("[agent]\nconfirm = \"ask\"\nbrain = \"bedrock\"\n", Path::new("m")).unwrap();
         assert!(slips(&m).len() == 1 && slips(&m)[0].contains("agent.confirm = \"ask\""), "{:?}", slips(&m));
+    }
+
+    #[test]
+    fn the_example_for_companies_holds_only_settings_whisp_has() {
+        let page = include_str!("../docs/companies.md");
+        let strict = page.split("```toml\n").nth(1).unwrap().split("```").next().unwrap();
+        // Also the lines that are there to be switched on.
+        let all: String = strict.lines().map(|l| if l.contains(" = ") { l.trim_start_matches("# ") } else { l }).map(|l| format!("{l}\n")).collect();
+        let m = Managed::parse(&all, Path::new("m")).unwrap();
+        assert!(m.names().iter().any(|n| n == "agent.early_start") && m.names().iter().any(|n| n == "usage.share"), "{all}");
+        assert!(m.unknown().is_empty() && slips(&m).is_empty(), "{:?} {:?}", m.unknown(), slips(&m));
     }
 
     #[test]

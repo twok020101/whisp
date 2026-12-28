@@ -323,6 +323,7 @@ struct MeetingsView: View {
 
 /// Someone in a meeting. A click names them, or confirms a name whisp isn't sure of ("Asha Verma?").
 struct SpeakerChip: View {
+    @EnvironmentObject private var m: AppModel
     var name: String
     var canName: Bool
     var give: (String) -> Void
@@ -346,7 +347,8 @@ struct SpeakerChip: View {
         .help(unsure ? "whisp isn't sure of this name. Click to confirm or change it." : "Click to name this person")
         .accessibilityLabel(unsure ? "\(name.dropLast()), not certain. Confirm or change the name" : "\(name). Change the name")
         .popover(isPresented: $asking, arrowEdge: .bottom) {
-            NameBox(guess: unsure ? String(name.dropLast()) : nil, start: unsure ? String(name.dropLast()) : unnamed ? "" : name) { to in
+            NameBox(guess: unsure ? String(name.dropLast()) : nil, start: unsure ? String(name.dropLast()) : unnamed ? "" : name,
+                    later: (m.setting("meeting", "remember_voices") as? Bool) ?? true) { to in
                 asking = false
                 if !to.isEmpty, to != name { give(to) }
             }
@@ -358,12 +360,15 @@ struct SpeakerChip: View {
 /// would go on showing what the text was before the box opened.
 private struct NameBox: View {
     var guess: String?
+    /// Whether whisp keeps voices, so that it knows this person in the next call (`[meeting] remember_voices`).
+    var later: Bool
     var done: (String) -> Void
     @State private var typed: String
     @FocusState private var typing: Bool
 
-    init(guess: String?, start: String, done: @escaping (String) -> Void) {
+    init(guess: String?, start: String, later: Bool, done: @escaping (String) -> Void) {
         self.guess = guess
+        self.later = later
         self.done = done
         _typed = State(initialValue: start)
     }
@@ -380,7 +385,7 @@ private struct NameBox: View {
                 .focused($typing).onAppear { typing = true }
                 .onSubmit { done(name) }
             HStack {
-                Text("whisp uses it in later calls too.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                Text(later ? "whisp uses it in later calls too." : "For this meeting only.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
                 Spacer()
                 Button(name == guess ? "Yes" : "Save") { done(name) }.buttonStyle(GhostButton())
             }
