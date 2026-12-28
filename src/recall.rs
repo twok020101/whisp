@@ -984,6 +984,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn other_words_than_the_question_still_find_the_person() {
+        let f = sample().search(&q(&["Meera"], &["cryptography"], &[]), "Kshitij", 10_000);
+        assert!(f.off_subject && text(&f).contains("work on search"), "{}", text(&f));
+        let r = remarks(&f, &sample().people());
+        assert!(!r.is_empty(), "the model is told that these lines are not about it");
+        let f = sample().search(&q(&[], &["cryptography"], &[]), "Kshitij", 10_000);
+        assert!(f.passages.is_empty(), "nobody and no meeting named: nothing to show instead");
+    }
+
+    #[test]
+    fn a_voice_without_a_name_can_be_asked_about() {
+        let f = sample().search(&q(&["Speaker 1"], &[], &[]), "Kshitij", 10_000);
+        assert!(f.unheard.is_empty() && text(&f).contains("बजट"), "{}", text(&f));
+    }
+
+    #[test]
+    fn small_talk_does_not_hide_what_somebody_said() {
+        let talk: String = (0..200).map(|i| format!("[{:02}:{:02}] Asha: Okay, going to the next point\n[{:02}:{:02}] Rohit: Fine from my side\n", i / 6, i % 6 * 10, i / 6, i % 6 * 10 + 5)).collect();
+        let lib = library(&[("Planning", 1, "", &format!("{talk}[40:00] Asha: Please take the interviews from next week\n{talk}"))]);
+        let f = lib.search(&q(&["Asha"], &[], &[]), "Me", 3000);
+        assert!(text(&f).contains("take the interviews"), "{}", text(&f));
+    }
+
+    #[test]
     fn the_limit_on_text_holds() {
         let long: String = (0..400).map(|i| format!("[{:02}:{:02}] Asha: The release plan number {i} needs one more look from all of us\n", i / 60, i % 60)).collect();
         let lib = library(&[("Planning", 1, "", &long), ("Standup", 2, "", "[00:01] Rohit: The release is fine\n")]);

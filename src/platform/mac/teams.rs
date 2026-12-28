@@ -38,6 +38,8 @@ struct View {
     in_call: Option<bool>,
     /// The meeting's participant tiles, when the meeting window was read to the end.
     tiles: Option<Vec<String>>,
+    /// The title of the window showing the meeting.
+    title: Option<String>,
     /// You are sharing your screen in Teams.
     sharing: bool,
     /// Live captions on screen, oldest first: (speaker as Teams writes it, words).
@@ -88,6 +90,12 @@ pub fn teams_captions() -> Option<Vec<(String, String)>> {
 /// The titles of the meeting's participant tiles, as Teams writes them for VoiceOver.
 pub fn teams_tiles() -> Option<Vec<String>> {
     view().tiles
+}
+
+/// The title of the window that shows the meeting, as Teams writes it: the meeting's name, or the
+/// other person's on a call with one.
+pub fn teams_title() -> Option<String> {
+    view().title
 }
 
 struct Scan {
@@ -185,6 +193,7 @@ fn read() -> View {
     let mut tiles = Vec::new();
     let mut sharing = false;
     let mut captions = None;
+    let mut title = None;
     for pid in pids() {
         let app = Element(unsafe { AXUIElementCreateApplication(pid) });
         unsafe { AXUIElementSetMessagingTimeout(app.0, 0.25) };
@@ -192,6 +201,7 @@ fn read() -> View {
         enable_tree(app.0);
         for window in elements(app.0, "AXWindows") {
             windows += 1;
+            let name = copy_attr(window.0, "AXTitle").as_ref().and_then(as_text);
             let s = scan(window);
             all_complete &= s.complete;
             sharing |= s.sharing;
@@ -200,6 +210,7 @@ fn read() -> View {
             }
             if s.call {
                 call = true;
+                title = title.or(name.filter(|n| !n.trim().is_empty()));
                 call_complete &= s.complete;
                 tiles.extend(s.tiles);
             }
@@ -212,5 +223,5 @@ fn read() -> View {
     } else {
         None
     };
-    View { in_call, tiles: (call && call_complete).then_some(tiles), sharing, captions }
+    View { in_call, tiles: (call && call_complete).then_some(tiles), title, sharing, captions }
 }

@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 
-use crate::notes;
+use crate::llm::Notes;
+use crate::{notes, title};
 use crate::transcript::{note_markdown, replace_notes};
 
 pub const LIVE: &str = ".live.txt";
@@ -73,9 +74,10 @@ pub fn free_name(dir: &Path, base: &str) -> String {
 }
 
 /// Turns every live file in `dir` that nobody is recording into a note. The transcript is saved
-/// first, for all of them; then `write_notes` (transcript, title) adds the model's notes.
+/// first, for all of them; then `write_notes` (transcript, title) adds the model's notes
+/// and, where the recording only had a placeholder, its title.
 /// `changed` is called whenever the folder's meetings changed. Returns the notes saved.
-pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &str) -> Result<String>, changed: impl Fn()) -> Vec<PathBuf> {
+pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &str) -> Result<Notes>, changed: impl Fn()) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut saved = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
@@ -94,14 +96,19 @@ pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &
     }
     log::info!("saved {} recording(s) that were cut off before their notes were written", saved.len());
     changed();
-    for s in saved.iter().filter(|s| !s.transcript.is_empty()) {
+    for s in saved.iter_mut().filter(|s| !s.transcript.is_empty()) {
         match write_notes(&s.transcript, &s.title) {
             Ok(n) => {
                 // Only over the note as it was saved above: it may have been edited since.
                 let untouched = std::fs::read_to_string(&s.note).is_ok_and(|now| now == s.markdown);
-                let Some(md) = replace_notes(&s.markdown, &n).filter(|_| untouched) else { continue };
+                let Some(md) = replace_notes(&s.markdown, &n.text).filter(|_| untouched) else { continue };
                 if let Err(e) = std::fs::write(&s.note, md) {
                     log::warn!("notes of a recording that was cut off not saved: {e}");
+                } else if let Some(t) = title::better(&s.title, n.title.as_deref()) {
+                    match title::set(&s.note, &t) {
+                        Ok(now) => s.note = now,
+                        Err(e) => log::warn!("a recording that was cut off keeps its name: {e:#}"),
+                    }
                 }
                 changed();
             }
@@ -192,7 +199,7 @@ mod tests {
         assert!(a.join("other.txt").exists());
     }
 
-    fn no_notes(_: &str, _: &str) -> Result<String> {
+    fn no_notes(_: &str, _: &str) -> Result<Notes> {
         anyhow::bail!("offline")
     }
 
@@ -215,7 +222,7 @@ mod tests {
                 assert_eq!(title, "Teams call 1500");
                 // The transcript is safe before the model is asked.
                 assert!(!live.exists() && d.join("2026-12-17 1500 Teams call 1500.md").exists());
-                Ok("## Summary\n\n- Friday".into())
+                Ok(Notes { title: Some("Ship date".into()), text: "## Summary\n\n- Friday".into() })
             },
             || calls.set(calls.get() + 1),
         );
@@ -223,7 +230,8 @@ mod tests {
         let all = notes::list(&d);
         assert_eq!(all.len(), 1);
         let m = &all[0];
-        assert_eq!((m.id.as_str(), m.date.as_str(), m.minutes), ("2026-12-17 1500 Teams call 1500", "2026-12-17 15:00", Some(12)));
+        assert_eq!((m.title.as_str(), &saved[0]), ("Ship date", &m.path));
+        assert_eq!((m.id.as_str(), m.date.as_str(), m.minutes), ("2026-12-17 1500 Ship date", "2026-12-17 15:00", Some(12)));
         assert!(m.has_notes && !m.live);
         assert_eq!(m.speakers, ["Alex", "Asha Verma"]);
         let c = notes::read(m).unwrap();

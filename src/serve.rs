@@ -512,6 +512,12 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             let c = notes::read(&m)?;
             json!({"meeting": m, "notes": c.notes, "transcript": c.transcript, "path": m.path})
         }
+        "meeting_rename" => {
+            let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
+            let now = crate::title::set(&m.path, str_arg(req, "title")?)?;
+            meetings_changed();
+            json!({"id": now.file_stem().unwrap_or_default().to_string_lossy()})
+        }
         "search" => {
             let q = str_arg(req, "q")?;
             serde_json::to_value(notes::search(&cfg().meeting.notes_dir, q, &notes::Filter::default(), None, None, 60))?

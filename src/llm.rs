@@ -60,6 +60,15 @@ fn quick(purpose: &str) -> bool {
     matches!(purpose, "cleanup" | "catchup" | "plan")
 }
 
+/// Meeting notes as the model wrote them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// What the model would call the meeting.
+    pub title: Option<String>,
+    /// Markdown, without the title.
+    pub text: String,
+}
+
 pub trait Provider: Send + Sync {
     /// The model currently used for a role.
     fn model(&self, role: Role) -> String;
@@ -67,7 +76,8 @@ pub trait Provider: Send + Sync {
     fn set_model(&self, role: Role, id: &str);
     /// Returns the dictation with filler removed and punctuation fixed, using `model`.
     fn clean_with(&self, model: &str, text: &str, words: &[String]) -> Result<String>;
-    /// Returns meeting notes in Markdown from a speaker-labelled transcript, using `model`.
+    /// Returns meeting notes in Markdown from a speaker-labelled transcript, using `model`. They
+    /// may start with a "Title: …" line, which [`Provider::notes`] takes off.
     fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String>;
     /// A short catch-up for someone whose name was just said in a call, using `model`.
     fn catch_up_with(&self, model: &str, recent: &str, my_name: &str, said: &str) -> Result<String>;
@@ -89,8 +99,10 @@ pub trait Provider: Send + Sync {
     fn clean(&self, text: &str, words: &[String]) -> Result<String> {
         self.clean_with(&self.model(Role::Cleanup), text, words)
     }
-    fn notes(&self, transcript: &str, title: &str, my_name: &str) -> Result<String> {
-        self.notes_with(&self.model(Role::Notes), transcript, title, my_name)
+    fn notes(&self, transcript: &str, title: &str, my_name: &str) -> Result<Notes> {
+        let reply = self.notes_with(&self.model(Role::Notes), transcript, title, my_name)?;
+        let (title, text) = crate::title::split(&reply);
+        Ok(Notes { title, text })
     }
     /// Uses the cleanup model: it is the fast one, and a catch-up must arrive quickly.
     fn catch_up(&self, recent: &str, my_name: &str, said: &str) -> Result<String> {
@@ -420,7 +432,9 @@ const NOTES_SYSTEM: &str = "You write meeting notes from a transcript. Lines loo
 notes in English. \"Others\" means one or more remote participants whose names are not known, \
 \"Room\" means people in the room with the note taker, not told apart, and \"Speaker 1\", \
 \"Speaker 2\"… are distinct voices whose names are not known; never invent names. \
-Use only what the transcript says. Output Markdown with these sections: \
+Use only what the transcript says. The first line is \"Title: …\": what the meeting was about in \
+3 to 8 English words, specific enough to find it again among many (the project, client or \
+decision), without the date, the app or the word \"meeting\". Then Markdown with these sections: \
 ## Summary (3-6 bullets), ## Decisions, ## Action items (\"- [ ] task — owner, deadline\" only \
 when stated), ## Open questions. Leave out a section that would be empty. If the transcript has \
 nothing substantive, reply only: Nothing to summarize.";

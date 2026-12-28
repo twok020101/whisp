@@ -51,6 +51,18 @@ extension AppModel {
             }
         }
     }
+
+    /// A meeting's file goes by its title: answers given before still open it.
+    func meetingRenamed(_ old: String, to new: String, title: String) {
+        for q in questions.indices {
+            guard var a = questions[q].answer else { continue }
+            for i in a.sources.indices where a.sources[i].meeting == old {
+                a.sources[i].meeting = new
+                a.sources[i].title = title
+            }
+            questions[q].answer = a
+        }
+    }
 }
 
 /// The question field of the Meetings page, with the answers under it, newest first.

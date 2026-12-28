@@ -23,6 +23,9 @@ struct MeetingsView: View {
     @State private var allSpeakers = false
     /// The line an answer's source opened.
     @State private var marked: String?
+    /// The title being typed, while the open meeting is renamed.
+    @State private var newTitle: String?
+    @FocusState private var typingTitle: Bool
     /// Speakers shown before "more": a big call's would push the notes off the page.
     private let someSpeakers = 12
 
@@ -65,7 +68,9 @@ struct MeetingsView: View {
         .onChange(of: m.meetings) { _, all in
             if let shown = contents?.meeting {
                 // The open meeting ended or got its notes: show them.
-                if let now = all.first(where: { $0.id == shown.id }), now != shown { open(now.id) }
+                if let now = all.first(where: { $0.id == shown.id }) {
+                    if now != shown { open(now.id) }
+                } else if let now = all.first(where: { $0.date == shown.date }) ?? all.first { open(now.id) } // it got its title, and its id with it
             } else if let id = m.selectedMeeting ?? all.first?.id { open(id) }
         }
     }
@@ -119,7 +124,7 @@ struct MeetingsView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(c.meeting.title).font(Night.font(16)).foregroundStyle(Night.head)
+                        title(c.meeting)
                         Text([c.meeting.date, c.meeting.minutes.map { "\($0) min" }].compactMap { $0 }.joined(separator: " · "))
                             .font(Night.font(11)).foregroundStyle(Night.innerMeta)
                     }
@@ -174,8 +179,49 @@ struct MeetingsView: View {
         }
     }
 
+    /// The open meeting's title, or the field to change it.
+    @ViewBuilder private func title(_ meet: MeetingInfo) -> some View {
+        if newTitle != nil {
+            TextField("Meeting title", text: Binding(get: { newTitle ?? "" }, set: { newTitle = $0 }))
+                .textFieldStyle(.plain).font(Night.font(16)).foregroundStyle(Night.head)
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                .focused($typingTitle)
+                .onAppear { typingTitle = true }
+                .onSubmit { rename(meet) }
+                .onExitCommand { newTitle = nil }
+        } else {
+            HStack(spacing: 8) {
+                Text(meet.title).font(Night.font(16)).foregroundStyle(Night.head)
+                if !meet.live {
+                    Button { newTitle = meet.title } label: {
+                        Image(systemName: "pencil").font(.system(size: 11)).foregroundStyle(Night.innerMeta).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).help("Rename this meeting").accessibilityLabel("Rename this meeting")
+                }
+            }
+        }
+    }
+
+    private func rename(_ meet: MeetingInfo) {
+        let title = (newTitle ?? "").trimmingCharacters(in: .whitespaces)
+        newTitle = nil
+        guard !title.isEmpty, title != meet.title else { return }
+        m.engine.request("meeting_rename", ["meeting": meet.id, "title": title]) { r in
+            switch r {
+            case .success(let v):
+                guard let id = (v as? [String: Any])?["id"] as? String else { return }
+                if hits != nil { search() } // the results name meetings by id
+                m.meetingRenamed(meet.id, to: id, title: title)
+                if m.selectedMeeting == meet.id { open(id) }
+                m.refreshMeetings()
+            case .failure(let e): m.lastError = e.localizedDescription
+            }
+        }
+    }
+
     private func open(_ id: String) {
-        if contents?.meeting.id != id { allSpeakers = false }
+        if contents?.meeting.id != id { allSpeakers = false; newTitle = nil }
         m.selectedMeeting = id
         marked = nil
         m.engine.call("meeting_read", ["meeting": id], as: MeetingContents.self) { r in
