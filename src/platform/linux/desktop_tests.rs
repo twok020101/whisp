@@ -71,5 +71,5 @@ fn desktop_a_program_with_microphone_and_sound_is_on_a_call() {
     let app = until("the call", || call_state(&["us.zoom.xos".into()]).unwrap().on_call().map(|a| a.app.clone()));
     assert_eq!(app, "Zoom");
     assert!(!call_state(&[]).unwrap().unknown.is_empty(), "an app that is not in the list can still be recorded by hand");
-    assert_eq!(microphone_name().as_deref(), Some("Test microphone"));
+    assert_eq!(microphone_name().as_deref(), Some("Microphone"));
 }

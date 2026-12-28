@@ -1,6 +1,7 @@
 //! Shortcuts, pasting and window titles on X11. A shortcut is seen as the keyboard's raw events
 //! (XInput 2), which reach whisp beside the program in front: nothing is grabbed or swallowed.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -54,21 +55,28 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
     conn.xinput_xi_select_events(root, &[mask])?.check().context("listening to the keyboard")?;
     let mut keyboard = PcKeyboard::default();
     let mut listener = Listener::new(shortcuts, tx);
+    let mut waiting = VecDeque::new();
     loop {
-        let (code, down) = match conn.wait_for_event()? {
+        let event = match waiting.pop_front() {
+            Some(e) => e,
+            None => conn.wait_for_event()?,
+        };
+        let (code, down) = match event {
             Event::XinputRawKeyPress(e) => (e.detail, true),
             Event::XinputRawKeyRelease(e) => (e.detail, false),
             _ => continue,
         };
         let Some(key) = u16::try_from(code).ok().and_then(|c| c.checked_sub(X_KEY_OFFSET.into())) else { continue };
         // A key let go while the screen was locked was never seen to go up, and every shortcut
-        // after it would have one modifier too many. If this key is up again already, the keys
-        // are ahead of whisp, and what is down now says nothing about what was.
-        if down && keyboard.holds_modifier() {
+        // after it would have one modifier too many. What moved before the answer comes before it:
+        // then the keys are ahead of whisp, and what is down now says nothing about what was.
+        if down && keyboard.holds_modifier() && waiting.is_empty() {
             let held = conn.query_keymap()?.reply()?.keys;
-            let is_down = |k: u16| u8::try_from(k).is_ok_and(|k| is_down(&held, k));
-            if is_down(key) {
-                keyboard.keep(is_down);
+            while let Some(e) = conn.poll_for_event()? {
+                waiting.push_back(e);
+            }
+            if waiting.is_empty() {
+                keyboard.keep(|k: u16| u8::try_from(k).is_ok_and(|k| is_down(&held, k)));
             }
         }
         listener.on(keyboard.on(key, down));
