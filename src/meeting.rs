@@ -380,7 +380,12 @@ fn record(
         }
 
         // A sentence still being said waits for its end, so no word is cut in two.
-        let len = if stopping || becomes_room { len } else { focus::pause_near_end(&pending_mic, &pending_app, WAIT_FOR_PAUSE_S) };
+        let len = if stopping || becomes_room {
+            len
+        } else {
+            let now = |track: &[f32]| track.len().min(crate::stt::worth_reading(len));
+            focus::pause_near_end(&pending_mic[..now(&pending_mic)], &pending_app[..now(&pending_app)], WAIT_FOR_PAUSE_S)
+        };
         let next_mic = pending_mic.split_off(len.min(pending_mic.len()));
         let next_app = pending_app.split_off(len.min(pending_app.len()));
         let mic_audio = std::mem::replace(&mut pending_mic, next_mic);
@@ -804,7 +809,8 @@ pub fn transcribe_recording(stt: &Transcriber, audio: &[f32], chunk_seconds: u32
     while read < audio.len() {
         read = (read + chunk).min(audio.len());
         let waiting = &audio[from..read];
-        let end = if read == audio.len() { waiting.len() } else { focus::pause_near_end(waiting, &[], WAIT_FOR_PAUSE_S) };
+        let now = crate::stt::worth_reading(waiting.len());
+        let end = if read == audio.len() { waiting.len() } else { focus::pause_near_end(&waiting[..now], &[], WAIT_FOR_PAUSE_S) };
         let at_ms = from as u64 * 1000 / u64::from(WHISPER_RATE);
         let pieces = transcribe_kept(stt, &waiting[..end], &focus::audible(&waiting[..end]), opts)?;
         out.extend(pieces.into_iter().map(|p| Piece { start_ms: at_ms + p.start_ms, end_ms: at_ms + p.end_ms, ..p }));

@@ -97,7 +97,8 @@ fn load(path: &str, own: bool) -> Result<WhisperContext> {
     let _ = own;
     let open = |card: Option<c_int>| {
         let mut params = WhisperContextParameters::default();
-        params.flash_attn(true);
+        // Made for graphics cards: on a processor it took a tenth longer.
+        params.flash_attn(cfg!(target_os = "macos") || card.is_some());
         if cfg!(not(target_os = "macos")) {
             params.use_gpu(card.is_some()).gpu_device(card.unwrap_or(0));
         }
@@ -133,6 +134,12 @@ pub fn quick() -> bool {
 /// a longer stretch and the voice detector's cut are worth listening twice.
 fn listens_once(own: bool) -> bool {
     own && !quick()
+}
+
+/// How much of a meeting's waiting audio to read now. A stretch costs the same however short it is
+/// where it is listened to once, so what would only begin another one waits for more.
+pub fn worth_reading(samples: usize) -> usize {
+    if quick() { samples } else { crate::focus::filling(samples, WINDOWS[0].0) }
 }
 
 /// One piece of recognised speech, timed relative to the audio it came from.
@@ -491,9 +498,8 @@ impl Transcriber {
     /// is transcribed by itself: heard as one, English among Hindi came out in Hindi letters and
     /// Hindi among English was translated or left out.
     pub fn transcribe_mixed(&self, audio: &Joined, opts: &Options) -> Result<Vec<Piece>> {
-        let runs = if opts.language == "auto" { self.languages(&audio.samples)? } else { vec![(0..audio.samples.len(), opts.language)] };
         let mut out = Vec::new();
-        for (run, language) in runs {
+        for (run, language) in self.stretches(&audio.samples, opts.language)? {
             let part = audio.part(run);
             let back = |ms: u64| part.original(ms as usize * WHISPER_RATE as usize / 1000) as u64 * 1000 / u64::from(WHISPER_RATE);
             // whisp's own model is half a model tuned on many languages and half Whisper as it
@@ -505,13 +511,17 @@ impl Transcriber {
         Ok(out)
     }
 
-    /// The stretches of `samples` in one language each, or in "auto" where `read` finds it.
-    fn languages(&self, samples: &[f32]) -> Result<Vec<(Range<usize>, &'static str)>> {
+    /// The stretches of `samples` to read one by one, each in one language, or in "auto" where `read`
+    /// finds it.
+    fn stretches<'a>(&self, samples: &[f32], language: &'a str) -> Result<Vec<(Range<usize>, &'a str)>> {
         let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
         let loaded = self.ensure_loaded(&mut guard)?;
         loaded.last_used = Instant::now();
         if listens_once(loaded.own) {
-            return Ok(crate::focus::clips(samples, WINDOWS[0].0).into_iter().map(|r| (r, "auto")).collect());
+            return Ok(crate::focus::clips(samples, WINDOWS[0].0).into_iter().map(|r| (r, language)).collect());
+        }
+        if language != "auto" {
+            return Ok(vec![(0..samples.len(), language)]);
         }
         let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.

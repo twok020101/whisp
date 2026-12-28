@@ -57,8 +57,10 @@ On Linux and Windows a processor may have to do all the work, and there every wi
 times more: about 6 seconds for the 10 second window and 28 for the full one, on four slow cores.
 So a meeting, or a file, is read there in pieces of up to 8 seconds, each in the short window; its
 time marks are put right for the window's length; and what was heard to tell the language is used for the
-words too, instead of listening twice. A 10 second clip then takes 8.5 seconds instead of 51. The
-price is a mistake now and then where a sentence is cut, since the model hears less around it.
+words too, instead of listening twice. A 10 second clip then takes 8.5 seconds instead of 51. A
+piece takes as long however short it is, so in a meeting what would only begin another one waits
+until there is more. Those four cores then need about 15 seconds for every 13 of talk without a pause.
+The price is a mistake now and then where a sentence is cut, since the model hears less around it.
 
 ## Meetings in two languages
 

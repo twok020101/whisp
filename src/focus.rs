@@ -297,12 +297,15 @@ pub fn phrases(samples: &[f32]) -> Vec<Range<usize>> {
     cut_in_pauses(samples, PHRASE_FRAMES)
 }
 
+/// How much of a clip may be left empty to find a pause for its end in, in frames.
+const CLIP_CHOICE: usize = (1.5 * WHISPER_RATE as f32) as usize / FRAME;
+
 /// `samples` cut into as few pieces of up to `most_s` seconds as leave a second and a half to find a
 /// pause for each cut in.
 pub fn clips(samples: &[f32], most_s: f32) -> Vec<Range<usize>> {
     let most = (most_s * WHISPER_RATE as f32) as usize / FRAME;
     let len = samples.len() / FRAME;
-    let choice = (1.5 * WHISPER_RATE as f32) as usize / FRAME;
+    let choice = CLIP_CHOICE;
     // How much shorter than the most each piece may be, for the rest to fit still.
     let spare = |pieces: usize| (pieces * most - len) / (pieces - 1).max(1);
     let mut pieces = len.div_ceil(most).max(1);
@@ -310,6 +313,15 @@ pub fn clips(samples: &[f32], most_s: f32) -> Vec<Range<usize>> {
         pieces += 1;
     }
     cut_in_pauses(samples, most - spare(pieces).min(most * 3 / 4)..most)
+}
+
+/// The most of so many samples that `clips` has no nearly empty piece for.
+pub fn filling(samples: usize, most_s: f32) -> usize {
+    let most = (most_s * WHISPER_RATE as f32) as usize / FRAME;
+    match (samples / FRAME).saturating_sub(CLIP_CHOICE) / (most - CLIP_CHOICE) {
+        0 => samples,
+        pieces => (pieces * (most - CLIP_CHOICE) + CLIP_CHOICE) * FRAME,
+    }
 }
 
 /// `samples` in pieces that are so many frames long, each cut at the quietest moment there is.
@@ -526,6 +538,15 @@ pub(crate) mod tests {
         let audio = [voice(7.0, 0.3, 0), vec![0.0; s(0.5)], voice(6.5, 0.3, 2)].concat();
         assert!((s(7.0)..s(7.5)).contains(&clips(&audio, 8.0)[0].end), "cut in the pause");
         assert_eq!(clips(&[], 8.0), vec![0..0]);
+    }
+
+    #[test]
+    fn what_would_begin_a_nearly_empty_clip_waits() {
+        for (talk, now, pieces) in [(3.0, 3.0, 1), (7.9, 7.9, 1), (12.0, 8.0, 1), (15.0, 14.5, 2), (22.0, 21.0, 3), (40.0, 34.0, 5)] {
+            assert_eq!(filling(s(talk), 8.0), s(now), "{talk} s");
+            assert_eq!(clips(&voice(now, 0.3, 0), 8.0).len(), pieces, "{talk} s");
+        }
+        assert_eq!(filling(0, 8.0), 0);
     }
 
     #[test]
