@@ -216,7 +216,8 @@ fn record(
     let mut tracks_on_disk = tracks_on_disk.map(|(a, m)| (a.expect("checked"), m.expect("checked")));
     let names = mention::names(&cfg.meeting.my_name, &cfg.meeting.name_heard_as);
     let mut throttle = mention::Throttle::default();
-    let known_voices = Voices::load();
+    // None: colleagues' voices are neither recognised nor learnt.
+    let known_voices = cfg.meeting.remember_voices.then(Voices::load);
     // Your own name stays out of Whisper's hints: over a quiet call it reads them back as if
     // someone spoke, and a name it invents would raise an alert.
     let mut words = crate::dictionary::vocabulary(&crate::dictionary::words(&cfg.dictation), &crate::dictionary::replacements(&cfg.dictation));
@@ -423,7 +424,7 @@ fn record(
                             let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).min(app_audio.len());
                             d.embed(&app_audio[a..b])
                         })
-                        .and_then(|e| known_voices.identify(&e))
+                        .and_then(|e| known_voices.as_ref()?.identify(&e))
                         .map(|(n, _)| n));
                     let recent = transcript.recent(u64::from(cfg.meeting.catch_up_minutes.max(1)) * 60_000).render();
                     alert(llm.clone(), &cfg.meeting.my_name, who, line, recent, &live_path);
@@ -471,12 +472,12 @@ fn record(
             // Both sides hold several people: the call first, then the room.
             if call_spoke {
                 let audio = app_file.finish();
-                heard_voices = tell_voices_apart(d, &known_voices, Some(&people), &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
+                heard_voices = tell_voices_apart(d, known_voices.as_ref(), Some(&people), &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
             }
             let mut audio = mic_file.finish();
             let before = ms_index(from).min(audio.len());
             audio[..before].fill(0.0); // you alone, already labelled
-            name_room(d, &known_voices, &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
+            name_room(d, known_voices.as_ref(), &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
         } else {
             let (label, audio) = if app_heard_anything {
                 (OTHERS.to_owned(), app_file.finish())
@@ -484,7 +485,7 @@ fn record(
                 (cfg.meeting.my_name.clone(), mic_file.finish())
             };
             let people = if app_heard_anything { Some(&people) } else { None };
-            heard_voices = tell_voices_apart(d, &known_voices, people, &mut transcript, &label, &cfg.meeting.my_name, &audio, !app_heard_anything);
+            heard_voices = tell_voices_apart(d, known_voices.as_ref(), people, &mut transcript, &label, &cfg.meeting.my_name, &audio, !app_heard_anything);
         }
         log::info!("{} voices in {:.0} s", heard_voices.len(), t0.elapsed().as_secs_f32());
     }
@@ -534,7 +535,7 @@ fn record(
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
-    if !heard_voices.is_empty() {
+    if !heard_voices.is_empty() && cfg.meeting.remember_voices {
         if let Err(e) = voices::save_sidecar(&note_path, &heard_voices) {
             log::warn!("voices of this meeting not saved: {e:#}");
         }
@@ -824,7 +825,7 @@ impl PeopleWatch {
 #[allow(clippy::too_many_arguments)]
 fn tell_voices_apart(
     d: &Diarizer,
-    known: &Voices,
+    known: Option<&Voices>,
     people: Option<&Timeline>,
     transcript: &mut Transcript,
     label: &str,
@@ -837,7 +838,7 @@ fn tell_voices_apart(
     if clusters.is_empty() || (need_two && clusters.len() < 2) {
         return Default::default();
     }
-    let mut known_as = known.name_clusters(&clusters);
+    let mut known_as = known.map(|k| k.name_clusters(&clusters)).unwrap_or_default();
     known_as.retain(|_, n| !voices::is_placeholder(n));
     let no_tiles = Timeline::default();
     let people = people.unwrap_or(&no_tiles);
@@ -850,15 +851,17 @@ fn tell_voices_apart(
         return Default::default(); // one person, counted twice
     }
     let spoke = |id: usize| turns.iter().filter(|t| t.speaker == id).map(|t| t.end_ms - t.start_ms).sum::<u64>();
-    let mut learned = Voices::load();
+    let mut learned = known.is_some().then(Voices::load);
     let mut learn = false;
     for (id, emb) in &clusters {
         match named.get(id) {
             Some((name, basis)) => {
                 log::info!("voice {id}: {name} ({basis:?})", name = crate::logfile::private(&name));
                 if matches!(basis, Basis::Teams(ms) if *ms >= TEAMS_SURE_MS) || matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
-                    learned.learn(name, emb);
-                    learn = true;
+                    if let Some(learned) = &mut learned {
+                        learned.learn(name, emb);
+                        learn = true;
+                    }
                 }
             }
             // No names or words here, so these lines can be shared to find out why.
@@ -867,12 +870,12 @@ fn tell_voices_apart(
                 spoke(*id) / 1000,
                 named_ms(transcript.lines(), &turns, *id, &[me]) / 1000,
                 people.most_unmuted(&turns, *id),
-                known.voices.len(),
+                known.map_or(0, |k| k.voices.len()),
             ),
         }
     }
     if learn {
-        if let Err(e) = learned.save() {
+        if let Some(Err(e)) = learned.map(|l| l.save()) {
             log::warn!("voices heard on the call not remembered: {e:#}");
         }
     }
@@ -887,7 +890,7 @@ fn tell_voices_apart(
 /// voices and gains the room's, except yours, for the note's sidecar.
 fn name_room(
     d: &Diarizer,
-    known: &Voices,
+    known: Option<&Voices>,
     heard: &mut std::collections::BTreeMap<String, Vec<f32>>,
     transcript: &mut Transcript,
     me: &str,
@@ -900,7 +903,8 @@ fn name_room(
     let mine = crate::myvoice::known();
     let usable = mine.state == crate::samples::State::Sure || clusters.len() > 1;
     let my_prints: Vec<Vec<f32>> = mine.prints.into_iter().filter(|_| usable).map(|p| p.voice).collect();
-    let names = room::name_voices(&clusters, me, &my_prints, known, heard);
+    let nobody = Voices::default();
+    let names = room::name_voices(&clusters, me, &my_prints, known.unwrap_or(&nobody), heard);
     voices::relabel(transcript.lines_mut(), ROOM, &turns, &names);
     for (id, voice) in clusters {
         if let Some(name) = names.get(&id).filter(|n| *n != me) {

@@ -33,6 +33,7 @@ Things that count:
 - The models whisp fetches by itself are checked against checksums in its code before they are used.
 - When macOS refuses the agent a folder, it stops and tells you, and whisp asks before it goes near
   that folder again.
+- A company can decide settings for everyone: [whisp in a company](docs/companies.md).
 
 ## Supported versions
 

@@ -96,6 +96,20 @@ pub fn list(dir: &Path) -> Vec<Meeting> {
     out.into_iter().map(|(_, m)| m).collect()
 }
 
+/// The files of meetings from before `day`, for deleting them (`keep.rs`). Only files whisp wrote:
+/// the folder may hold notes of your own.
+pub fn before(dir: &Path, day: chrono::NaiveDate) -> Vec<PathBuf> {
+    let old = |m: &Meeting| {
+        let date = split_stem(&m.id).0.and_then(|d| d[..10].parse::<chrono::NaiveDate>().ok());
+        date.is_some_and(|d| d < day) && !m.live
+    };
+    let ours = |m: &Meeting| m.path.to_string_lossy().ends_with(LIVE) || std::fs::read_to_string(&m.path).is_ok_and(|t| t.lines().take(5).any(|l| l.ends_with(BY_WHISP)));
+    list(dir).into_iter().filter(|m| old(m) && ours(m)).map(|m| m.path).collect()
+}
+
+/// How the byline of a note whisp wrote ends.
+const BY_WHISP: &str = "recorded by whisp_";
+
 fn describe(path: &Path, live: bool) -> Option<Meeting> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let unfinished = name.ends_with(LIVE);

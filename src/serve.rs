@@ -289,6 +289,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         }
         "agent" => {
             let on = req.get("on").and_then(Value::as_bool).ok_or_else(|| anyhow!("\"on\" missing"))?;
+            crate::managed::may_change("agent", "enabled")?;
             let e = engine()?;
             let problem = if on {
                 let c = config::update_live(&cfg(), |c| c.agent.enabled = true);
@@ -513,7 +514,12 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             std::thread::spawn(permissions::ask_on_start);
             json!(true)
         }
-        "config" => serde_json::to_value(&*cfg())?,
+        // With the names of the settings that are the company's, shown as locked.
+        "config" => {
+            let mut v = serde_json::to_value(&*cfg())?;
+            v["managed"] = json!(crate::managed::now().names());
+            v
+        }
         "set" => {
             let section = str_arg(req, "section")?;
             let key = str_arg(req, "key")?;

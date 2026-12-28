@@ -970,7 +970,7 @@ impl App {
             self.naming = Some(n);
             return;
         }
-        match voices::name_speaker(&n.note, &from, name) {
+        match voices::name_speaker(&n.note, &from, name, self.cfg.meeting.remember_voices) {
             Ok(true) => self.notify_tone(format!("✓ {from} is {name}. whisp will know this voice next time"), Tone::Good),
             Ok(false) => self.notify_tone(format!("✓ {from} is {name} in this note (no voice saved for them)"), Tone::Good),
             Err(e) => self.notify_tone(format!("Could not rename: {e:#}"), Tone::Bad),

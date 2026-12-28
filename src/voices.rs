@@ -272,16 +272,42 @@ fn forget_without_note(sidecars: &Path, notes_dir: &Path, after: Duration) {
     }
 }
 
-/// Renames a speaker in a note and remembers the voice under the new name.
-pub fn name_speaker(note: &Path, from: &str, to: &str) -> Result<bool> {
-    name_speaker_in(note, from, to, &path())
+/// A meeting was deleted: its voices go too.
+pub fn forget_meeting(note: &Path) {
+    let _ = std::fs::remove_file(sidecar_path(note));
+}
+
+/// Forgets every voice but your own (`[meeting] remember_voices = false`).
+pub fn forget_others() -> Result<()> {
+    let mut voices = Voices::load();
+    if !voices.voices.is_empty() {
+        voices.voices.clear();
+        voices.save()?;
+        log::info!("colleagues' voices forgotten ([meeting] remember_voices = false)");
+    }
+    match std::fs::remove_dir_all(sidecars()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Renames a speaker in a note and, with `remember`, keeps the voice under the new name.
+pub fn name_speaker(note: &Path, from: &str, to: &str, remember: bool) -> Result<bool> {
+    if remember {
+        return name_speaker_in(note, from, to, &path());
+    }
+    rename_in_note(note, from, to).map(|()| false)
+}
+
+fn rename_in_note(note: &Path, from: &str, to: &str) -> Result<()> {
+    anyhow::ensure!(!to.trim().is_empty(), "the name is empty");
+    let md = std::fs::read_to_string(note).with_context(|| format!("reading {}", note.display()))?;
+    Ok(std::fs::write(note, crate::transcript::rename_speaker(&md, from, to.trim()))?)
 }
 
 fn name_speaker_in(note: &Path, from: &str, to: &str, store: &Path) -> Result<bool> {
+    rename_in_note(note, from, to)?;
     let to = to.trim();
-    anyhow::ensure!(!to.is_empty(), "the name is empty");
-    let md = std::fs::read_to_string(note).with_context(|| format!("reading {}", note.display()))?;
-    std::fs::write(note, crate::transcript::rename_speaker(&md, from, to))?;
     let mut side = load_sidecar(note);
     let Some(emb) = side.remove(from) else { return Ok(false) };
     let mut voices = Voices::load_from(store);

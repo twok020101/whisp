@@ -4,7 +4,7 @@ Dictation, meeting notes with real speaker names, and a voice agent for macOS. S
 transcribed on your Mac, and text goes only to the AI account you already have, or to a model on
 your own Mac.
 
-[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [Questions](docs/faq.md)
+[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [For companies](docs/companies.md) · [Questions](docs/faq.md)
 
 <!-- The demo video goes here. -->
 
@@ -133,6 +133,7 @@ is missing.
 | `whisp stats [--days 30]` | Usage, accuracy proxies and model cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
+| `whisp managed [file]` | What your [company decided](docs/companies.md) for this computer, or what a file would decide |
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 | `whisp sync [folder] [--people] [--off]` | Keep the same dictionary and settings on [several Macs](docs/several-macs.md) through a folder you choose |
 | `whisp export [file]` / `whisp import <file>` | Move them once, as a file |
@@ -269,7 +270,8 @@ nothing is stored but the names in your notes.
 - **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
   named by the captions for at least 15, is remembered under that name (numbers only, in `voices.json`),
   so the next call can name them even when several people are unmuted or captions are off. Each
-  call blends into what is known, so the voiceprint gets surer over time.
+  call blends into what is known, so the voiceprint gets surer over time. `remember_voices = false`
+  keeps no voices but yours.
 - **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
   "QA", "S3") are counted in `people.json`. When they are on a later call, their name and the
   terms they used in at least two calls are given to Whisper as hints (40 at most), so they are
@@ -487,6 +489,7 @@ chunk_seconds = 15
 end_after_seconds = 20
 notes_dir = "/Users/you/Notes/whisp"
 captions = true              # live captions in a floating panel during calls
+remember_voices = true       # name colleagues by their voice in the next call; false forgets them
 
 [models]
 whisper = "ggml-large-v3-turbo-whisp-q5_0.bin"   # whisp's own: docs/speech-model.md
@@ -540,6 +543,10 @@ check_hours = 24
 [sync]                       # `whisp sync <folder>` sets these (docs/several-macs.md)
 folder = ""
 people = false               # carry voiceprints too
+
+[keep]                       # days until something is deleted for good; 0 keeps it
+meetings_days = 0            # meetings, counted from the day of the call
+agent_days = 0               # what you asked the agent, and what it did
 
 [logs]
 words = false                # write what was said into the log, and keep the last ten requests to the agent as

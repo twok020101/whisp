@@ -69,6 +69,11 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | What commands the agent left running have printed | `agent/tasks/`, same folder |
 | Logs: what whisp did and when, how many words were said, never which | `logs/`, same folder; kept for 14 days. An error that is about a file names the file |
 
+Nothing of this is deleted by itself unless the table says so. `[keep] meetings_days` and
+`agent_days` (Settings → Meetings and Agent) delete meetings, and what you asked the agent, after as
+many days as you say. `[meeting] remember_voices = false` keeps no voices but your own, and deletes
+those learnt so far. A company can decide these for everyone: [whisp in a company](companies.md).
+
 whisp's folders open for your account only. So does the notes folder, if whisp made it; one you
 chose yourself keeps the rights you gave it.
 

@@ -448,6 +448,11 @@ final class AppModel: ObservableObject {
         (config[section] as? [String: Any])?[key]
     }
 
+    /// Whether your company decided this setting, so it can't be changed here (src/managed.rs).
+    func companyDecides(_ section: String, _ key: String) -> Bool {
+        (config["managed"] as? [String])?.contains("\(section).\(key)") ?? false
+    }
+
     func restartEngine() {
         needsRestart = false
         engine.restart()

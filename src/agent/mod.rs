@@ -1068,6 +1068,7 @@ impl Front for TerminalFront {
 
 /// `whisp ask "…"`: one typed request, the answer printed as it comes (and spoken with `say`).
 pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Result<()> {
+    crate::managed::agent_allowed(&cfg)?;
     let setup = Instant::now();
     let (notes_tx, notes) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1263,6 +1264,7 @@ impl Switch {
     /// Starts the agent with these settings, and its shortcut. A shortcut that cannot be used
     /// comes back as a problem; the agent runs anyway (the wake word and whisp's window reach it).
     pub fn start(&self, cfg: Arc<Config>) -> Result<Option<String>> {
+        crate::managed::agent_allowed(&cfg)?;
         let mut handle = self.handle();
         if handle.is_some() {
             return Ok(None);

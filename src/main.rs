@@ -17,9 +17,11 @@ mod heard;
 mod eval;
 mod focus;
 mod folders;
+mod keep;
 mod live;
 mod logfile;
 mod mac_words;
+mod managed;
 mod mask;
 mod llm;
 mod meeting;
@@ -164,6 +166,12 @@ enum Command {
     },
     /// Check models, permissions and settings.
     Doctor,
+    /// What your company decided for whisp on this computer, or what a file would decide
+    /// (docs/companies.md).
+    Managed {
+        /// A file to check before it is rolled out.
+        file: Option<PathBuf>,
+    },
     /// The dictation overlay window (started by whisp itself).
     #[command(hide = true)]
     Overlay,
@@ -607,6 +615,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Managed { file } => managed::command(file.as_deref()),
         Command::Sync { folder, people, no_people, off } => {
             let people = (people || no_people).then_some(people);
             setup::sync_command(&cfg, cli.config.as_deref(), folder, people, off)
@@ -815,6 +824,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
         std::thread::Builder::new().name("whisp-recover".into()).spawn(move || {
             voices::tidy_sidecars(&cfg.meeting.notes_dir);
             recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
+            keep::watch()
         })?;
     }
     let switch = agent.clone();
@@ -1076,6 +1086,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
 fn doctor(cfg: &Config) -> Result<()> {
     let ok = |b: bool| if b { "✓" } else { "✗" };
     println!("config     {}", config::config_path().display());
+    managed::doctor().iter().for_each(|l| println!("{l}"));
     for f in models::wanted(&cfg.models) {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());

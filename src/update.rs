@@ -258,6 +258,10 @@ pub async fn background(settings: Update) {
 
 /// `whisp update [--check]`.
 pub async fn command(check_only: bool) -> Result<()> {
+    if !check_only && crate::config::live().is_some_and(|c| c.update.auto.trim() == "off") {
+        // Switched off by the company, not by you: its administrators install new versions.
+        crate::managed::may_change("update", "auto")?;
+    }
     let current = Version::current();
     let latest = latest().await?;
     let _ = std::fs::write(state_path(), serde_json::to_vec(&State { checked_at: now(), latest: latest.to_string() })?);

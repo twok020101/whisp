@@ -808,6 +808,7 @@ impl App {
     fn after_save(&mut self, saved: anyhow::Result<std::path::PathBuf>, what: &str, when: &str) {
         match saved {
             Ok(_) => self.notify_tone(format!("{what} (saved, {when})"), Tone::Good),
+            Err(e) if e.is::<crate::managed::Refused>() => self.notify_tone(format!("Not changed: {e}"), Tone::Warn),
             Err(e) => self.notify_tone(format!("{what} for now, but not saved: {e:#}"), Tone::Bad),
         }
     }
