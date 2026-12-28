@@ -836,6 +836,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn the_never_list_holds_in_every_mode() {
         for mode in [Mode::Risky, Mode::All, Mode::Never] {
             let p = policy(mode);
@@ -862,6 +863,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn risky_commands_ask_first() {
         let p = policy(Mode::Risky);
         for c in [

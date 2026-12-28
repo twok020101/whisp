@@ -209,6 +209,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_command_that_hangs_is_stopped_with_its_children() {
         let never = AtomicBool::new(false);
         let started = Instant::now();
@@ -220,6 +221,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn it_runs_in_the_folder_given() {
         let never = AtomicBool::new(false);
         let dir = std::env::temp_dir();

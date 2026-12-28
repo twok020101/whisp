@@ -4141,6 +4141,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn the_key_the_name_and_the_button_answer_a_question() {
         for (kind, said, yes) in [(Kind::Key, "Yes.", true), (Kind::Wake, "Delete it.", true), (Kind::Key, "No.", false), (Kind::Wake, "No, the other folder.", false), (Kind::App, "", true)] {
             let (mut d, file) = asked_to_delete("answers");
@@ -4162,6 +4163,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn no_clear_answer_is_never_a_yes() {
         let (mut d, file) = asked_to_delete("unclear");
         assert!(!d.s.others.talk());

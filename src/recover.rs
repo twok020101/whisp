@@ -14,7 +14,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::llm::Notes;
-use crate::{notes, title};
+use crate::{notes, os, title};
 use crate::transcript::{note_markdown, replace_notes};
 
 pub const LIVE: &str = ".live.txt";
@@ -46,7 +46,7 @@ const QUIET: Duration = Duration::from_secs(30 * 60);
 /// Creates a recording's live transcript, held until the file is dropped.
 pub fn create_live(path: &Path) -> Result<File> {
     let f = File::create(path).with_context(|| format!("creating {}", path.display()))?;
-    if let Err(e) = f.lock() {
+    if let Err(e) = os::lock(&f) {
         log::debug!("live transcript not locked: {e}");
     }
     Ok(f)
@@ -55,7 +55,7 @@ pub fn create_live(path: &Path) -> Result<File> {
 /// Whether a live transcript is still being written by a running whisp.
 pub fn being_recorded(live: &Path) -> bool {
     let Ok(f) = File::open(live) else { return false };
-    match f.try_lock_shared() {
+    match os::try_lock(&f, true) {
         Ok(()) => false,
         Err(TryLockError::WouldBlock) => true,
         Err(TryLockError::Error(_)) => {
@@ -129,7 +129,7 @@ struct Saved {
 /// recorded, or its note is already there.
 fn save(dir: &Path, live: &Path) -> Result<Option<Saved>> {
     let mut f = File::open(live)?;
-    if being_recorded(live) || matches!(f.try_lock(), Err(TryLockError::WouldBlock)) || !live.exists() {
+    if being_recorded(live) || matches!(os::try_lock(&f, false), Err(TryLockError::WouldBlock)) || !live.exists() {
         return Ok(None);
     }
     let mut bytes = Vec::new();

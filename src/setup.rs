@@ -370,9 +370,8 @@ fn sync_in(places: &Places, folder: &Path, people: bool, now: i64) -> Result<Cha
 }
 
 fn new_id() -> Result<String> {
-    use std::io::Read;
     let mut b = [0u8; 4];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    getrandom::fill(&mut b).context("no random number")?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 

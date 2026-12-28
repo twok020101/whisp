@@ -28,6 +28,7 @@ toml_edit = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 futures-util = "0.3"
 sha2 = "0.10"
+getrandom = { version = "0.3", features = ["std"] }
 cpal = "0.16"
 # WebRTC's echo canceller in Rust: hears you over whisp's own voice on the speakers.
 sonora = "0.3"
@@ -73,7 +74,9 @@ x11rb = { version = "0.13", features = ["xinput", "xtest"] }
 wasapi = "0.29"
 # Shortcuts, pasting, window titles, and whether desktop apps may use the microphone.
 windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_LibraryLoader",
     "Win32_System_ProcessStatus",

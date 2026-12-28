@@ -2,6 +2,7 @@
 //! read, stopping a program together with everything it started, opening a folder. What needs the
 //! system's own libraries (shortcuts, pasting, sound) is in `platform`.
 
+use std::fs::{File, TryLockError};
 use std::io;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -24,6 +25,50 @@ pub fn only_you(path: &Path) -> io::Result<()> {
     {
         std::fs::metadata(path).map(|_| ())
     }
+}
+
+/// Locks a file for as long as it is open, or for as long as this process lives. Others can go on
+/// reading it.
+pub fn lock(f: &File) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        f.lock()
+    }
+    #[cfg(windows)]
+    {
+        lock_far_byte(f, windows_sys::Win32::Storage::FileSystem::LOCKFILE_EXCLUSIVE_LOCK)
+    }
+}
+
+/// Locks a file unless someone else has. `shared`: together with others who only ask for that.
+pub fn try_lock(f: &File, shared: bool) -> Result<(), TryLockError> {
+    #[cfg(unix)]
+    {
+        if shared { f.try_lock_shared() } else { f.try_lock() }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_LOCK_VIOLATION;
+        use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY};
+        lock_far_byte(f, LOCKFILE_FAIL_IMMEDIATELY | if shared { 0 } else { LOCKFILE_EXCLUSIVE_LOCK }).map_err(|e| {
+            if e.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) { TryLockError::WouldBlock } else { TryLockError::Error(e) }
+        })
+    }
+}
+
+/// On Windows nobody else can read what is locked, and `File::lock` locks everything. This locks
+/// one byte, further on than any file goes.
+#[cfg(windows)]
+fn lock_far_byte(f: &File, flags: u32) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::LockFileEx;
+    use windows_sys::Win32::System::IO::OVERLAPPED;
+    let mut place = OVERLAPPED::default();
+    place.Anonymous.Anonymous.OffsetHigh = 0x7fff_ffff;
+    if unsafe { LockFileEx(f.as_raw_handle(), flags, 0, 1, 0, &mut place) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// The program called `name` in `dirs`, as typing it in a terminal would find it.
@@ -237,6 +282,20 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(process_name(pid).is_none_or(|n| !n.starts_with("whisp")));
+    }
+
+    #[test]
+    fn a_locked_file_can_be_read() {
+        let path = std::env::temp_dir().join(format!("whisp-lock-{}", std::process::id()));
+        std::fs::write(&path, "words").unwrap();
+        let (held, other) = (File::open(&path).unwrap(), File::open(&path).unwrap());
+        lock(&held).unwrap();
+        assert!(matches!(try_lock(&other, true), Err(TryLockError::WouldBlock)));
+        assert!(matches!(try_lock(&other, false), Err(TryLockError::WouldBlock)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "words");
+        drop(held);
+        assert!(try_lock(&other, true).is_ok());
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

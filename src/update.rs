@@ -151,8 +151,8 @@ fn tar() -> std::process::Command {
 }
 
 /// The running whisp, moved out of the way of the one that takes its place. Windows neither
-/// overwrites nor deletes a program that is running, nor lets npm move the folder it is in, but it
-/// lets the file itself be moved. Elsewhere a running program is no obstacle, and this does nothing.
+/// overwrites nor deletes a program that is running (npm then leaves the old one behind), but it
+/// lets it be moved. Elsewhere a running program is no obstacle, and this does nothing.
 struct Aside {
     moved: Option<(PathBuf, PathBuf)>,
 }
@@ -405,9 +405,9 @@ mod tests {
         assert!(exe.exists(), "npm failed: the old one is back");
 
         // Without it this is what fails.
-        assert!(std::fs::rename(&bin, dir.join("moved by npm")).is_err() && std::fs::remove_file(&exe).is_err());
+        assert!(std::fs::remove_file(&exe).is_err());
         let aside = Aside::move_away(&exe, &data).unwrap();
-        std::fs::rename(&bin, dir.join("moved by npm")).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(&exe, "the new one").unwrap();
         drop(aside);

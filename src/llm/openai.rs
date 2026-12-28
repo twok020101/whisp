@@ -624,7 +624,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let count = dir.join("n");
         let (url, got) = server(vec![says("One."), refuses(401, "token expired"), says("Two.")]);
-        let p = provider(&url, |c| c.api_key_command = format!("echo x >> '{0}'; echo token-$(wc -l < '{0}' | tr -d ' ')", count.display()));
+        // How many times it was asked, in each system's shell.
+        let p = provider(&url, |c| {
+            c.api_key_command = if cfg!(windows) {
+                format!("(echo x)>>\"{0}\" & for /f %n in ('find /c /v \"\" ^< \"{0}\"') do @echo token-%n", count.display())
+            } else {
+                format!("echo x >> '{0}'; echo token-$(wc -l < '{0}' | tr -d ' ')", count.display())
+            }
+        });
         assert_eq!(p.clean("one", &[]).unwrap(), "One.");
         assert_eq!(p.clean("two", &[]).unwrap(), "Two.");
         let keys: Vec<_> = got.iter().map(|g| g.auth.unwrap()).collect();

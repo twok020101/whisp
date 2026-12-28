@@ -649,7 +649,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("whisp-cfg-model-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (p, marker) = (dir.join("config.toml"), dir.join("marker"));
-        let named = |name: &str| format!("[models]\ndir = \"{}\"\nwhisper = \"{name}\"\n", dir.display());
+        let named = |name: &str| format!("[models]\ndir = '{}'\nwhisper = \"{name}\"\n", dir.display());
         let load = |text: &str| {
             std::fs::write(&p, text).unwrap();
             let mut m = Config::load(Some(&p)).unwrap().models;

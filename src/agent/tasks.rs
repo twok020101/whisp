@@ -617,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_watch_speaks_when_its_condition_holds() {
         let d = dir("watch");
         std::fs::create_dir_all(&d).unwrap();

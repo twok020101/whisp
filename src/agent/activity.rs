@@ -311,6 +311,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_big_file_is_set_aside_and_still_read() {
         let path = temp("rotate");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

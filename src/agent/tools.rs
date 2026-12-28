@@ -869,9 +869,8 @@ fn is_uuid(text: &str) -> bool {
 
 /// A random conversation id for Claude Code, which wants a UUID.
 fn new_uuid() -> Result<String> {
-    use std::io::Read;
     let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    getrandom::fill(&mut b)?;
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -1094,6 +1093,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn only_a_clear_yes_goes_ahead() {
         let b = bench("unclear", true, Arc::new(NoScreen));
         let file = b.dir.join("home/Projects/old.txt");
@@ -1204,6 +1204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_project_is_found_by_ear_and_started_in_the_background() {
         let b = bench("project", true, Arc::new(NoScreen));
         let p = b.dir.join("home/Projects/wakanda");
