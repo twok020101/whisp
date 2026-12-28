@@ -62,10 +62,14 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
         };
         let Some(key) = u16::try_from(code).ok().and_then(|c| c.checked_sub(X_KEY_OFFSET.into())) else { continue };
         // A key let go while the screen was locked was never seen to go up, and every shortcut
-        // after it would have one modifier too many.
+        // after it would have one modifier too many. If this key is up again already, the keys
+        // are ahead of whisp, and what is down now says nothing about what was.
         if down && keyboard.holds_modifier() {
             let held = conn.query_keymap()?.reply()?.keys;
-            keyboard.keep(|k| k == key || u8::try_from(k).is_ok_and(|k| is_down(&held, k)));
+            let is_down = |k: u16| u8::try_from(k).is_ok_and(|k| is_down(&held, k));
+            if is_down(key) {
+                keyboard.keep(is_down);
+            }
         }
         listener.on(keyboard.on(key, down));
     }
