@@ -62,8 +62,8 @@ Macs. **`whisp usage` prints today's report exactly as it would be sent.**
 What you said, wrote, corrected or asked is never in it, nor the name of a person, meeting, file,
 app or model. Only numbers, yes or no, and words from fixed lists in
 [`src/usage.rs`](../src/usage.rs) can be, and a test fills every text whisp keeps with a marker and
-checks that it comes out nowhere. A report has a new random id each day, so your days can't be put
-together. PostHog sees the internet address a report comes from, as any server does; whisp asks it
+checks that it comes out nowhere. A report has a new random id each day: whisp sends nothing that
+links your days. PostHog sees the internet address a report comes from, as any server does; whisp asks it
 not to look up a place for it, and the project is set to throw the address away.
 
 | Event | Field | What it is |
@@ -81,18 +81,17 @@ not to look up a place for it, and the project is set to throw the address away.
 | | `notes_read_by_agents` | How often a coding agent read your notes through `whisp mcp` |
 | | `model_calls`, `model_failures` | Calls to your text model, and how many failed |
 | | `warnings`, `errors`, `crashes` | How many |
-| | `days_used_of_28`, `dictation_days_of_28`, `meeting_days_of_28`, `agent_days_of_28` | On how many of the last 28 days each was used |
+| | `days_used_of_28`, `dictation_days_of_28`, `meeting_days_of_28`, `agent_days_of_28` | On how many of the last 28 days each was used, as a range ("2 to 5") |
 | | `first_use_this_week`, `first_use_this_month`, `using_whisp_for` | To count people per week and month, and "under a week", "1 to 4 weeks", "1 to 3 months" or "over 3 months" |
 | | `cleanup_on`, `agent_on`, `wake_word_on`, `sync_on`, `team_dictionary_on` | Whether each is switched on |
 | | `text_model_from`, `agent_brain_from` | The kind of provider: `auto`, `bedrock`, `claude-code`, `openai`, `none`. Never the model or its address |
-| | `chip` | Apple or Intel |
 | `whisp meetings` | `app`, `times`, `minutes`, `speakers_with_name`, `speakers_unsure`, `speakers_without_name`, `words_with_name`, `words_unsure`, `words_without_name` | One line for each calling app, from a fixed list (Teams, Zoom, Google Meet and so on; any other is "other"): how many speakers whisp could name, was unsure of, and could not name. Never a name |
 | `whisp task` | `about`, `came_by`, `times`, `failed`, `stopped` | One line for each kind of request to the agent: "mail or calendar", "chat", "browser" and so on, from a fixed list of well-known apps (any other is "another app"), and whether it came by key, wake word or typing |
 | `whisp trouble` | `place`, `level`, `times` | Where in whisp's code a warning, error or crash came from, like `src/stt.rs:120`. Never its message |
 
 **How changed words are counted.** While sharing is on, whisp looks at the text field a dictation
 went into for one minute, compares it with what it pasted, and keeps two numbers: words dictated and
-words changed. The text itself is not kept or sent. Password fields are never read, and an app that
+words changed. The text itself is not kept, logged or sent. Password fields are never read, and an app that
 does not show its text to Accessibility is not counted.
 
 ## What the voice agent can reach

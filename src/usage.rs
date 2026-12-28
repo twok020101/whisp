@@ -6,8 +6,8 @@
 //! nor the name of a person, file, app or model. docs/privacy.md lists every field; change both
 //! together. `whisp usage` prints the report as it would be sent.
 //!
-//! Every report has a new random id, so two days of one Mac can't be put together. How often
-//! people come back is counted here instead ("used on 12 of the last 28 days").
+//! Every report has a new random id, and nothing in it is there to link the days of one Mac. How
+//! often people come back is counted here instead, in ranges ("6 to 15 of the last 28 days").
 //!
 //! Days before the yes are never sent, and nothing is once it is taken back.
 
@@ -27,6 +27,8 @@ use crate::platform;
 use crate::stats::{self, Event, Level, Noted};
 
 /// The PostHog project's write-only key: it can add events and read nothing, so it is no secret.
+/// Anyone can send made-up numbers with it, so what arrives is a hint for a person to look into:
+/// whisp reads nothing back, and no report may ever change what it does.
 /// Empty: this build has nowhere to send, so whisp doesn't ask and sends nothing. The project must
 /// have "Discard client IP data" on: docs/privacy.md says so.
 const KEY: &str = "";
@@ -48,6 +50,8 @@ pub fn available() -> bool {
     !KEY.is_empty()
 }
 
+/// Whether numbers may be sent under these settings. The one place that decides: counting fixes
+/// and sending both ask it, and the question is only put while `share` is empty.
 fn said_yes(cfg: &Config) -> bool {
     cfg.usage.share.trim() == "yes"
 }
@@ -89,23 +93,31 @@ fn code_place(file: &str) -> String {
 }
 
 /// Looks at the field a dictation went into for the next minute, to count the words changed in
-/// it. Stops when the text is gone (sent, or deleted) and keeps what was seen last.
+/// it. What it reads stays in this thread's memory: only the two counts leave it, and nothing here
+/// or in platform/mac/field.rs may log.
 pub fn watch_fixes(text: String) {
-    const LOOK: Duration = Duration::from_secs(2);
-    const LOOKS: usize = 30;
     let run = move || {
         let Some(field) = platform::focused_field() else { return };
-        let said = stats::words(&text);
-        let Some(place) = field.text().and_then(|t| Place::find(&stats::words(&t), &said)) else { return };
-        let mut changed = 0;
-        for _ in 0..LOOKS {
-            std::thread::sleep(LOOK);
-            let Some(now) = field.text().and_then(|t| place.changed(&stats::words(&t), &said)) else { break };
-            changed = now;
+        if let Some(fixes) = count_fixes(&text, || field.text(), || std::thread::sleep(Duration::from_secs(2))) {
+            stats::record(fixes);
         }
-        stats::record(Event::Checked { at: Local::now(), words: said.len() as u32, changed: changed as u32 });
     };
     let _ = std::thread::Builder::new().name("whisp-fixes".into()).spawn(run);
+}
+
+/// The words changed in a dictation, told from the field it went into. Stops when the text is gone
+/// (sent, or deleted) and keeps what was seen last.
+fn count_fixes(text: &str, read: impl Fn() -> Option<String>, wait: impl Fn()) -> Option<Event> {
+    const LOOKS: usize = 30;
+    let said = stats::words(text);
+    let place = Place::find(&stats::words(&read()?), &said)?;
+    let mut changed = 0;
+    for _ in 0..LOOKS {
+        wait();
+        let Some(now) = read().and_then(|t| place.changed(&stats::words(&t), &said)) else { break };
+        changed = now;
+    }
+    Some(Event::Checked { at: Local::now(), words: said.len() as u32, changed: changed as u32 })
 }
 
 /// Where in a field a dictation went: how many words stood before and after it.
@@ -335,7 +347,6 @@ impl Day<'_> {
         put("team_dictionary_on", json!(!c.dictation.team_file.trim().is_empty()));
         put("text_model_from", json!(known(&c.llm.provider, &["auto", "bedrock", "claude-code", "openai", "none"])));
         put("agent_brain_from", json!(known(&c.agent.brain, &["auto", "bedrock", "claude-code"])));
-        put("chip", json!(known(std::env::consts::ARCH, &["aarch64", "x86_64"])));
         m
     }
 
@@ -350,10 +361,10 @@ impl Day<'_> {
         let meeting = days(&|e| matches!(e, Event::Meeting { .. }));
         let agent: BTreeSet<NaiveDate> = self.requests.iter().filter(|r| r.source != "background").filter_map(day_of).filter(lately).collect();
         let any: BTreeSet<NaiveDate> = dictation.iter().chain(&meeting).chain(&agent).copied().collect();
-        put("days_used_of_28", json!(any.len()));
-        put("dictation_days_of_28", json!(dictation.len()));
-        put("meeting_days_of_28", json!(meeting.len()));
-        put("agent_days_of_28", json!(agent.len()));
+        put("days_used_of_28", json!(day_range(any.len())));
+        put("dictation_days_of_28", json!(day_range(dictation.len())));
+        put("meeting_days_of_28", json!(day_range(meeting.len())));
+        put("agent_days_of_28", json!(day_range(agent.len())));
         // For counting people per week and per month: each Mac says so once in each.
         let earlier = |same: &dyn Fn(&NaiveDate) -> bool| any.iter().any(|d| *d < self.date && same(d));
         let used = any.contains(&self.date);
@@ -369,6 +380,17 @@ impl Day<'_> {
                 _ => "over 3 months",
             }),
         );
+    }
+}
+
+/// A count of days as a range: the exact number would help to tell one Mac's days apart.
+fn day_range(days: usize) -> &'static str {
+    match days {
+        0 => "none",
+        1 => "1",
+        2..=5 => "2 to 5",
+        6..=15 => "6 to 15",
+        _ => "16 or more",
     }
 }
 
@@ -633,7 +655,7 @@ mod tests {
         assert!(!sent.to_lowercase().contains("secret"), "{sent}");
         // And no text at all but the fixed words of this file, places in the code and the version.
         let fixed: Vec<&str> = APPS.iter().map(|(a, _)| *a).chain(SOURCES.iter().copied()).chain([
-            "other", "aarch64", "x86_64", "command", "another app", "quick command", "under a week", "crash", "src/agent/mod.rs:12", env!("CARGO_PKG_VERSION"),
+            "other", "none", "1", "2 to 5", "command", "another app", "quick command", "under a week", "crash", "src/agent/mod.rs:12", env!("CARGO_PKG_VERSION"),
         ]).collect();
         for (_, props) in &report {
             for (k, v) in props {
@@ -679,8 +701,10 @@ mod tests {
         for (k, v) in [
             ("dictations", 2), ("unsure_dictations", 1), ("checked_words", 40), ("changed_words", 3), ("fixed_dictations", 1), ("speakers_renamed", 1),
             ("speakers_named", 0), ("agent_requests", 2), ("agent_stopped", 1), ("agent_failed", 0), ("dictionary_words_added", 2), ("crashes", 1), ("warnings", 2),
-            ("days_used_of_28", 3), ("dictation_days_of_28", 2), ("agent_days_of_28", 2), ("meeting_days_of_28", 0),
         ] {
+            assert_eq!(day[k], json!(v), "{k}");
+        }
+        for (k, v) in [("days_used_of_28", "2 to 5"), ("dictation_days_of_28", "2 to 5"), ("agent_days_of_28", "2 to 5"), ("meeting_days_of_28", "none")] {
             assert_eq!(day[k], json!(v), "{k}");
         }
         assert_eq!(day["mean_confidence"], json!(0.7));
@@ -784,6 +808,26 @@ mod tests {
         assert_eq!(changed(""), None, "sent");
         assert_eq!(changed("Hi all. Thanks"), None, "deleted");
         assert!(Place::find(&words("something else"), &said).is_none(), "the app shows something else than was pasted");
+    }
+
+    /// Of the field whisp reads after a dictation, two numbers are kept and nothing else.
+    #[test]
+    fn what_is_read_in_the_field_goes_nowhere() {
+        let looks = std::cell::Cell::new(0);
+        let read = || {
+            looks.set(looks.get() + 1);
+            Some(if looks.get() == 1 { "SECRET one two three four" } else { "SECRET one two OTHER four and SECRET" }.to_owned())
+        };
+        let kept = serde_json::to_value(count_fixes("one two three four", read, || ()).unwrap()).unwrap();
+        assert_eq!((&kept["words"], &kept["changed"]), (&json!(4), &json!(1)));
+        assert!(!kept.to_string().contains("SECRET") && !kept.to_string().contains("OTHER"), "{kept}");
+        // And the code that holds the text writes no log, at any level.
+        let counting = include_str!("usage.rs").split("pub fn watch_fixes").nth(1).unwrap().split("// ── The report").next().unwrap();
+        for code in [counting, include_str!("platform/mac/field.rs")] {
+            for way_out in ["log::", "print!", "println!", "eprintln!", "dbg!", "fs::", "bail!", "anyhow!"] {
+                assert!(!code.contains(way_out), "{way_out}");
+            }
+        }
     }
 
     #[test]
