@@ -1001,7 +1001,7 @@ fn corrections_it_was_not_sure_of_are_answered_once_when_there_were_too_many() {
         // The fourth is told on the card what it takes, and the ones after it say nothing new.
         assert_eq!(doubts(&o), n, "{said}");
     }
-    let handed = o.d.s.core.tools.meanwhile.before_step(&AtomicBool::new(false)).unwrap();
+    let handed = o.d.s.core.tools.meanwhile.before_step(&AtomicBool::new(false), false).unwrap();
     assert!(handed.contains("the last sheet") && !handed.contains("the first page") && !handed.contains("the big chart"), "{handed}");
 }
 

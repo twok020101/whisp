@@ -369,6 +369,10 @@ fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda"
 said; so do another tap and **Send** on its pill. The small × forgets it. Escape, or Stop on its card,
 stops it at any point, and **Carry on** takes it up again.
 
+**It begins while you still speak.** Your model gets your words as you say them and looks up what it will
+need. It opens, changes, sends and says nothing until you have finished, and thinks again if you went on to say
+something else. `early_start = false` turns that off. [More](docs/hearing-you.md#it-begins-while-you-still-speak)
+
 **In an office.** The request belongs to whoever said the name or pressed the key. whisp goes by that
 voice, cuts other people's words out, and sends at most 2.2 seconds after your last word, even while
 others go on talking. When it is unsure it sends rather than waits. In a loud room use the key instead
@@ -572,6 +576,7 @@ quiet_in_calls = true        # answers in the overlay, never aloud, during calls
 instant = true               # "open Chrome", "next tab", menu commands: done by rule, no model
 pause_seconds = 1.4          # hands-free: a pause this long means you have finished
 flexible_pause = true        # read at each pause; wait less after a whole command, more after "and…"
+early_start = true           # begin while you still speak: look things up, change nothing before you finish
 screen_names = false         # try: expect the people and channels in the window in front (read on this Mac only)
 
 [usage]

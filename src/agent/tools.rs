@@ -18,7 +18,7 @@ use super::addresses::scheme;
 use super::appmap::AppMap;
 use super::commands;
 use super::meant::Answer;
-use super::meanwhile::Meanwhile;
+use super::meanwhile::{Kept, Meanwhile};
 use super::memory::Memory;
 use super::owner::Is;
 use super::policy::{Policy, Verdict};
@@ -217,14 +217,15 @@ impl Toolbox {
     /// Runs one tool. Never panics and never returns an error type: what went wrong is text for
     /// the model to deal with.
     pub fn call(&self, name: &str, input: &Value) -> ToolOutput {
-        let said = self.meanwhile.before_step(&self.cancel);
+        let name = name.rsplit("__").next().unwrap_or(name);
+        let _step = self.meanwhile.step();
+        let said = self.meanwhile.before_step(&self.cancel, self.looks(name, input));
         if self.cancel.load(Ordering::Relaxed) {
             return ToolOutput::err("stopped by the user");
         }
         if let Some(said) = said {
             return ToolOutput::err(said);
         }
-        let name = name.rsplit("__").next().unwrap_or(name);
         let seen = &self.policy.seen;
         seen.made(&input.to_string());
         let mut kept = None;
@@ -241,11 +242,34 @@ impl Toolbox {
             detail.push_str("\n→ ");
             detail.push_str(result);
         }
-        super::activity::log().add(super::activity::Kind::Step, &what, &detail, out.error);
+        if let Some(done) = self.meanwhile.keep(Kept { what, detail, failed: out.error }) {
+            super::activity::log().add(super::activity::Kind::Step, &done.what, &done.detail, done.failed);
+        }
         if let Some(said) = said {
             out.text = format!("{}\n{said}", out.text);
         }
         out
+    }
+
+    /// Whether this only looks: it changes nothing, opens nothing, shows nothing and asks nothing. Such a step
+    /// may run while they are still saying what they want. Whatever isn't surely one waits until they have finished:
+    /// scripts for one, because what an app's own words do ("sync", "reply") can't be told from the outside.
+    fn looks(&self, name: &str, input: &Value) -> bool {
+        let action = |are: &[&str]| opt(input, "action").is_some_and(|a| are.contains(&a.as_str()));
+        match name {
+            // (To read more rows it scrolls.)
+            "look" => input.get("rows").is_none_or(Value::is_null),
+            "document" | "screenshot" => true,
+            "project" => action(&["find", "list"]),
+            "memory" => action(&["list"]),
+            "task" => action(&["list", "output"]),
+            "run" => {
+                let stays = input.get("background").and_then(Value::as_bool).unwrap_or(false);
+                let cwd = opt(input, "cwd").map_or_else(|| self.home.clone(), |c| self.path(&c));
+                !stays && opt(input, "command").is_some_and(|command| self.policy.only_looks(&command, &cwd))
+            }
+            _ => false,
+        }
     }
 
     fn call_tool(&self, name: &str, input: &Value) -> ToolOutput {
@@ -1115,6 +1139,42 @@ mod tests {
     use super::testing::bench;
     use super::*;
     use crate::agent::uiplan::fake::{node, FakeScreen};
+
+    #[test]
+    fn only_what_surely_looks_counts_as_a_look() {
+        let b = bench("looks", true, Arc::new(NoScreen));
+        let looks = |name: &str, input: Value| b.tools.looks(name, &input);
+        for (name, input) in [
+            ("look", json!({"app": "Mail"})),
+            ("document", json!({"path": "~/a.pdf"})),
+            ("screenshot", json!({})),
+            ("project", json!({"action": "find", "what": "budget"})),
+            ("memory", json!({"action": "list"})),
+            ("task", json!({"action": "output", "id": 1})),
+            ("run", json!({"command": "ls ~/Projects | head -5"})),
+        ] {
+            assert!(looks(name, input.clone()), "{name} {input}");
+        }
+        for (name, input) in [
+            ("look", json!({"app": "Mail", "rows": 200})),
+            ("applescript", json!({"script": "tell application \"Mail\" to count messages of inbox"})),
+            ("open", json!({"target": "Mail"})),
+            ("ui", json!({"app": "Mail", "steps": []})),
+            ("watch", json!({"app": "Mail"})),
+            ("project", json!({"action": "open", "name": "whisp"})),
+            ("project", json!({})),
+            ("memory", json!({"action": "remember", "text": "x"})),
+            ("task", json!({"action": "stop", "id": 1})),
+            ("run", json!({"command": "ls", "background": true})),
+            ("run", json!({"command": "open -a Mail"})),
+            ("run", json!({"command": "ls\ntouch x"})),
+            ("run", json!({})),
+            ("something_new", json!({})),
+        ] {
+            assert!(!looks(name, input.clone()), "{name} {input}");
+        }
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
 
     #[test]
     fn commands_run_and_report() {

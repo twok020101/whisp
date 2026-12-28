@@ -14,6 +14,7 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 | A meeting's transcript | Your model | Once, when the call ends, to write the notes |
 | A question about your meetings, with the names of your meetings and of the people in them, then the lines that match it (at most 40,000 characters; notes and transcripts of whole meetings only when they fit in that) | Your model | Only when you ask, in the app or with `whisp notes ask`. The search itself runs on the Mac. `whisp notes ask --passages` shows the lines without an answer |
 | What you ask the voice agent, and what it reads from app windows as text or finds in your meetings to answer | Your model | Only while the agent is on and you talk to it |
+| The first words of a request to the voice agent, and what it looks up for them | Your model | While you are still speaking, also when you then throw the request away. `[agent] early_start = false`: only once you have finished |
 | Screenshots | Your model | Only while the agent is on and `[agent] screenshots` is on (the default; set it to `false` to stop them) |
 | Numbers about how whisp did that day ([all of them](#sharing-how-whisp-is-doing)) | whisp's developer, through PostHog in the EU | Once a day, only after you said yes. This version has nowhere to send them yet, so it neither asks nor sends |
 
