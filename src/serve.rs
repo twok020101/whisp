@@ -806,6 +806,7 @@ mod tests {
         for source in [
             include_str!("../app/Sources/Model.swift"),
             include_str!("../app/Sources/Screens.swift"),
+            include_str!("../app/Sources/Ask.swift"),
             include_str!("../app/Sources/Settings.swift"),
             include_str!("../app/Sources/SettingsControls.swift"),
             include_str!("../app/Sources/MainWindow.swift"),

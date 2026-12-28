@@ -176,6 +176,10 @@ final class AppModel: ObservableObject {
     @Published var config: [String: Any] = [:]
     @Published var screen: Screen = .home
     @Published var selectedMeeting: String?
+    /// A line of that meeting to go to, whole as it is in the file (an answer's source).
+    @Published var selectedLine: String?
+    /// Questions asked about the meetings since the app started, newest first. Never saved.
+    @Published var questions: [MeetingQuestion] = []
     @Published var needsRestart = false
     @Published var lastError: String?
 
