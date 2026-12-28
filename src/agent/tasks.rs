@@ -67,6 +67,22 @@ pub struct Tasks {
     notes: Mutex<Sender<Note>>,
 }
 
+const REGISTRY: &str = "tasks.json";
+
+/// Deletes what tasks printed, and the answers about code, last written before `day` (`[keep]
+/// agent_days`). A task still running keeps its file.
+pub fn forget_before(dir: &Path, day: chrono::NaiveDate) {
+    let records = std::fs::read_to_string(dir.join(REGISTRY)).ok().and_then(|t| serde_json::from_str::<Vec<Record>>(&t).ok()).unwrap_or_default();
+    let running: Vec<PathBuf> = records.into_iter().filter(|r| shell::alive(r.pid)).map(|r| r.log).collect();
+    for file in [dir.to_owned(), dir.join("answers")].iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten() {
+        let path = file.path();
+        let written = file.metadata().ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()).map(|t| chrono::DateTime::<chrono::Local>::from(t).date_naive());
+        if !path.ends_with(REGISTRY) && !running.contains(&path) && written.is_some_and(|d| d < day) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// What a `watch` waits for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Until {
@@ -116,7 +132,7 @@ impl Tasks {
     }
 
     fn registry(&self) -> PathBuf {
-        self.dir.join("tasks.json")
+        self.dir.join(REGISTRY)
     }
 
     /// Picks up tasks a previous whisp left running.
@@ -565,6 +581,24 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         assert!(tasks.running().is_empty());
         assert!(tasks.list().contains("was stopped"));
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn old_output_is_deleted_and_a_running_task_keeps_its_own() {
+        let d = dir("forget");
+        std::fs::create_dir_all(d.join("answers")).unwrap();
+        for f in ["done.log", "server.log", "answers/wakanda.md"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let running = Record { name: "server".into(), command: String::new(), cwd: d.clone(), pid: std::process::id(), log: d.join("server.log"), started: String::new(), watch: false, asked: None };
+        std::fs::write(d.join(REGISTRY), serde_json::to_string(&[running]).unwrap()).unwrap();
+        let today = chrono::Local::now().date_naive();
+        forget_before(&d, today - chrono::Days::new(1));
+        assert!(d.join("done.log").exists(), "written since");
+        forget_before(&d, today + chrono::Days::new(2));
+        assert!(!d.join("done.log").exists() && !d.join("answers/wakanda.md").exists());
+        assert!(d.join("server.log").exists() && d.join(REGISTRY).exists());
         std::fs::remove_dir_all(d).unwrap();
     }
 

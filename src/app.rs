@@ -75,6 +75,7 @@ pub fn install_from(archive: &Path, dest: &Path) -> Result<PathBuf> {
         if !verify.status.success() {
             bail!("the app's signature does not check out: {}", String::from_utf8_lossy(&verify.stderr).trim());
         }
+        crate::signer::check(&fresh, dest)?;
         // npm doesn't mark downloads as quarantined, but a copied archive may be.
         let _ = Command::new("xattr").args(["-dr", "com.apple.quarantine"]).arg(&fresh).status();
         if dest.exists() {

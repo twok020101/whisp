@@ -30,15 +30,17 @@ and nothing in the call shows it. Tell the people on the call, and follow your c
 ## How accurate are the speaker names?
 
 When one other person is unmuted, the line is theirs, with certainty. When several are unmuted,
-whisp uses Teams' live captions and remembered voiceprints, and it writes `Speaker 1` rather than
-guess. [Names of the other people](../README.md#names-of-the-other-people) explains each step.
+whisp goes by whose tile lights up in the call's window, Teams' live captions and the voices it
+knows. In simulated calls with several people unmuted, 93 to 97% of
+what the others said got the right name and 3 to 5% a wrong one. A name whisp isn't sure of gets a question
+mark (`Asha Verma?`), and one it can't tell stays `Speaker 1`. [Names of the other people](../README.md#names-of-the-other-people) explains each step.
 
 ## Does it work with Zoom, Google Meet, WhatsApp or Slack?
 
 Yes. Calls in Teams, Zoom, Google Meet, Slack and Webex are recorded on their own; turn any of
-them off in Settings → Meetings. WhatsApp and FaceTime are off until you switch them on there. Ctrl+Option+M records anything else. Real
-names work on Teams only today; other apps get `Speaker 1`, `Speaker 2`. Names for other apps are the most wanted contribution: see
-[CONTRIBUTING.md](../CONTRIBUTING.md).
+them off in Settings → Meetings. WhatsApp and FaceTime are off until you switch them on there. Ctrl+Option+M records anything else.
+Names come from the call's window in Teams, Zoom, Google Meet, Slack and Webex. In other apps people
+are `Speaker 1`, `Speaker 2`, unless whisp knows the voice.
 
 ## Does the voice agent work in a noisy office?
 
@@ -50,9 +52,13 @@ you](hearing-you.md) says what colleagues' talk can and cannot do, and what does
 
 ## The agent misheard me. What can I send?
 
-`whisp logs --bundle --recordings` puts the last three days of logs, your settings and your last ten
-requests, as sound, into a zip on the Desktop. Your colleagues may be in those recordings, so listen
-before you attach it to a bug report. Without `--recordings` it holds no sound.
+`whisp logs --bundle` puts the last three days of logs and your settings into a zip on the Desktop.
+Nothing anyone said or wrote is in it, and no names: the log says that eleven words were heard and how
+long that took, not which. So it is safe to attach to a bug report.
+
+If the words matter, set `[logs] words = true`, restart whisp and say it again. `whisp logs --lines 50`
+then shows what was heard, and `whisp logs --bundle --recordings` adds your last ten requests as sound.
+Your colleagues may be in those recordings, so listen before you send them, and turn it off again.
 
 ## How much memory does it use?
 

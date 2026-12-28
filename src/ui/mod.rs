@@ -85,7 +85,8 @@ enum Msg {
     Models(Result<Vec<ModelInfo>, String>),
     Tested(String, Result<(String, u32), String>),
     Regenerated(Result<PathBuf, String>),
-    MeetingSaved(Result<PathBuf, String>),
+    /// A recording ended (no note: a call nobody answered).
+    MeetingSaved(Result<Option<PathBuf>, String>),
     /// The shortcut pressed while recording one (None: cancelled with Escape).
     Captured(Action, Option<Shortcut>),
     /// What Whisper heard when you said your name.
@@ -468,7 +469,8 @@ impl App {
             }
             Msg::MeetingSaved(r) => {
                 match r {
-                    Ok(p) => self.notify_tone(format!("Saved: {}", note_title(&p)), Tone::Good),
+                    Ok(Some(p)) => self.notify_tone(format!("Saved: {}", note_title(&p)), Tone::Good),
+                    Ok(None) => self.notify_tone("Nobody answered, so nothing was saved", Tone::Info),
                     Err(e) => self.notify_tone(format!("Meeting not saved: {e}"), Tone::Bad),
                 }
                 self.reload_notes();
@@ -944,8 +946,8 @@ impl App {
             return;
         }
         let with_voice = voices::load_sidecar(&note).into_keys().collect();
-        // Unnamed voices first: those are the ones to name.
-        let first = speakers.iter().position(|s| s.starts_with("Speaker ")).unwrap_or(0);
+        // Unnamed voices first, and names whisp isn't sure of: those are the ones to name.
+        let first = speakers.iter().position(|s| voices::wants_a_name(s)).unwrap_or(0);
         self.naming = Some(Naming { note, speakers, with_voice, sel: first });
     }
 
@@ -956,7 +958,9 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => n.sel = (n.sel + 1).min(n.speakers.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => n.sel = n.sel.saturating_sub(1),
             KeyCode::Enter => {
-                self.buffer.clear();
+                // A name whisp isn't sure of only needs Enter again.
+                let from = &n.speakers[n.sel];
+                self.buffer = if voices::is_unsure(from) { voices::plain(from).to_owned() } else { String::new() };
                 self.input = Input::SpeakerName;
             }
             _ => {}
@@ -970,8 +974,8 @@ impl App {
             self.naming = Some(n);
             return;
         }
-        match voices::name_speaker(&n.note, &from, name) {
-            Ok(true) => self.notify_tone(format!("✓ {from} is {name}. whisp will know this voice next time"), Tone::Good),
+        match voices::name_speaker(&n.note, &from, name, self.cfg.meeting.remember_voices) {
+            Ok(true) => self.notify_tone(format!("✓ {} is {name}. whisp will know this voice next time", voices::plain(&from)), Tone::Good),
             Ok(false) => self.notify_tone(format!("✓ {from} is {name} in this note (no voice saved for them)"), Tone::Good),
             Err(e) => self.notify_tone(format!("Could not rename: {e:#}"), Tone::Bad),
         }
@@ -985,10 +989,10 @@ impl App {
         again.sel = again
             .speakers
             .iter()
-            .position(|s| s.starts_with("Speaker "))
+            .position(|s| voices::wants_a_name(s))
             .unwrap_or(again.sel.min(again.speakers.len().saturating_sub(1)));
         // Keep the window open while unnamed voices are left.
-        if again.speakers.iter().any(|s| s.starts_with("Speaker ")) {
+        if again.speakers.iter().any(|s| voices::wants_a_name(s)) {
             self.naming = Some(again);
         }
     }
@@ -1006,7 +1010,8 @@ impl App {
             let r = (|| -> Result<PathBuf, String> {
                 let md = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let (title, text) = transcript::parse_note(&md).ok_or("not a whisp note (no transcript)")?;
-                let notes = llm.notes(&text, &title, &me).map_err(|e| short_error(&format!("{e:#}")))?;
+                let date = crate::notes::byline(&md).map(|(date, _)| date).unwrap_or_default();
+                let notes = llm.notes(&text, &title, &date, &me).map_err(|e| short_error(&format!("{e:#}")))?;
                 let updated = transcript::replace_notes(&md, &notes.text).ok_or("could not find the notes section")?;
                 std::fs::write(&path, updated).map_err(|e| e.to_string())?;
                 // A note from before meetings got titles ("Teams call 15:00") gets one now.

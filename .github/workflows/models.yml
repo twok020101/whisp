@@ -1,0 +1,25 @@
+name: Models whisp fetches
+
+# whisp checks the models it downloads against checksums in src/models.rs. This downloads them the
+# way whisp does and checks the same, when those lines change and once a week: if a model is replaced
+# where it comes from, new installs would stop there, and it is better to hear it here first.
+on:
+  schedule:
+    - cron: "11 5 * * 1"
+  pull_request:
+    paths: [src/models.rs, .github/workflows/models.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    # Copies of this repository don't need the weekly run.
+    if: github.event_name != 'schedule' || github.repository == 'twok020101/whisp'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: cargo test --bin whisp --locked -- --ignored the_models_out_there_are_the_known_ones

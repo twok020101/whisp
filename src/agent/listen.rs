@@ -29,6 +29,10 @@ const ALONE_S: f32 = 1.0;
 /// Two sets of words this close (seconds of sound) are the same to read, or to act on.
 const SAME_TO_READ_S: f32 = 0.05;
 const SAME_TO_ACT_S: f32 = 0.1;
+/// A gap in their words that is more than one between two of them; and one that is more than the moment it takes to
+/// let go of the key, so that what they said last isn't read twice.
+const BREATH: usize = RATE * 3 / 10;
+const STOPS_TO_THINK: usize = RATE * 6 / 10;
 /// After so many steps (100 ms each) without any sound the microphone is gone; a Bluetooth headset
 /// takes a while to give its first.
 const GONE: usize = 30;
@@ -63,6 +67,9 @@ pub struct Begin {
     pub patience_s: Option<f32>,
     /// What whisp is called: whoever says that is asking, whoever's turn it was.
     pub names: Vec<String>,
+    /// Whisp may begin on what they want before they have finished: their words are read along, also while
+    /// the key is held.
+    pub early: bool,
 }
 
 /// What came of the last moments.
@@ -92,6 +99,10 @@ pub enum Ended {
 struct Pass {
     upto: usize,
     of: Vec<Range<usize>>,
+    /// The key was held: what it says is no sign of whether they have finished.
+    held: bool,
+    /// They were in the middle of a sentence, so the last word may be half of one.
+    talking: bool,
     text: Receiver<String>,
 }
 
@@ -124,6 +135,8 @@ pub struct Listen {
     /// Where in `sound` the last reading began.
     looked: usize,
     last: Option<(Vec<Range<usize>>, String)>,
+    /// That reading began while they talked.
+    talked: bool,
     /// Somebody else said something to somebody else while it waited for them.
     others: bool,
 }
@@ -131,7 +144,7 @@ pub struct Listen {
 impl Listen {
     pub fn new(begin: Begin, read: Read, request: Request) -> Self {
         let (at, to_16k) = (begin.from, Resampler::new(begin.rate, WHISPER_RATE));
-        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, unnamed_s: None, false_call: false, looked: 0, last: None, others: false }
+        Self { begin, read, request, floor: None, after: None, at, to_16k, rest: vec![], sound: vec![], anew: 0, dry: 0, held: None, pass: None, named: false, unnamed_s: None, false_call: false, looked: 0, last: None, talked: false, others: false }
     }
 
     /// Takes what the microphone heard since the last time. `free`: nobody holds the key, so it
@@ -147,7 +160,7 @@ impl Listen {
         while self.rest.len() >= PIECE {
             let piece: Vec<f32> = self.rest.drain(..PIECE).collect();
             self.hear(&piece);
-            match if free { self.judge() } else { Step::Nothing } {
+            match if free { self.judge() } else { self.read_along() } {
                 Step::Nothing => {}
                 read @ Step::Read(_) => news = read,
                 over => return over,
@@ -210,15 +223,59 @@ impl Listen {
         self.floor.get_or_insert_with(|| Floor::new(start(), &mut voice).waiting(*wait_s)).hear(piece, &mut voice);
     }
 
-    fn judge(&mut self) -> Step {
-        let news = match self.pass.as_ref().map(|p| p.text.try_recv()) {
+    /// What a reading under way came to, if it is done.
+    fn news(&mut self) -> Step {
+        match self.pass.as_ref().map(|p| p.text.try_recv()) {
             Some(Ok(text)) => self.has_read(text),
             Some(Err(mpsc::TryRecvError::Disconnected)) => {
                 self.pass = None;
                 Step::Nothing
             }
             _ => Step::Nothing,
-        };
+        }
+    }
+
+    /// The key is held: only letting go ends it, but what they say is read for an early start.
+    fn read_along(&mut self) -> Step {
+        let news = self.news();
+        if self.begin.early && self.floor.as_ref().is_some_and(|f| !matches!(f.now(), Now::Waiting | Now::Nobody)) {
+            // All there is so far, as when they let go, but for the silence at the end.
+            let said = self.yours().last().map_or(0, |r| r.end);
+            let since = self.held.unwrap_or(0);
+            let read = self.last.iter().map(|(of, _)| of).chain(self.pass.iter().map(|p| &p.of)).filter_map(|of| of.last()).map(|r| r.end).max().unwrap_or(0);
+            if said > since.max(read) + BREATH && (said + STOPS_TO_THINK <= self.sound.len() || self.talks_on()) {
+                self.start_reading(self.held_to(since, said));
+            }
+        }
+        news
+    }
+
+    /// The stretches that count when the key went down at `since` in a recording: theirs before that, and all after it.
+    fn held_to(&self, since: usize, end: usize) -> Vec<Range<usize>> {
+        self.yours().into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain(std::iter::once(since..end)).collect()
+    }
+
+    /// They talk without a pause to read them in, and an early start could do with their words.
+    fn talks_on(&self) -> bool {
+        const LOOKS_EVERY: usize = RATE * 5 / 2;
+        self.begin.early && self.sound.len() - self.looked >= LOOKS_EVERY && self.yours().last().is_some_and(|r| r.end + BREATH > self.sound.len())
+    }
+
+    /// They have said nothing since the words that were read last: those may be all.
+    pub fn all_read(&self) -> bool {
+        // What fades at the end of a word is theirs or not from one moment to the next.
+        const FADES: usize = RATE / 5;
+        let read = self.last.as_ref().and_then(|(of, _)| of.last()).map_or(0, |r| r.end);
+        self.yours().last().is_none_or(|r| r.end <= read + FADES)
+    }
+
+    /// The last word that was read may have been cut in two.
+    pub fn cuts_a_word(&self) -> bool {
+        self.talked && !self.all_read()
+    }
+
+    fn judge(&mut self) -> Step {
+        let news = self.news();
         // (Not before it would give up without a word: the next reading may have the name after all.)
         if self.false_call && !self.named && self.too_late() {
             return Step::Nobody;
@@ -231,7 +288,7 @@ impl Listen {
             Now::Done => return Step::Done,
             // They have paused, and what counts as theirs is no longer what was read (somebody else's last syllable
             // has gone from it): it is read again now, not once they have finished.
-            Now::Talking if self.paused() || self.unnamed_so_far() => self.start_reading(self.yours()),
+            Now::Talking if self.paused() || self.unnamed_so_far() || self.talks_on() => self.start_reading(self.yours()),
             Now::Talking => {}
             now => {
                 let alone = self.last.as_ref().filter(|(of, _)| of.is_empty());
@@ -366,7 +423,9 @@ impl Listen {
         });
         if started.is_ok() {
             self.looked = self.sound.len();
-            self.pass = Some(Pass { upto: self.sound.len(), of, text });
+            let stopped = self.floor.as_ref().is_some_and(|f| f.now() == Now::Read);
+            let talking = !stopped && of.last().is_some_and(|r| r.end + BREATH > self.sound.len());
+            self.pass = Some(Pass { upto: self.sound.len(), of, held: self.held.is_some(), talking, text });
         }
     }
 
@@ -382,14 +441,14 @@ impl Listen {
         let Some(pass) = self.pass.take() else { return Step::Nothing };
         let asked = (self.request)(&text);
         // The name read by itself says nothing about the request: it may have begun, and even ended, meanwhile.
-        if let Some(floor) = self.floor.as_mut().filter(|_| !pass.of.is_empty()) {
+        if let Some(floor) = self.floor.as_mut().filter(|_| !pass.of.is_empty() && !pass.held) {
             floor.words(pass.upto.saturating_sub(self.anew), if self.begin.by_words { asked.as_deref().unwrap_or("") } else { "" });
         }
         self.named |= asked.is_some();
         if !self.named {
             self.has_no_name(&pass.of, &text);
         }
-        self.last = Some((pass.of, text));
+        (self.last, self.talked) = (Some((pass.of, text)), pass.talking);
         Step::Read(asked)
     }
 
@@ -415,7 +474,7 @@ impl Listen {
                 self.hear(piece);
             }
         }
-        let mut of = self.yours();
+        let of = self.yours();
         let since = self.held.unwrap_or(0);
         // They sent it, so they did speak, whatever it sounds like (a cold, a whisper).
         if (ended == Ended::Held && since == 0) || (ended == Ended::Sent && of.is_empty()) {
@@ -423,11 +482,10 @@ impl Listen {
         }
         // Held to go on with a request that was open already: before that, others may have talked.
         if ended == Ended::Held {
-            of = of.into_iter().filter(|r| r.start < since).map(|r| r.start..r.end.min(since)).chain(std::iter::once(since..self.sound.len())).collect();
-            return (self.sound_of(&of), None);
+            return (self.sound_of(&self.held_to(since, self.sound.len())), None);
         }
         let same = |read: &[Range<usize>]| differ_s(read, &of) <= SAME_TO_ACT_S;
-        if self.pass.as_ref().is_some_and(|p| same(&p.of)) {
+        if self.pass.as_ref().is_some_and(|p| same(&p.of)) && !self.last.as_ref().is_some_and(|(read, _)| same(read)) {
             // It is about to say what the recording holds: starting over would only take longer.
             if let Some(Ok(text)) = self.pass.as_ref().map(|p| p.text.recv_timeout(READ_WAIT)) {
                 self.has_read(text);
@@ -533,7 +591,7 @@ pub(super) mod tests {
     }
 
     pub fn begin(opened: Opened) -> Begin {
-        Begin { opened, rate: WHISPER_RATE, from: 0, before: room(3.0), lead: vec![], prints: vec![], owner: None, voice: model, wait_s: 1.4, by_words: true, patience_s: None, names: vec!["hey wisp".into()] }
+        Begin { opened, rate: WHISPER_RATE, from: 0, before: room(3.0), lead: vec![], prints: vec![], owner: None, voice: model, wait_s: 1.4, by_words: true, patience_s: None, names: vec!["hey wisp".into()], early: false }
     }
 
     fn name() -> Vec<f32> {
@@ -605,6 +663,52 @@ pub(super) mod tests {
         assert_eq!((over, heard_s, read.len()), (Step::Nothing, 9.0, 0));
         assert_eq!(listen.end(&sound, Ended::Held), (sound, None));
         assert!(listen.has_sample(), "whose voice it is was heard all the same");
+    }
+
+    #[test]
+    fn for_an_early_start_words_are_read_while_the_key_is_held() {
+        let early = || Begin { early: true, ..begin(Opened::Key) };
+        let mut sound = room(7.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        let (listen, over, _, read) = hears(early(), "Find the budget and", &sound[..RATE * 24 / 10], 0.0, false);
+        assert_eq!((over, read), (Step::Nothing, vec![]), "they are about to let go, and then all of it is read");
+        assert!(!listen.all_read());
+        let (listen, _, _, read) = hears(early(), "Find the budget and", &sound, 0.0, false);
+        assert!(read.len() == 1 && listen.all_read() && !listen.cuts_a_word(), "{read:?}");
+        // They think for a moment, and go on.
+        talk(&mut sound, OWNER, -20.0, 3.5, 5.5);
+        let (mut listen, _, _, read) = hears(early(), "Find the budget and", &sound, 0.0, false);
+        assert!(read.len() <= 3 && (1.8..2.3).contains(&read[0]) && (5.3..5.8).contains(read.last().unwrap()), "{read:?}");
+        assert_eq!(listen.end(&sound, Ended::Held), (sound, None), "what counts is all that was said");
+    }
+
+    #[test]
+    fn for_an_early_start_words_are_read_every_few_seconds_of_talk() {
+        let mut sound = room(12.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 9.0);
+        for free in [true, false] {
+            let reads = |early| hears(Begin { early, ..begin(Opened::Key) }, "Find the budget and", &sound[..RATE * 9], 0.0, free);
+            let ((listen, _, _, read), (.., without)) = (reads(true), reads(false));
+            assert!((3..=4).contains(&read.len()) && without.is_empty(), "free: {free}: {read:?}, without an early start {without:?}");
+            assert!(!listen.all_read() && listen.cuts_a_word());
+        }
+        // And it ends no sooner or later for that.
+        let ends = |early| {
+            let (mut listen, over, heard_s, _) = hears(Begin { early, ..begin(Opened::Key) }, "Find the budget for March.", &sound, 0.0, true);
+            (over, heard_s, listen.end(&sound, Ended::Itself))
+        };
+        assert_eq!(ends(true), ends(false));
+    }
+
+    #[test]
+    fn the_last_word_before_a_pause_was_heard_whole_even_if_they_go_on_at_once() {
+        let mut sound = room(6.0);
+        talk(&mut sound, OWNER, -20.0, 0.5, 2.0);
+        talk(&mut sound, OWNER, -20.0, 2.8, 6.0);
+        for free in [true, false] {
+            let (listen, _, _, read) = hears(Begin { early: true, ..begin(Opened::Key) }, "Find the budget in my mail", &sound[..RATE * 7 / 2], 0.0, free);
+            assert!(!read.is_empty() && !listen.all_read() && !listen.cuts_a_word(), "free: {free}: {read:?}");
+        }
     }
 
     #[test]

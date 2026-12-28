@@ -5,6 +5,7 @@
 //! pauses, and the words decide how long it waits for more: hardly at all after a whole
 //! command, the usual time after a sentence, longer when it stops on "and" or "um".
 
+use super::everyday::Errand;
 use super::instant::{self, Quick};
 
 /// After a command a rule can do by itself: nothing more is coming.
@@ -32,21 +33,35 @@ const BEFORE_THE_LAST: &[&str] = &["it", "them", "this", "that", "these", "those
 /// user's own setting, used when the words say nothing either way and never exceeded for a
 /// request that looks finished.
 pub fn wait_after(heard: &str, usual: f32) -> f32 {
-    let lower = heard.trim().to_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect();
-    let Some(last) = words.last() else { return usual };
-    let trails_off = lower.ends_with("...") || lower.ends_with('…') || lower.ends_with(',') || lower.ends_with('-');
-    let whole = matches!(*last, "on" | "in") && words.len() >= 2 && BEFORE_THE_LAST.contains(&words[words.len() - 2]);
-    if trails_off || (HANGING.contains(last) && !whole) {
+    let words = heard.split(between).filter(|w| !w.is_empty()).count();
+    if words == 0 {
+        return usual;
+    }
+    if stops_short(heard) {
         return usual.max(MID_THOUGHT_S);
     }
     let finished = match instant::parse(heard) {
         Some(Quick::Open(_)) | Some(Quick::Keys { .. }) => AFTER_COMMAND_S,
-        _ if words.len() >= 4 => AFTER_SENTENCE_S,
-        _ if words.len() >= 2 => AFTER_A_FEW_WORDS_S,
+        Some(Quick::Errand(Errand::Player { .. } | Errand::Volume { .. })) => AFTER_COMMAND_S,
+        _ if words >= 4 => AFTER_SENTENCE_S,
+        _ if words >= 2 => AFTER_A_FEW_WORDS_S,
         _ => usual,
     };
     finished.min(usual)
+}
+
+fn between(c: char) -> bool {
+    !c.is_alphanumeric() && c != '\''
+}
+
+/// Whether more has to follow: it stops on "and" or trails off.
+pub fn stops_short(heard: &str) -> bool {
+    let lower = heard.trim().to_lowercase();
+    let words: Vec<&str> = lower.split(between).filter(|w| !w.is_empty()).collect();
+    let Some(last) = words.last() else { return true };
+    let trails_off = lower.ends_with("...") || lower.ends_with('…') || lower.ends_with(',') || lower.ends_with('-');
+    let whole = matches!(*last, "on" | "in") && words.len() >= 2 && BEFORE_THE_LAST.contains(&words[words.len() - 2]);
+    trails_off || (HANGING.contains(last) && !whole)
 }
 
 #[cfg(test)]
@@ -58,6 +73,9 @@ mod tests {
         let usual = 1.4;
         assert_eq!(wait_after("Open Chrome.", usual), AFTER_COMMAND_S);
         assert_eq!(wait_after("next tab", usual), AFTER_COMMAND_S);
+        assert_eq!(wait_after("next song", usual), AFTER_COMMAND_S);
+        // They may go on: whisp hears that too, and sends nothing without asking.
+        assert_eq!(wait_after("message Asha on Teams saying I'm running late", usual), AFTER_SENTENCE_S);
         assert_eq!(wait_after("What is on my calendar tomorrow?", usual), AFTER_SENTENCE_S);
         assert_eq!(wait_after("Message Asha.", usual), AFTER_A_FEW_WORDS_S);
         // Not finished: more is coming.

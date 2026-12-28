@@ -176,10 +176,10 @@ impl Session {
             return;
         }
         let surely = words.kind.asks() || words.kind == Kind::Called || words.whose == Is::Them;
-        let (last, waiting, said) = (self.ids.load(Ordering::Relaxed), self.queue.len(), words.text.clone().unwrap_or_default());
+        let (before, waiting, said) = (self.working.as_ref().map(|w| w.id), self.queue.len(), words.text.clone().unwrap_or_default());
         self.core.tools.meanwhile.listen_on(self.never_asks());
         self.on_heard(words);
-        let begun = self.working.as_ref().filter(|w| w.id > last && !w.doubt).and_then(|w| w.asked.as_ref().map(|(_, text)| text));
+        let begun = self.working.as_ref().filter(|w| Some(w.id) != before && !w.doubt).and_then(|w| w.asked.as_ref().map(|(_, text)| text));
         // ("Carry on" begins on what was asked before that, which isn't what they have just said half of.)
         let one_line = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let just_said = |half: &&String| one_line(&said).contains(&one_line(half));
@@ -272,7 +272,7 @@ impl Session {
             self.on_heard(Words { kind: Kind::CutIn, text: Some(rest), whose: Is::Them, stops: self.stops });
             return;
         }
-        log::info!("agent: they had only paused. All of it: \"{text}\"");
+        log::info!("agent: they had only paused. All of it: \"{text}\"", text = crate::logfile::private(&text));
         let on_it = self.works_on_half();
         if let Some(on) = &mut self.goes_on {
             note_spoken_to_agent(std::mem::replace(&mut on.since, Instant::now()), Instant::now());
@@ -281,6 +281,7 @@ impl Session {
         if let Some(waits) = self.queue.iter_mut().rev().find(|(_, waits, _)| *waits == half) {
             waits.1 = text;
         } else if on_it && self.core.tools.meanwhile.add_whole(&text) {
+            self.core.tools.policy.seen.heard(&text);
             // What it was going to say was about the half.
             self.speaker.stop();
             activity::log().add(activity::Kind::Request, &text, "", false);

@@ -43,7 +43,8 @@ fi
 
 # Waits for a command to succeed. How long that takes is the computer's business.
 until_true() { for _ in $(seq 240); do "$@" >/dev/null 2>&1 && return; sleep 0.5; done; echo "never happened: $*" >&2; return 1; }
-has_words() { tr -s '[:space:]' ' ' <"$1" | tr '[:upper:]' '[:lower:]' | grep -qF "$words"; }
+# Whether the words are in a file, whatever stands between them: where a sentence ends is the model's guess.
+has_words() { tr -s '[:space:]' ' ' <"$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:punct:]' | grep -qF "$words"; }
 now() { date +%s%N; }
 since() { echo "$((($(now) - $1) / 1000000)) ms"; }
 

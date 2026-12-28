@@ -195,6 +195,8 @@ pub fn rename_speaker(md: &str, from: &str, to: &str) -> String {
             out.push_str(&line[..start]);
             out.push_str(to);
             out.push_str(&line[start + from.len()..]);
+        } else if crate::voices::is_unsure(from) && line_speaker(line).is_some() {
+            out.push_str(line); // "Shall we ask Asha?" is a question somebody asked
         } else {
             out.push_str(&replace_word(line, from, to));
         }
@@ -310,6 +312,12 @@ mod tests {
         assert!(renamed.contains("- Rahul will send the plan; Speaker 10 agreed"));
         assert!(renamed.contains("[00:09] Speaker 10: ok"));
         assert!(renamed.starts_with("# Sync\n"));
+
+        // Confirming a name whisp wasn't sure of takes the question mark off the name only.
+        let md = note_markdown("Sync", "d", 5, Some("- Asha? sends the plan"), "[00:03] Asha?: hi\n[00:09] Me: shall we ask Asha?\n");
+        assert_eq!(speakers_in(&md), ["Asha?", "Me"]);
+        let sure = rename_speaker(&md, "Asha?", "Asha");
+        assert!(sure.contains("- Asha sends") && sure.contains("] Asha: hi") && sure.contains("Me: shall we ask Asha?"), "{sure}");
     }
 
     #[test]

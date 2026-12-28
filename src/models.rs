@@ -19,7 +19,7 @@ pub struct ModelFile {
     pub min_bytes: u64,
     /// A `.tar.bz2` that unpacks into a folder called `name`.
     pub archive: bool,
-    /// What the file must be, for the one whisp publishes itself.
+    /// What the file must be, for every model whisp fetches by itself.
     pub sha256: Option<&'static str>,
 }
 
@@ -32,6 +32,19 @@ const SPEECH_MODEL_SHA256: &str = "839d87a8b9a60795f6ffeb06f778e30c626dd6665556e
 const HINDI_MODEL_URL: &str = "https://github.com/twok020101/whisp/releases/download/hindi-model-1/ggml-large-v3-turbo-thewhisper-q5_0.bin";
 const HINDI_MODEL_SHA256: &str = "dde6a0548179a15e2af15e129456fec89b070a0934f6a2e997e464057c877ad4";
 
+/// What the smaller models must be, by name, wherever they come from. A model of another name, set
+/// in the config, has nothing to be checked against.
+const KNOWN: &[(&str, &str)] = &[
+    ("ggml-silero-v5.1.2.bin", "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"),
+    ("ggml-base.en-q5_1.bin", "4baf70dd0d7c4247ba2b81fafd9c01005ac77c2f9ef064e00dcf195d0e2fdd2f"),
+    ("sherpa-onnx-pyannote-segmentation-3-0", "24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488"), // the .tar.bz2
+    ("3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx", "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"),
+];
+
+pub fn known(name: &str) -> Option<&'static str> {
+    KNOWN.iter().find(|(known, _)| *known == name).map(|(_, sha256)| *sha256)
+}
+
 fn whisper_file(name: &str) -> ModelFile {
     // The two whisp publishes itself, and anything else from whisper.cpp's own collection.
     let ours = [(SPEECH_MODEL, SPEECH_MODEL_URL, SPEECH_MODEL_SHA256), (HINDI_MODEL, HINDI_MODEL_URL, HINDI_MODEL_SHA256)];
@@ -41,7 +54,7 @@ fn whisper_file(name: &str) -> ModelFile {
         min_bytes: if name.contains("tiny") { 30_000_000 } else { 100_000_000 },
         name: name.to_owned(),
         archive: false,
-        sha256: ours.map(|(.., sha256)| *sha256),
+        sha256: ours.map(|(.., sha256)| *sha256).or_else(|| known(name)),
     }
 }
 
@@ -62,7 +75,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 500_000,
             name: models.vad.clone(),
             archive: false,
-            sha256: None,
+            sha256: known(&models.vad),
         },
         // Speaker models from sherpa-onnx's GitHub releases (Apache-2.0), for telling voices
         // apart in meetings. Not on Hugging Face, so they download where it is blocked.
@@ -74,7 +87,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 3_000_000,
             name: models.segmentation.clone(),
             archive: true,
-            sha256: None,
+            sha256: known(&models.segmentation),
         },
         ModelFile {
             url: format!(
@@ -84,7 +97,7 @@ pub fn wanted(models: &Models) -> Vec<ModelFile> {
             min_bytes: 5_000_000,
             name: models.speaker_embedding.clone(),
             archive: false,
-            sha256: None,
+            sha256: known(&models.speaker_embedding),
         },
     ]
 }
@@ -182,10 +195,12 @@ fn check(file: &ModelFile, fetched: &Path) -> Result<()> {
     let size = std::fs::metadata(fetched)?.len();
     let wrong = if size < file.min_bytes {
         format!("is only {size} bytes")
-    } else if file.sha256.is_some_and(|want| !sha256_file(fetched).is_ok_and(|got| got == want)) {
-        "is not the file whisp published".to_owned()
     } else {
-        return Ok(());
+        match file.sha256.map(|want| (want, sha256_file(fetched))) {
+            None => return Ok(()),
+            Some((want, Ok(got))) if got == want => return Ok(()),
+            Some((_, got)) => format!("is not the file it should be (sha256 {})", got.unwrap_or_else(|e| format!("not read: {e:#}"))),
+        }
     };
     let _ = std::fs::remove_file(fetched);
     bail!("{} {wrong}; the download looks wrong", file.name);
@@ -336,7 +351,7 @@ mod tests {
         let m = Models::default();
         let w = wanted(&m);
         assert!(w[0].url.starts_with("https://github.com/twok020101/whisp/") && w[0].url.ends_with(&format!("/{SPEECH_MODEL}")));
-        assert!(w[0].sha256.is_some());
+        assert!(w.iter().chain([&crate::agent::wake::model_file()]).all(|f| f.sha256.is_some_and(|s| s.len() == 64)), "whisp fetches nothing it can't check");
         let stock = &wanted(&Models { whisper: "ggml-small.bin".into(), ..Models::default() })[0];
         assert!(stock.url.ends_with("ggerganov/whisper.cpp/resolve/main/ggml-small.bin") && stock.sha256.is_none());
         // The model for Hindi is whisp's own publication too, and is not fetched with the rest.
@@ -348,6 +363,19 @@ mod tests {
         assert!(w[1].url.contains("whisper-vad"));
         assert!(w[2].archive && w[2].url.ends_with("pyannote-segmentation-3-0.tar.bz2"));
         assert!(w[3].url.ends_with("campplus_sv_zh_en_16k-common_advanced.onnx"));
+    }
+
+    /// GitHub runs it when this file changes, and weekly (.github/workflows/models.yml).
+    #[test]
+    #[ignore = "downloads about 100 MB"]
+    fn the_models_out_there_are_the_known_ones() {
+        let models = Models { dir: std::env::temp_dir().join(format!("whisp-known-{}", std::process::id())), ..Models::default() };
+        let mut files = wanted(&models).split_off(1); // whisp's own speech model is checked where it is made
+        files.push(crate::agent::wake::model_file());
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let wrong: Vec<String> = files.into_iter().filter_map(|file| rt.block_on(pull_files(&models, vec![file], None, false)).err()).map(|e| format!("{e:#}")).collect();
+        std::fs::remove_dir_all(models.dir).unwrap();
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     #[test]

@@ -9,9 +9,9 @@ and so are the parts that look inside other programs.
 | Meetings: you and everything the computer plays | yes | yes | yes | yes |
 | Starts recording when a call starts | yes | yes | yes | yes, except calls in a browser |
 | Voices told apart, summary and action items | yes | yes | yes | yes |
-| Everyone's real name, from Teams | yes | no | no | no |
+| Everyone's real name, from the call's window | yes | no | no | no |
 | Notes: search, export, MCP | yes | yes | yes | yes |
-| Updates itself | yes | yes | yes | yes |
+| Updates itself | yes, checking whisp's signature | yes | yes | yes |
 | App window, menu bar, floating pill | yes | no | no | no |
 | Voice agent, natural voice | yes | no | no | no |
 

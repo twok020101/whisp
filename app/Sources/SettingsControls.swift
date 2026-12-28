@@ -14,6 +14,27 @@ private func read(_ c: [String: Any], _ section: String, _ key: String) -> Any? 
     (c[section] as? [String: Any])?[key]
 }
 
+/// Dims a control whose setting your company decided (docs/companies.md), with a lock beside it.
+private struct LockedByCompany: ViewModifier {
+    @EnvironmentObject var m: AppModel
+    var section: String
+    var key: String
+
+    func body(content: Content) -> some View {
+        let locked = m.companyDecides(section, key)
+        HStack(spacing: 6) {
+            if locked {
+                Image(systemName: "lock.fill").font(.system(size: 9)).foregroundStyle(Night.innerMeta).help("Your company decides this")
+            }
+            content.disabled(locked)
+        }
+    }
+}
+
+extension View {
+    func lockedByCompany(_ section: String, _ key: String) -> some View { modifier(LockedByCompany(section: section, key: key)) }
+}
+
 /// A text setting, saved on Return or when the field loses focus (not on every key).
 struct CommitField: View {
     @EnvironmentObject var m: AppModel
@@ -33,6 +54,7 @@ struct CommitField: View {
             .onChange(of: focused) { _, now in if !now { commit() } }
             .onAppear { text = current(m.config) }
             .onReceive(m.$config) { c in if !focused { text = current(c) } }
+            .lockedByCompany(section, key)
     }
 
     private func current(_ c: [String: Any]) -> String { (read(c, section, key) as? String) ?? "" }
@@ -61,7 +83,7 @@ struct NumberSetting: View {
         let v = (read(m.config, section, key) as? NSNumber)?.doubleValue ?? fallback
         Stepper(value: Binding(get: { v }, set: { store($0) }), in: range, step: step) {
             Text(label(v)).font(Night.font(12)).foregroundStyle(Night.innerTitle).monospacedDigit()
-        }
+        }.lockedByCompany(section, key)
     }
 
     private func label(_ v: Double) -> String {
@@ -86,7 +108,22 @@ struct FlagSetting: View {
         Toggle("", isOn: Binding(
             get: { (read(m.config, section, key) as? Bool) ?? fallback },
             set: { save(m, section, key, $0, agent: agent) }
-        )).labelsHidden()
+        )).labelsHidden().lockedByCompany(section, key)
+    }
+}
+
+/// When something is deleted by itself (`[keep]`), in days. 0 is never.
+struct DeleteAfterSetting: View {
+    @EnvironmentObject var m: AppModel
+    var key: String
+
+    var body: some View {
+        let cur = (read(m.config, "keep", key) as? NSNumber)?.intValue ?? 0
+        let usual = [0, 30, 90, 180, 365]
+        let all = usual.contains(cur) ? usual : usual + [cur]
+        Picker("", selection: Binding(get: { cur }, set: { m.set("keep", key, $0, restart: false) })) {
+            ForEach(all, id: \.self) { d in Text(d == 0 ? "Never" : "After \(d) days").tag(d) }
+        }.labelsHidden().frame(width: 150).lockedByCompany("keep", key)
     }
 }
 
@@ -104,7 +141,7 @@ struct ChoiceSetting: View {
         let all = options.contains { $0.0 == cur } ? options : options + [(cur, cur.isEmpty ? "Default" : cur)]
         Picker("", selection: Binding(get: { cur }, set: { save(m, section, key, $0, agent: agent) })) {
             ForEach(all.indices, id: \.self) { i in Text(all[i].1).tag(all[i].0) }
-        }.labelsHidden().frame(width: width)
+        }.labelsHidden().frame(width: width).lockedByCompany(section, key)
     }
 }
 
@@ -138,7 +175,7 @@ struct ListSetting: View {
                     adding = ""
                     if !t.isEmpty && !items.contains(t) { store(items + [t]) }
                 }
-        }
+        }.lockedByCompany(section, key)
     }
 
     private func store(_ list: [String]) { save(m, section, key, list, agent: agent) }
@@ -198,7 +235,7 @@ struct CallAppsSetting: View {
                     adding = ""
                     if !t.isEmpty && !items.contains(t) { store(items + [t]) }
                 }
-        }
+        }.lockedByCompany("meeting", "apps")
     }
 
     private func store(_ list: [String]) { save(m, "meeting", "apps", list, agent: false) }
@@ -231,7 +268,7 @@ struct FolderListSetting: View {
             Button("Add folder…") {
                 if let p = chooseFolder(), !items.contains(p) { store(items + [p]) }
             }.buttonStyle(GhostButton())
-        }
+        }.lockedByCompany(section, key)
     }
 
     private func store(_ list: [String]) { save(m, section, key, list, agent: agent) }
@@ -248,7 +285,7 @@ struct FolderSetting: View {
                 .font(Night.font(11)).foregroundStyle(Night.innerMeta).lineLimit(1).truncationMode(.middle)
                 .frame(maxWidth: 220, alignment: .trailing)
             Button("Choose…") { if let p = chooseFolder() { m.set(section, key, p) } }.buttonStyle(GhostButton())
-        }
+        }.lockedByCompany(section, key)
     }
 }
 

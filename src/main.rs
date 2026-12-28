@@ -3,10 +3,12 @@
 
 mod agent;
 mod app;
+mod ask;
 mod attach;
 mod audio;
 mod background;
 mod calls;
+mod callview;
 mod config;
 mod control;
 mod diarize;
@@ -17,9 +19,12 @@ mod heard;
 #[cfg(test)]
 mod eval;
 mod focus;
+mod folders;
+mod keep;
 mod live;
 mod logfile;
 mod mac_words;
+mod managed;
 mod mask;
 mod llm;
 mod meeting;
@@ -27,29 +32,37 @@ mod myvoice;
 mod mention;
 mod models;
 mod notes;
+mod naming;
 mod notes_mcp;
 mod os;
 mod overlay;
+mod peer;
 mod permissions;
 mod platform;
 mod prices;
 mod profiles;
+mod recall;
 mod recover;
+mod ringing;
 mod room;
 mod roster;
 mod samples;
 mod serve;
 mod setup;
 mod shortcut;
+mod signer;
+mod speaking;
 #[cfg(test)]
 mod snapshot;
 mod stats;
 mod status;
 mod stt;
+mod tasks;
 mod theme;
 mod title;
 mod transcript;
 mod update;
+mod usage;
 mod ui;
 mod voice;
 mod voices;
@@ -142,6 +155,12 @@ enum Command {
         #[arg(long)]
         days: Option<i64>,
     },
+    /// Sharing how whisp is doing with its developer, as numbers only: `on`, `off`, or nothing to
+    /// see whether it is on and exactly what today's report would hold.
+    Usage {
+        #[arg(value_parser = ["on", "off"])]
+        share: Option<String>,
+    },
     /// Show what the calling apps are doing right now (call or not, which processes).
     Calls,
     /// Dump what the Teams window shows to Accessibility, to find captions and speaker names.
@@ -163,6 +182,12 @@ enum Command {
     },
     /// Check models, permissions and settings.
     Doctor,
+    /// What your company decided for whisp on this computer, or what a file would decide
+    /// (docs/companies.md).
+    Managed {
+        /// A file to check before it is rolled out.
+        file: Option<PathBuf>,
+    },
     /// The dictation overlay window (started by whisp itself).
     #[command(hide = true)]
     Overlay,
@@ -260,7 +285,7 @@ enum Command {
         /// Make a zip of the last 3 days of logs and your settings, on the Desktop.
         #[arg(long)]
         bundle: bool,
-        /// With --bundle: also the last few things you said to the agent, as audio (to check what was heard).
+        /// With --bundle: also the last few things you said to the agent, as audio (kept while `[logs] words` is on).
         #[arg(long, requires = "bundle")]
         recordings: bool,
         /// Also print the last N lines of today's log.
@@ -328,6 +353,17 @@ enum AppAction {
 
 #[derive(Subcommand)]
 enum NotesAction {
+    /// Ask about your meetings in your own words; the answer names the lines it comes from.
+    Ask {
+        /// e.g. what did Asha tell me about the release
+        question: Vec<String>,
+        /// Show the passages an answer would be made from, and ask for none.
+        #[arg(long)]
+        passages: bool,
+        /// JSON, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
     /// Meetings, newest first.
     List {
         /// Only meetings on or after this day (YYYY-MM-DD, today, yesterday, or days back).
@@ -465,9 +501,9 @@ fn look_all() -> Result<()> {
 }
 
 fn main() {
+    use std::io::IsTerminal;
     let mut cli = Cli::parse();
     if cli.command.is_none() {
-        use std::io::IsTerminal;
         cli.command = Some(if std::io::stdout().is_terminal() { Command::Ui } else { Command::Run { no_meetings: false, serve: false } });
     }
     let level = if cli.verbose { log::LevelFilter::Debug } else { log::LevelFilter::Info };
@@ -488,8 +524,9 @@ fn main() {
                 .build(),
         )
     };
+    let watched = matches!(cli.command, Some(Command::Ui | Command::Run { serve: true, .. })) || (!background && std::io::stderr().is_terminal());
     let who = if background { "background" } else { cli.command.as_ref().map_or("cli", Command::log_name) };
-    if log::set_boxed_logger(Box::new(logfile::Tee::new(inner, level, who))).is_ok() {
+    if log::set_boxed_logger(Box::new(logfile::Tee::new(inner, watched, level, who))).is_ok() {
         log::set_max_level(level);
     }
     logfile::log_panics();
@@ -507,6 +544,7 @@ fn main() {
 fn real_main(cli: Cli) -> Result<()> {
     let cfg = Arc::new(Config::load(cli.config.as_deref())?);
     config::set_live(cfg.clone());
+    folders::close_own(&cfg);
     let command = cli.command.unwrap_or(Command::Ui);
     match command {
         Command::InitConfig => {
@@ -579,6 +617,7 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("cost         ${:.4} estimated", s.cost_usd);
             Ok(())
         }
+        Command::Usage { share } => usage::command(&cfg, cli.config.as_deref(), share.as_deref()),
         Command::TestLlm => {
             let llm = llm::from_config(&cfg.llm, runtime())?;
             print!("{}", llm.ping()?);
@@ -614,6 +653,7 @@ fn real_main(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Doctor => doctor(&cfg),
+        Command::Managed { file } => managed::command(file.as_deref()),
         Command::Sync { folder, people, no_people, off } => {
             let people = (people || no_people).then_some(people);
             setup::sync_command(&cfg, cli.config.as_deref(), folder, people, off)
@@ -689,6 +729,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
         Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
+        Command::Notes { action: NotesAction::Ask { question, passages, json } } => notes_ask(&cfg, &question.join(" "), passages, json),
         Command::Notes { action } => notes_command(&cfg.meeting.notes_dir, action),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
@@ -800,7 +841,8 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     if cfg.update.auto.trim() != "off" {
         runtime().spawn(models::hindi_when_heard(cfg.models.clone(), stt.clone()));
     }
-    setup::in_background(config_file);
+    setup::in_background(config_file.clone());
+    usage::in_background(config_file);
     if cfg.update.auto.trim() != "off" {
         prices::refresh_in_background();
     }
@@ -825,7 +867,9 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
         // A recording cut off last time (a crash, an update) still gets its note.
         let (cfg, llm) = (cfg.clone(), llm.clone());
         std::thread::Builder::new().name("whisp-recover".into()).spawn(move || {
-            recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
+            voices::tidy_sidecars(&cfg.meeting.notes_dir);
+            recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title, date| llm.notes(transcript, title, date, &cfg.meeting.my_name), serve::meetings_changed);
+            keep::watch()
         })?;
     }
     let switch = agent.clone();
@@ -876,7 +920,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
                         let _ = key_tx.send(k);
                     }
                     platform::Hit::Meeting => match toggle_meeting(&manual) {
-                        Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop"),
+                        Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop", t = crate::logfile::private(&t)),
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Ok(meeting::Toggled::Widened) => {} // `toggle` never widens
                         Err(e) => log::warn!("meeting shortcut: {e:#}"),
@@ -979,8 +1023,41 @@ fn run(cfg: Arc<Config>, config_file: Option<PathBuf>, meetings: bool) -> Result
     Ok(())
 }
 
+fn notes_ask(cfg: &Config, question: &str, passages: bool, json: bool) -> Result<()> {
+    if question.trim().is_empty() {
+        anyhow::bail!("ask something, for example: whisp notes ask what did Asha say about the release");
+    }
+    let llm = llm::from_config(&cfg.llm, runtime())?;
+    if passages {
+        print!("{}", ask::passages(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question));
+        return Ok(());
+    }
+    let a = ask::ask(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question, &[])?;
+    if json {
+        println!("{}", serde_json::to_string(&a)?);
+        return Ok(());
+    }
+    if !a.text.is_empty() {
+        println!("{}", a.text);
+    }
+    for c in &a.cautions {
+        println!("\nNote: {c}");
+    }
+    if !a.sources.is_empty() {
+        println!("\nFrom {} meetings looked through:", a.looked_at);
+    }
+    for s in &a.sources {
+        let guess = if s.sure == Some(recall::Sure::Guessed) { "?" } else { "" };
+        let who = s.who.as_ref().map(|w| format!("{w}{guess}: ")).unwrap_or_default();
+        let part = s.at.clone().or_else(|| s.section.clone().filter(|x| !x.is_empty())).unwrap_or_else(|| "notes".into());
+        println!("[{}] {}, {}, {part}\n    {who}{}", s.n, s.title, recall::spoken_date(&s.date), s.quote);
+    }
+    Ok(())
+}
+
 fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
     match action {
+        NotesAction::Ask { .. } => unreachable!("answered with the model's settings"),
         NotesAction::List { since, until, limit, json } => {
             let all: Vec<_> = notes::list(dir).into_iter().filter(|m| notes::in_range(m, since.as_deref(), until.as_deref())).collect();
             if all.is_empty() && !json {
@@ -1109,7 +1186,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     print!("{rendered}");
     if notes {
         let title = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        println!("\n{}", llm.notes(&rendered, &title, &cfg.meeting.my_name)?.text);
+        println!("\n{}", llm.notes(&rendered, &title, "", &cfg.meeting.my_name)?.text);
     }
     Ok(())
 }
@@ -1117,6 +1194,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
 fn doctor(cfg: &Config) -> Result<()> {
     let ok = |b: bool| if b { "✓" } else { "✗" };
     println!("config     {}", config::config_path().display());
+    managed::doctor().iter().for_each(|l| println!("{l}"));
     for f in models::wanted(&cfg.models) {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());

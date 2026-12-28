@@ -7,6 +7,19 @@ use super::*;
 
 const RATE: f32 = audio::WHISPER_RATE as f32;
 
+fn source(mic: &SharedBuffer) -> Source {
+    Source::Wake(wake::Capture::of(mic.clone()))
+}
+
+pub(super) fn open(s: &mut Session, mic: &SharedBuffer, id: u64, kind: Kind) {
+    let hearing = Hearing { cfg: s.cfg.clone(), stt: s.stt.clone(), around: s.around.clone(), kind, voice: Is::Unsure, answer: false };
+    let source = source(mic);
+    let meter = MeterStop(Default::default());
+    let listen = s.listen(&hearing, &source, &meter.0);
+    let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
+    s.recording = Some(Recording { id, kind, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen });
+}
+
 struct Office {
     s: Session,
     rx: Receiver<Event>,
@@ -36,18 +49,9 @@ impl Office {
         Self { s, rx, mic: SharedBuffer::new(audio::WHISPER_RATE), read, quick: true }
     }
 
-    fn source(&self) -> Source {
-        Source::Wake(wake::Capture::of(self.mic.clone()))
-    }
-
     /// A recording that has gone on for a while, and that nothing has ended yet.
     fn open(&mut self, kind: Kind) {
-        let hearing = Hearing { cfg: self.s.cfg.clone(), stt: self.s.stt.clone(), around: self.s.around.clone(), kind, voice: Is::Unsure, answer: false };
-        let source = self.source();
-        let meter = MeterStop(Default::default());
-        let listen = self.s.listen(&hearing, &source, &meter.0);
-        let (free, spoke) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicBool::new(true)));
-        self.s.recording = Some(Recording { id: 1, kind, began: Instant::now(), source, _meter: meter, free, spoke, hearing, listen });
+        open(&mut self.s, &self.mic, 1, kind);
     }
 
     /// What the meter does, without waiting for it: hears `sound` as it comes in. What that came to.

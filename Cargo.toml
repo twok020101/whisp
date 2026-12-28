@@ -1,6 +1,6 @@
 [package]
 name = "whisp"
-version = "2.9.1"
+version = "2.9.2"
 edition = "2021"
 description = "Local dictation and meeting notes for macOS, Windows and Linux. Speech stays on your computer; only text goes to your organization's model (Bedrock)."
 license = "MIT"
@@ -45,6 +45,10 @@ bzip2 = "0.4"
 tar = "0.4"
 unicode-width = "0.2"
 
+# Who is at the other end of a socket (src/peer.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 hound = "3"
 
@@ -81,6 +85,7 @@ x11rb = { version = "0.13", features = ["xinput", "xtest"] }
 wasapi = "0.29"
 # Shortcuts, pasting, window titles, and whether desktop apps may use the microphone.
 windows-sys = { version = "0.61", features = [
+    "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_IO",

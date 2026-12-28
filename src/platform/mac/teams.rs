@@ -8,20 +8,11 @@ use std::time::{Duration, Instant};
 
 use accessibility_sys::{AXUIElementCreateApplication, AXUIElementSetMessagingTimeout};
 
-use super::probe::{as_text, children, copy_attr, elements, enable_tree, teams_pids, Element};
+use super::probe::{elements, enable_tree, teams_pids, Element};
+use super::tiles::Reader;
+use crate::callview;
+use crate::ringing::{self, Clock};
 
-/// Controls only a meeting window has, by their ids in new Teams: Leave, the microphone
-/// button and the call clock (also in the small window Teams shows when you look elsewhere).
-const CALL_IDS: &[&str] = &["hangup-button", "microphone-button", "call-duration-custom"];
-/// While you share your screen, Teams offers to stop it: its Share button changes and a small
-/// sharing bar appears. Matched at the start of a button's title or description, any case.
-const SHARING_MARKS: &[&str] = &["stop sharing", "stop presenting"];
-const SHARING_IDS: &[&str] = &["stop-sharing-button", "stop-presenting-button", "share-stop-button"];
-/// The panel Teams fills when live captions are on: one group per caption, the speaker's name
-/// then what they said, each an AXStaticText.
-const CAPTIONS_TITLE: &str = "Live Captions";
-/// What every participant tile's title carries.
-const TILE_MARKS: &[&str] = &["Context menu is available", "Has context menu"];
 /// One window is not searched past this; a big chat window counts as unreadable.
 const MAX_NODES: usize = 6_000;
 const MAX_DEPTH: usize = 40;
@@ -36,6 +27,8 @@ static LAST: Mutex<Option<(Instant, View)>> = Mutex::new(None);
 struct View {
     /// A window shows a meeting; `None` when that could not be told.
     in_call: Option<bool>,
+    /// The call's clock; `None` when that could not be told.
+    clock: Option<Clock>,
     /// The meeting's participant tiles, when the meeting window was read to the end.
     tiles: Option<Vec<String>>,
     /// The title of the window showing the meeting.
@@ -77,6 +70,12 @@ pub fn teams_call_window() -> Option<bool> {
     view().in_call
 }
 
+/// The call's clock, which runs once someone has answered. `None` when no meeting window could be
+/// read to the end, or the clock's text is not a time.
+pub fn teams_clock() -> Option<Clock> {
+    view().clock
+}
+
 /// Whether you are sharing your screen in Teams (false when that can't be read).
 pub fn teams_sharing() -> bool {
     view().sharing
@@ -98,98 +97,16 @@ pub fn teams_title() -> Option<String> {
     view().title
 }
 
-struct Scan {
-    call: bool,
-    sharing: bool,
-    captions: Option<Vec<(String, String)>>,
-    tiles: Vec<String>,
-    complete: bool,
-}
-
-fn scan(window: Element) -> Scan {
-    let started = Instant::now();
-    let mut out = Scan { call: false, sharing: false, captions: None, tiles: Vec::new(), complete: false };
-    let mut stack = vec![(window, 0usize)];
-    let mut nodes = 0;
-    while let Some((el, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > MAX_NODES || started.elapsed() > WINDOW_BUDGET {
-            return out;
-        }
-        let id = copy_attr(el.0, "AXDOMIdentifier").as_ref().and_then(as_text);
-        if !out.call {
-            out.call = id.as_deref().is_some_and(|id| CALL_IDS.contains(&id));
-        }
-        let title = copy_attr(el.0, "AXTitle").as_ref().and_then(as_text);
-        if !out.sharing {
-            let says_stop = |t: &str| {
-                let t = t.trim().to_lowercase();
-                SHARING_MARKS.iter().any(|m| t.starts_with(m))
-            };
-            out.sharing = id.as_deref().is_some_and(|id| SHARING_IDS.contains(&id))
-                || title.as_deref().is_some_and(says_stop)
-                || copy_attr(el.0, "AXDescription").as_ref().and_then(as_text).as_deref().is_some_and(says_stop);
-        }
-        if title.as_deref() == Some(CAPTIONS_TITLE) {
-            out.captions = Some(read_captions(el));
-            continue;
-        }
-        if let Some(title) = title {
-            if TILE_MARKS.iter().any(|m| title.contains(m)) {
-                out.tiles.push(title);
-                continue; // a tile's insides are its name again and its icons
-            }
-        }
-        if depth < MAX_DEPTH {
-            stack.extend(children(el.0).into_iter().map(|c| (c, depth + 1)));
-        }
-    }
-    out.complete = true;
-    out
-}
-
-fn role(el: &Element) -> Option<String> {
-    copy_attr(el.0, "AXRole").as_ref().and_then(as_text)
-}
-
-/// The captions inside the "Live Captions" panel: every group whose first two children are
-/// texts (the speaker, then the words).
-fn read_captions(panel: Element) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let mut stack = vec![(panel, 0usize)];
-    let mut nodes = 0;
-    while let Some((el, depth)) = stack.pop() {
-        nodes += 1;
-        if nodes > 2_000 {
-            break;
-        }
-        let kids = children(el.0);
-        let texts: Vec<String> = kids
-            .iter()
-            .take(2)
-            .filter(|k| role(k).as_deref() == Some("AXStaticText"))
-            .filter_map(|k| copy_attr(k.0, "AXValue").as_ref().and_then(as_text))
-            .collect();
-        if kids.len() >= 2 && texts.len() == 2 {
-            out.push((texts[0].trim().to_owned(), texts[1].trim().to_owned()));
-            continue;
-        }
-        if depth < 12 {
-            // Pushed in reverse, so captions come out in screen order (oldest first).
-            stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
-        }
-    }
-    out
-}
-
 fn read() -> View {
     if !super::accessibility_trusted(false) {
         return View::default();
     }
+    let reader = Reader::new();
     let mut windows = 0;
     let mut all_complete = true;
     let mut call = false;
     let mut call_complete = true;
+    let mut clocks = Vec::new();
     let mut tiles = Vec::new();
     let mut sharing = false;
     let mut captions = None;
@@ -201,18 +118,25 @@ fn read() -> View {
         enable_tree(app.0);
         for window in elements(app.0, "AXWindows") {
             windows += 1;
-            let name = copy_attr(window.0, "AXTitle").as_ref().and_then(as_text);
-            let s = scan(window);
-            all_complete &= s.complete;
-            sharing |= s.sharing;
-            if s.captions.is_some() {
-                captions = s.captions;
+            let Some(g) = reader.grab(&window, MAX_NODES, MAX_DEPTH, Instant::now() + WINDOW_BUDGET) else {
+                all_complete = false;
+                continue;
+            };
+            let w = callview::teams_window(&g.tree);
+            all_complete &= g.whole;
+            sharing |= w.sharing;
+            if w.captions.is_some() {
+                captions = w.captions;
             }
-            if s.call {
+            if w.in_call {
                 call = true;
-                title = title.or(name.filter(|n| !n.trim().is_empty()));
-                call_complete &= s.complete;
-                tiles.extend(s.tiles);
+                title = title.or(g.tree.nodes.first().map(|n| n.title.clone()).filter(|t| !t.trim().is_empty()));
+                call_complete &= g.whole;
+                clocks.push(match &w.clock {
+                    Some(texts) => ringing::read_clock(texts),
+                    None => g.whole.then_some(Clock::NotYet),
+                });
+                tiles.extend(w.tiles);
             }
         }
     }
@@ -223,5 +147,5 @@ fn read() -> View {
     } else {
         None
     };
-    View { in_call, tiles: (call && call_complete).then_some(tiles), title, sharing, captions }
+    View { in_call, clock: ringing::over_windows(&clocks), tiles: (call && call_complete).then_some(tiles), title, sharing, captions }
 }

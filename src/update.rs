@@ -102,7 +102,7 @@ pub async fn install(to: Version) -> Result<String> {
             let spec = format!("whisp-cli@{to}");
             let out = tokio::task::spawn_blocking(move || {
                 let aside = Aside::make_way()?;
-                let out = crate::os::npm().args(["install", "-g", &spec]).output();
+                let out = crate::os::npm().args(["install", "-g", "--ignore-scripts", &spec]).output();
                 drop(aside);
                 out.context("running npm (is Node.js on your PATH?)")
             })
@@ -205,8 +205,8 @@ fn tidy_in(dir: &Path) {
     }
 }
 
-/// Downloads the release archive for this computer, checks the binary inside runs and reports the
-/// right version, then swaps it in place (a rename, so a running whisp keeps working).
+/// Downloads the release archive for this computer, checks that the binary inside is signed by whoever
+/// signed this one, runs and reports the right version, then swaps it in place (a rename, so a running whisp keeps working).
 async fn replace_binary(path: &Path, to: Version) -> Result<()> {
     let name = archive(std::env::consts::OS, std::env::consts::ARCH, to)?;
     let url = format!("{RELEASES_URL}/v{to}/{name}");
@@ -226,6 +226,7 @@ async fn replace_binary(path: &Path, to: Version) -> Result<()> {
             bail!("could not unpack {url}");
         }
         let new = work.join(format!("whisp{}", std::env::consts::EXE_SUFFIX));
+        crate::signer::check(&new, path)?;
         let out = std::process::Command::new(&new).arg("--version").output().context("running the new whisp")?;
         let said = String::from_utf8_lossy(&out.stdout);
         if !said.contains(&to.to_string()) {
@@ -335,6 +336,10 @@ pub async fn background(settings: Update) {
 
 /// `whisp update [--check]`.
 pub async fn command(check_only: bool) -> Result<()> {
+    if !check_only && crate::config::live().is_some_and(|c| c.update.auto.trim() == "off") {
+        // Switched off by the company, not by you: its administrators install new versions.
+        crate::managed::may_change("update", "auto")?;
+    }
     let current = Version::current();
     let latest = latest().await?;
     let _ = std::fs::write(state_path(), serde_json::to_vec(&State { checked_at: now(), latest: latest.to_string() })?);

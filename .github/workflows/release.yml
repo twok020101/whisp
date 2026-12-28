@@ -12,6 +12,7 @@ name: CI and release
 #    whisp-cli-linux-x64, whisp-cli-win32-x64).
 #    Installed copies of whisp pick the new version up by themselves (see src/update.rs).
 # npm trusts this file by name (release.yml), so don't rename it.
+# Actions are named by commit, here and in the other workflows: a tag can be moved to other code.
 on:
   push:
     branches: [main]
@@ -43,7 +44,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       ref: ${{ steps.v.outputs.ref }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: v
         env:
           WANT: ${{ inputs.release }}
@@ -93,19 +94,17 @@ jobs:
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+      - run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
       # whisper.cpp is compiled for the very processor it is built on, and the runners differ: one
       # that gets another's build from the cache stops at an unknown instruction.
       - name: Which processor
         id: cpu
         run: echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ steps.cpu.outputs.flags }}
       - run: cargo test --workspace --locked
@@ -127,7 +126,7 @@ jobs:
       # separate mlx.metallib. Build it into a known place so it can ship with the release.
       MLX_RS_METAL_PATH: ${{ github.workspace }}/target/mlx-metal
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
       - name: Version matches Cargo.toml
@@ -135,8 +134,8 @@ jobs:
         run: |
           have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           test "$VERSION" = "$have" || { echo "::error::Releasing $VERSION but Cargo.toml says $have"; exit 1; }
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Metal compiler
         if: matrix.arch == 'arm64'
         # Newer Xcode ships the Metal toolchain as a separate download.
@@ -186,12 +185,20 @@ jobs:
           echo "WHISP_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
       - name: Whisp.app
         run: ARCH="${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" app/build.sh target/release/whisp target/app
+      - name: Sign the terminal's whisp like the app
+        # The app's engine takes orders only from a program with its own signature (src/peer.rs).
+        if: env.WHISP_SIGN_IDENTITY
+        run: |
+          codesign --force --sign "$WHISP_SIGN_IDENTITY" --keychain "$WHISP_SIGN_KEYCHAIN" --identifier dev.whisp.cli target/release/whisp
+          for f in target/release/whisp target/app/Whisp.app target/app/Whisp.app/Contents/Helpers/whisp; do
+            codesign --verify --strict -R "=certificate leaf = H\"$WHISP_SIGN_IDENTITY\"" "$f"
+          done
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"
           npm/make-platform-package.sh "$v" "darwin-${{ matrix.arch }}" target/release/whisp "dist/npm-darwin-${{ matrix.arch }}" target/app/Whisp.app
           tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: whisp-${{ matrix.arch }}
           path: dist/
@@ -209,11 +216,11 @@ jobs:
       # AVX2, which src/stt.rs checks before it loads a model.
       GGML_NATIVE: "OFF"
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --locked
       - run: .github/vulkan-sdk.sh
       - run: cargo build --release --locked --features vulkan
@@ -225,7 +232,7 @@ jobs:
           "$SYSTEMROOT/System32/tar.exe" -a -cf "dist/whisp-$v-windows-x64.zip" -C target/release whisp.exe
       - name: Installs through npm and starts
         run: npm/try-install.sh dist/npm-win32-x64
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: whisp-windows
           path: dist/
@@ -245,14 +252,20 @@ jobs:
       GGML_NATIVE: "OFF"   # as in `windows`
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config xz-utils
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Rust
+        # The runner has rustup, this container doesn't.
+        run: |
+          curl -fsSO --retry 3 https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+          echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init" | sha256sum -c -
+          chmod +x rustup-init && ./rustup-init -y --profile minimal --default-toolchain stable && rm rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: .github/vulkan-sdk.sh
       - run: cargo build --release --locked --features vulkan
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Package
@@ -262,7 +275,7 @@ jobs:
           tar -czf "dist/whisp-$v-linux-x64.tar.gz" -C target/release whisp
       - name: Installs through npm and starts
         run: npm/try-install.sh dist/npm-linux-x64
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: whisp-linux
           path: dist/
@@ -279,10 +292,10 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       TAG: v${{ needs.prepare.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.ref }}
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: dist
           merge-multiple: true
@@ -290,7 +303,7 @@ jobs:
         # Artifacts don't keep file modes, so the binaries arrive as 644. npm then packs them
         # that way, and the launcher's spawn fails with EACCES (whisp-cli 0.3.1).
         run: chmod 755 dist/npm-*/bin/*
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
@@ -303,7 +316,7 @@ jobs:
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |
-          npm install -g npm@latest
+          npm install -g npm@12.2.3
           v="$VERSION"
           publish() {  # skips a version that is already on npm (e.g. published by hand)
             name="$(node -p "require('./package.json').name")"

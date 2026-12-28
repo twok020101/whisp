@@ -4,15 +4,17 @@
 //! thinking: a rule reads them and whisp acts in a few milliseconds, where a round trip to the
 //! model takes seconds. Only what is certain is done here. Anything that could be read two
 //! ways, names two things, or that the safety rules would ask about first goes to the model
-//! as before.
+//! as before. The errands of every day (`everyday`) are the exception to the last: they bring
+//! their own question.
 
 use std::time::Instant;
 
 use serde_json::json;
 
+use super::everyday::{said, Errand};
 use super::policy::Verdict;
 use super::projects::squash;
-use super::tools::Toolbox;
+use super::tools::{Toolbox, DECLINED};
 use super::uiplan::{Act, Node, Scope};
 
 /// What a request is, when a rule can tell.
@@ -24,12 +26,28 @@ pub enum Quick {
     Keys { combo: &'static str, browser: bool },
     /// Maybe the name of a menu command of the app in front: these words, in order.
     Menu(Vec<String>),
+    /// Everyday errands with ready-made steps: a song, a file, a message to one person.
+    Errand(Errand),
 }
 
 /// What was done, for the record and for the model's next turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Done {
     pub what: String,
+    /// What to tell them, when they can't see or hear the result.
+    pub say: String,
+    /// They said no, or nothing, when asked: nothing went out.
+    pub declined: bool,
+    /// It went through a tool, which has put it in the activity already.
+    pub kept: bool,
+}
+
+/// How a request went that a rule took on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ran {
+    Done(Done),
+    /// Begun, and it needs thought now: what was tried and what came of it, for the model.
+    Tried(String),
 }
 
 const LEAD: &[&str] = &["hey", "ok", "okay", "please", "can you", "could you", "would you", "will you", "just", "kindly", "now"];
@@ -100,6 +118,10 @@ fn app_words(rest: &str) -> Option<String> {
 
 /// Reads a request. `None` when no rule fits: the model decides.
 pub fn parse(text: &str) -> Option<Quick> {
+    // "Can you play…?" is no question.
+    if let Some(errand) = said::read(text) {
+        return Some(Quick::Errand(errand));
+    }
     // A question wants an answer, never a key press.
     if text.contains('?') {
         return None;
@@ -132,6 +154,12 @@ pub fn parse(text: &str) -> Option<Quick> {
         return None;
     }
     Some(Quick::Menu(words))
+}
+
+/// Whether a rule knows what these words ask for. A menu command is only a guess until the
+/// menus are read, so it doesn't count.
+pub fn by_rule(text: &str) -> bool {
+    matches!(parse(text), Some(Quick::Open(_) | Quick::Keys { .. } | Quick::Errand(_)))
 }
 
 /// The one installed app a spoken name means, or `None` when it could be several or none.
@@ -198,10 +226,31 @@ pub fn open_app(spoken: &str, tools: &Toolbox) -> Option<Done> {
     };
     let out = tools.call("open", &json!({ "target": target }));
     if out.error {
-        log::info!("agent: could not open {target} by rule ({}), so the model decides", out.text.lines().next().unwrap_or(""));
+        log::info!("agent: could not open {target} by rule ({}), so the model decides", crate::logfile::private(out.text.lines().next().unwrap_or("")));
         return None;
     }
-    Some(Done { what: out.text.lines().next().unwrap_or("").to_owned() })
+    Some(Done { kept: true, ..done(out.text.lines().next().unwrap_or("").to_owned()) })
+}
+
+fn done(what: String) -> Done {
+    Done { what, say: String::new(), declined: false, kept: false }
+}
+
+/// Runs an errand the way the model would, through the same tool and its checks.
+fn errand(errand: &Errand, tools: &Toolbox) -> Ran {
+    let input = serde_json::to_value(errand).unwrap_or_default();
+    let out = tools.call("everyday", &input);
+    // Said while it ran, or "no, make it Thursday": that needs the model, whatever came of it.
+    let more = out.text.contains("<meanwhile>");
+    if !out.error && !more {
+        let (what, say) = out.text.split_once("\nSay: ").unwrap_or((&out.text, ""));
+        return Ran::Done(Done { say: say.trim().to_owned(), kept: true, ..done(what.trim().to_owned()) });
+    }
+    let declined = [DECLINED, "Not done: nobody answered"].iter().any(|s| out.text.starts_with(s));
+    if declined && !more {
+        return Ran::Done(Done { declined: true, kept: true, ..done(out.text) });
+    }
+    Ran::Tried(format!("whisp {} with `everyday` {input}. {}: {}", if out.error { "already tried this" } else { "already did this" }, if out.error { "It stopped" } else { "Result" }, out.text))
 }
 
 fn is_browser(app: &str) -> bool {
@@ -211,10 +260,17 @@ fn is_browser(app: &str) -> bool {
 
 /// Does the request if a rule covers it and nothing about it needs a question. `None` leaves
 /// it to the model, with nothing done.
-pub fn run(text: &str, tools: &Toolbox) -> Option<Done> {
+pub fn run(text: &str, tools: &Toolbox) -> Option<Ran> {
     let started = Instant::now();
     let quick = parse(text)?;
-    let done = match &quick {
+    let ran = match &quick {
+        Quick::Errand(e) => match errand(e, tools) {
+            Ran::Done(done) => done,
+            tried => {
+                log::info!("agent: an errand by rule needs the model after {} ms", started.elapsed().as_millis());
+                return Some(tried);
+            }
+        },
         Quick::Open(spoken) => open_app(spoken, tools)?,
         Quick::Keys { combo, browser } => {
             let front = front_app(tools)?;
@@ -225,13 +281,13 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Done> {
                 return None;
             }
             tools.screen.keys(combo).ok()?;
-            Done { what: format!("pressed {combo} in {front}") }
+            done(format!("pressed {combo} in {front}"))
         }
         Quick::Menu(words) => {
             let front = front_app(tools)?;
             let nodes = tools.screen.snapshot(&front, Scope::Menubar).ok()?;
             let Some(item) = menu_command(&nodes, words) else {
-                log::info!("agent: no menu command \"{}\" in {front} (looked for {} ms)", words.join(" "), started.elapsed().as_millis());
+                log::info!("agent: no menu command \"{}\" in {front} (looked for {} ms)", crate::logfile::private(words.join(" ")), started.elapsed().as_millis());
                 return None;
             };
             // Send, Delete, Empty Trash and the like are never done from here: the model's
@@ -240,11 +296,19 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Done> {
                 return None;
             }
             tools.screen.perform(&front, item.id, &Act::Press).ok()?;
-            Done { what: format!("chose the menu command \"{}\" in {front}", item.title) }
+            done(format!("chose the menu command \"{}\" in {front}", item.title))
         }
     };
-    log::info!("agent: {} by rule, without the model, in {} ms", done.what, started.elapsed().as_millis());
-    Some(done)
+    log::info!("agent: {} by rule, without the model, in {} ms", crate::logfile::private(&ran.what), started.elapsed().as_millis());
+    Some(Ran::Done(ran))
+}
+
+/// Whether `run` would do this. It is only looked up, and nothing is done.
+pub fn knows(text: &str, tools: &Toolbox) -> bool {
+    match parse(text) {
+        Some(Quick::Menu(words)) => front_app(tools).and_then(|front| tools.screen.snapshot(&front, Scope::Menubar).ok()).is_some_and(|nodes| menu_command(&nodes, &words).is_some()),
+        quick => quick.is_some(),
+    }
 }
 
 /// The app in front, unless it is whisp's own window: keys and menus are for the user's app.
@@ -397,7 +461,7 @@ mod tests {
         // Mac the `open` tool is real, and a test must not start apps on someone's machine.)
         if !cfg!(target_os = "macos") {
             let opened = run("open Chrome", &b.tools).expect("opens");
-            assert!(opened.what.contains("Google Chrome"), "{opened:?}");
+            assert!(matches!(&opened, Ran::Done(d) if d.what.contains("Google Chrome")), "{opened:?}");
         }
         assert!(run("open Wakanda", &b.tools).is_none());
         // The fake screen's front app is Finder: no browser, so no tab keys; scrolling is fine.
@@ -412,5 +476,63 @@ mod tests {
         let log = screen.log();
         assert_eq!(log, ["keys pagedown", "Press Finder/MenuItem \"Export as PDF…\""], "{log:?}");
         let _ = std::fs::remove_dir_all(&b.dir);
+    }
+
+    fn ran(text: &str, b: &crate::agent::tools::testing::Bench) -> Ran {
+        run(text, &b.tools).expect("a rule takes it")
+    }
+
+    #[test]
+    fn a_plain_message_is_sent_by_rule_after_a_yes() {
+        use crate::agent::everyday::chat::tests::FakeChat;
+        const SAID: &str = "Message Asha on Teams saying I'll be ten minutes late.";
+        let screen = Arc::new(FakeChat::new(&["Asha Rao"], "Meera Shah"));
+        let b = bench("instant-message", true, screen.clone());
+        assert!(by_rule(SAID) && !by_rule("tell Asha I'm late"));
+        assert!(matches!(ran(SAID, &b), Ran::Done(d) if d.what == "sent to Asha Rao on Microsoft Teams" && !d.declined));
+        assert_eq!(screen.sent(), [("Asha Rao".to_owned(), "I'll be ten minutes late.".to_owned())]);
+        // A plain no ends it, without a model that might try again.
+        b.front.answer.lock().unwrap().0 = crate::agent::meant::Answer::No;
+        b.tools.meanwhile.open(1, Vec::new());
+        let no = ran("message Asha on Teams saying lunch?", &b);
+        assert!(matches!(&no, Ran::Done(d) if d.declined), "{no:?}");
+        // A no with a change in it needs the model, which hears both.
+        b.front.answer.lock().unwrap().1 = "no, make it Thursday";
+        let tried = ran("message Asha on Teams saying see you Friday", &b);
+        assert!(matches!(&tried, Ran::Tried(note) if note.contains("make it Thursday") && note.contains("did not say yes")), "{tried:?}");
+        assert_eq!(screen.sent().len(), 1);
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn what_a_rule_cannot_settle_goes_to_the_model_with_what_was_found() {
+        let b = with_apps("instant-file", Arc::new(FakeScreen::new(vec![menus()], 1)));
+        let home = b.dir.join("home/Downloads");
+        std::fs::create_dir_all(&home).unwrap();
+        for name in ["zeta plan v1.xlsx", "zeta plan v2.xlsx"] {
+            std::fs::write(home.join(name), "x").unwrap();
+        }
+        let tried = ran("open the zeta plan Excel", &b);
+        assert!(matches!(&tried, Ran::Tried(note) if note.contains("v1.xlsx") && note.contains("v2.xlsx") && note.contains("already tried")), "{tried:?}");
+        std::fs::write(home.join("omega budget.pdf"), "x").unwrap();
+        // On a Mac this would show Finder.
+        if !cfg!(target_os = "macos") {
+            assert!(matches!(ran("where is the omega budget PDF?", &b), Ran::Done(d) if d.say == "It's in Downloads."));
+        }
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    /// `cargo test how_long_the_rules_take -- --ignored --nocapture`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_the_rules_take() {
+        let said = ["Open Chrome", "Play Tum Hi Ho on Spotify", "Message Asha on Teams saying I'll be ten minutes late", "open the brokerage plan Excel", "summarise what Rohan wrote about the release and tell me what is left"];
+        for text in said {
+            let started = Instant::now();
+            for _ in 0..1_000 {
+                std::hint::black_box(parse(std::hint::black_box(text)));
+            }
+            println!("{:>8.1} µs  {text}", started.elapsed().as_secs_f64() * 1e3);
+        }
     }
 }

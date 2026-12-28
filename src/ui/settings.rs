@@ -100,6 +100,7 @@ pub(crate) enum Act {
     /// Your own voiceprint (x forgets it).
     MyVoice,
     UpdateMode,
+    ShareUsage,
     Speakers,
     Captions,
     AutoRecord,
@@ -458,7 +459,7 @@ impl App {
                     None => vec![theme::label("checked once a day"), theme::dim("   whisp update checks now")],
                 };
                 let cfg_path = self.cfg_path.clone().unwrap_or_else(crate::config::config_path);
-                vec![
+                let mut rows = vec![
                     Row::new(
                         "whisp",
                         vec![Span::styled(format!("v{}", env!("CARGO_PKG_VERSION")), theme::bold(ACCENT))],
@@ -515,7 +516,21 @@ impl App {
                         "Audio is transcribed here and never sent anywhere. Usage stats count words and times, never what you said. This session's history is kept in memory only.",
                         Act::Info,
                     ),
-                ]
+                ];
+                if crate::usage::available() {
+                    let value = match self.cfg.usage.share.trim() {
+                        "yes" => Span::styled("on", theme::bold(OK)),
+                        "no" => theme::label("off"),
+                        _ => Span::styled("off   not answered yet", theme::bold(theme::SKY)),
+                    };
+                    rows.push(Row::new(
+                        "Share how whisp does",
+                        vec![value],
+                        "Once a day, sends whisp's developer numbers: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names. It shows them what to repair and what to build. whisp usage prints exactly what goes out.",
+                        Act::ShareUsage,
+                    ));
+                }
+                rows
             }
         }
     }
@@ -684,6 +699,11 @@ impl App {
                 let (mode, name) = UPDATE_MODES[i % UPDATE_MODES.len()];
                 self.save_text("update", "auto", mode, &format!("New versions: {name}"), "when whisp next starts", |c| c.update.auto = mode.into());
             }
+            Act::ShareUsage => {
+                let on = self.cfg.usage.share.trim() != "yes";
+                let (value, what) = if on { ("yes", "Sharing how whisp does: on") } else { ("no", "Sharing how whisp does: off") };
+                self.save_text("usage", "share", value, what, "from now on", |c| c.usage.share = value.into());
+            }
             Act::Speakers => {
                 let on = !self.cfg.meeting.speakers;
                 self.save_flag("meeting", "speakers", on, "Telling voices apart", "from the next call", |c| c.meeting.speakers = on);
@@ -700,7 +720,7 @@ impl App {
             }
             Act::NotesDir => {
                 let dir = self.cfg.meeting.notes_dir.clone();
-                let _ = std::fs::create_dir_all(&dir);
+                let _ = crate::folders::create(&dir);
                 crate::os::open(&dir);
             }
             Act::Voice(_) | Act::MyVoice => self.notify("x forgets this voice"),
@@ -812,6 +832,7 @@ impl App {
     fn after_save(&mut self, saved: anyhow::Result<std::path::PathBuf>, what: &str, when: &str) {
         match saved {
             Ok(_) => self.notify_tone(format!("{what} (saved, {when})"), Tone::Good),
+            Err(e) if e.is::<crate::managed::Refused>() => self.notify_tone(format!("Not changed: {e}"), Tone::Warn),
             Err(e) => self.notify_tone(format!("{what} for now, but not saved: {e:#}"), Tone::Bad),
         }
     }
@@ -833,7 +854,7 @@ impl App {
         let mut profiles = crate::profiles::Profiles::load();
         if profiles.forget(name) {
             if let Err(e) = profiles.save() {
-                log::warn!("terms {name} used not forgotten: {e:#}");
+                log::warn!("terms {name} used not forgotten: {e:#}", name = crate::logfile::private(&name));
             }
         }
         match self.voices.save() {

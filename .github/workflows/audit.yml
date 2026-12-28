@@ -1,0 +1,25 @@
+name: Known problems in dependencies
+
+# Looks every library whisp is built from up in the RustSec advisory database, once a week and when
+# the list of libraries changes. Apart from "CI and release", so a report that comes out on the day
+# of a release doesn't stop it: whoever looks after the repository decides.
+on:
+  schedule:
+    - cron: "41 5 * * 1"
+  push:
+    branches: [main]
+    paths: [Cargo.lock]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    # Copies of this repository don't need the weekly run.
+    if: github.event_name != 'schedule' || github.repository == 'twok020101/whisp'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo install cargo-audit --version 0.23.0 --locked
+      - run: cargo audit

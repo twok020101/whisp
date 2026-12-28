@@ -75,6 +75,10 @@ impl App {
             self.notify_tone(format!("Not here yet: {}", crate::agent::NOT_HERE), Tone::Info);
             return;
         }
+        if let Err(e) = crate::managed::may_change("agent", "enabled") {
+            self.notify_tone(format!("Not changed: {e}"), Tone::Warn);
+            return;
+        }
         let on = !self.agent_on();
         let saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "agent", "enabled", toml_edit::value(on));
         self.cfg = crate::config::update_live(&self.cfg, |c| c.agent.enabled = on);

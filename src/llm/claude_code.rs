@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
-use super::{accept_cleanup, cleanup_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
+use super::{accept_cleanup, cleanup_request, notes_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
 use crate::agent::claude_code::{signed_out, NotSignedIn};
 use crate::agent::shell;
 use crate::config::Llm as LlmConfig;
@@ -229,10 +229,8 @@ impl Provider for ClaudeCodeText {
         accept_cleanup(text, &out)
     }
 
-    fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String> {
-        let user = format!(
-            "Meeting: {title}\nThe person taking these notes is \"{my_name}\" (lines labelled {my_name}).\n\n<transcript>\n{transcript}\n</transcript>"
-        );
+    fn notes_with(&self, model: &str, transcript: &str, title: &str, date: &str, my_name: &str) -> Result<String> {
+        let user = notes_request(transcript, title, date, my_name);
         self.ask("notes", model, NOTES_SYSTEM, &user, Duration::from_secs(240)).context("writing meeting notes")
     }
 
@@ -241,6 +239,10 @@ impl Provider for ClaudeCodeText {
             "The person away from the keyboard is \"{my_name}\". This line just mentioned them:\n{said}\n\n<transcript>\n{recent}\n</transcript>"
         );
         self.ask("catchup", model, CATCH_UP_SYSTEM, &user, Duration::from_secs(30)).context("writing the catch-up")
+    }
+
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, _: u32, timeout: Duration) -> Result<String> {
+        self.ask(purpose, model, system, user, timeout)
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
@@ -280,6 +282,29 @@ mod tests {
 
     /// Times a cleanup through the real Claude Code, cold and started ahead.
     /// `cargo test live_cleanup -- --ignored --nocapture` on a Mac where it is signed in.
+    /// Costs tokens: `cargo test live_tasks -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_tasks() {
+        let exe = crate::agent::claude_code::find_exe().expect("claude installed");
+        let cc = ClaudeCodeText::new(exe, &LlmConfig::default());
+        let said = "[00:04] Asha (en): Morning. The payments release is on Friday, so let's see what is open.
+[00:12] Me (en): I'll share the rollback steps with everyone today.
+[00:20] Ravi? (hi): Load test ke numbers main kal shaam tak de dunga.
+[00:31] Asha (en): And the bank's test account, is it open yet?
+[00:36] Speaker 2 (en): I'll check with them and confirm by Wednesday.
+[00:48] Asha (en): Vendor contracts have to be with finance before the year closes. Somebody has to look at that.
+[00:59] Me (en): I'll move the settings page once the release is out.
+[01:08] Ravi? (en): We should probably look at the dashboards some day, no hurry.
+[01:15] Asha (en): I had sent the old report last Friday, that is done.
+[01:22] Asha (en): Good. Next sync is on the fifth of January, I'll send the invite tomorrow.
+";
+        let notes = cc.notes(said, "Payments release", "2026-12-28 10:30", "Me").unwrap();
+        println!("{}", notes.text);
+        assert!(notes.text.contains("(2026-12-29)") && notes.text.contains("(2026-12-30)") && notes.text.contains("[00:36]"));
+        assert!(!notes.text.contains("last Friday ("));
+    }
+
     #[test]
     #[ignore]
     fn live_cleanup() {

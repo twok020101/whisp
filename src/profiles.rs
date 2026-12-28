@@ -94,11 +94,11 @@ impl Profiles {
     }
 
     /// Adds one meeting: the terms each named person said. Lines under `skip` names (you, the
-    /// unnamed "Others", numbered speakers) teach nothing.
+    /// unnamed "Others", numbered speakers, names whisp isn't sure of) teach nothing.
     pub fn learn_meeting(&mut self, lines: &[Line], skip: &[&str]) -> usize {
         let mut said: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for l in lines {
-            if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || crate::voices::is_placeholder(&l.speaker) {
+            if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || crate::voices::wants_a_name(&l.speaker) {
                 continue;
             }
             let terms = said.entry(&l.speaker).or_default();

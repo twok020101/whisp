@@ -5,6 +5,7 @@
 //! older Word and rich-text files go through `textutil`, which every Mac has. Nothing is installed
 //! and nothing leaves the Mac in this step.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -13,6 +14,8 @@ use anyhow::{anyhow, bail, Context, Result};
 /// The most text taken from one document: enough for a long report, not a data dump.
 const MAX_CHARS: usize = 2_000_000;
 /// Rows wider than this are cut: nobody summarises column 300.
+/// And from one part of a file before it is cut to that: markup is several times its text.
+const MAX_BYTES: usize = 64 << 20;
 const MAX_COLUMNS: usize = 60;
 
 const PLAIN: &[&str] = &[
@@ -36,13 +39,13 @@ pub fn read(path: &Path) -> Result<String> {
         "docx" | "docm" => docx(path)?,
         "pdf" => pdf(path)?,
         e if TEXTUTIL.contains(&e) => textutil(path)?,
-        e if PLAIN.contains(&e) => String::from_utf8_lossy(&std::fs::read(path)?).into_owned(),
+        e if PLAIN.contains(&e) => String::from_utf8_lossy(&up_to(std::fs::File::open(path)?, MAX_BYTES)?).into_owned(),
         "xls" | "ppt" | "key" | "numbers" | "pages" => bail!(
             "a .{ext} file cannot be read directly. Open it in its app and read the window with look what:\"read\", paging down for more."
         ),
         _ => {
             // Anything that is text reads as text, whatever it is called.
-            let bytes = std::fs::read(path)?;
+            let bytes = up_to(std::fs::File::open(path)?, MAX_BYTES)?;
             if bytes.iter().take(4_000).any(|b| *b == 0) {
                 bail!("{} is not a kind of document that can be read as text", path.display());
             }
@@ -110,8 +113,22 @@ fn entries(zip: &Path) -> Result<Vec<String>> {
 fn entry(zip: &Path, name: &str) -> Option<String> {
     // unzip reads [ ] * ? in a name as a pattern.
     let literal: String = name.chars().flat_map(|c| if "[]*?\\".contains(c) { vec!['\\', c] } else { vec![c] }).collect();
-    let out = Command::new(unzip()).arg("-p").arg(zip).arg(literal).stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
-    (out.status.success() && !out.stdout.is_empty()).then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut unpacking = Command::new(unzip()).arg("-p").arg(zip).arg(literal).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let bytes = unpacking.stdout.take().and_then(|out| up_to(out, MAX_BYTES).ok());
+    let whole = bytes.as_ref().is_some_and(|b| b.len() < MAX_BYTES);
+    if !whole {
+        let _ = unpacking.kill();
+    }
+    let ended_well = unpacking.wait().is_ok_and(|s| s.success());
+    bytes.filter(|b| !b.is_empty() && (ended_well || !whole)).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// The start of something that may have no end worth waiting for: a small file can unpack to
+/// more than the memory holds, and a log can be that long to begin with.
+fn up_to(from: impl Read, limit: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    from.take(limit as u64).read_to_end(&mut out)?;
+    Ok(out)
 }
 
 /// The number at the end of `slide12.xml`, for putting slides and sheets in order.
@@ -665,7 +682,8 @@ fn textutil(path: &Path) -> Result<String> {
     if !cfg!(target_os = "macos") {
         bail!("reading a .{} file needs macOS", extension(path));
     }
-    let out = Command::new("/usr/bin/textutil").args(["-convert", "txt", "-stdout"]).arg(path).stdin(Stdio::null()).output().context("running textutil")?;
+    // -noload: a document from a mail must not fetch the pictures it names from the web.
+    let out = Command::new("/usr/bin/textutil").args(["-noload", "-convert", "txt", "-stdout"]).arg(path).stdin(Stdio::null()).output().context("running textutil")?;
     if !out.status.success() {
         bail!("{} could not be read: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -789,6 +807,28 @@ mod tests {
         }
         let done = Command::new("zip").arg("-qr").arg(zip).arg(".").current_dir(&stage).status().unwrap();
         assert!(done.success());
+    }
+
+    #[test]
+    fn a_part_that_unpacks_to_more_than_fits_is_cut() {
+        let d = dir("cut");
+        let file = d.join("small.docx");
+        make_zip(&file, &[("word/document.xml", &"a".repeat(MAX_BYTES + 1000)), ("word/styles.xml", "<b/>")]);
+        assert!(std::fs::metadata(&file).unwrap().len() < 1 << 20);
+        assert_eq!(entry(&file, "word/document.xml").unwrap().len(), MAX_BYTES);
+        assert_eq!(entry(&file, "word/styles.xml").as_deref(), Some("<b/>"));
+        assert_eq!(entry(&file, "word/other.xml"), None);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn rich_text_is_read_without_what_it_links_to() {
+        let d = dir("rtf");
+        let file = d.join("note.rtf");
+        std::fs::write(&file, "{\\rtf1\\ansi Quarterly plan}").unwrap();
+        assert_eq!(read(&file).unwrap(), "Quarterly plan");
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

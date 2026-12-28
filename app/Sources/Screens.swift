@@ -21,13 +21,29 @@ struct MeetingsView: View {
     @State private var tab = 0
     @State private var hits: [String]? = nil
     @State private var allSpeakers = false
+    /// The line an answer's source opened.
+    @State private var marked: String?
     /// The title being typed, while the open meeting is renamed.
     @State private var newTitle: String?
+    /// The transcript line a task was opened at.
+    @State private var taskLine: Int?
     @FocusState private var typingTitle: Bool
     /// Speakers shown before "more": a big call's would push the notes off the page.
     private let someSpeakers = 12
 
     var body: some View {
+        ScrollViewReader { page in
+            content
+                // The line can be scrolled to once its meeting is on the page.
+                .onChange(of: marked) { _, line in
+                    guard line != nil else { return }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { withAnimation { page.scrollTo("marked", anchor: .center) } }
+                }
+                .environment(\.backToAnswer, m.questions.isEmpty ? nil : { withAnimation { page.scrollTo("ask", anchor: .top) } })
+        }
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 20) {
             HStack(alignment: .bottom) {
                 PageTitle(title: "Meetings", subtitle: "Notes and transcripts of your calls and room meetings, saved as Markdown in \(folder).")
@@ -37,6 +53,11 @@ struct MeetingsView: View {
                     Label(m.meeting == nil ? "Start meeting notes" : "Stop meeting notes", systemImage: m.meeting == nil ? "record.circle" : "stop.circle")
                 }.buttonStyle(PrimaryButton())
             }
+            AskMeetings { s in
+                m.sourceLine = s.line
+                open(s.meeting)
+            }
+            .id("ask")
             HStack(alignment: .top, spacing: 20) {
                 list.frame(width: 260)
                 detail
@@ -53,6 +74,12 @@ struct MeetingsView: View {
                     if now != shown { open(now.id) }
                 } else if let now = all.first(where: { $0.date == shown.date }) ?? all.first { open(now.id) } // it got its title, and its id with it
             } else if let id = m.selectedMeeting ?? all.first?.id { open(id) }
+        }
+        .onChange(of: m.selectedLine) { _, at in if at != nil, let id = m.selectedMeeting { open(id) } }
+        .onChange(of: m.tasks) { was, now in
+            // A ticked or changed task is a changed note.
+            guard let id = contents?.meeting.id, was.filter({ $0.meeting == id }) != now.filter({ $0.meeting == id }) else { return }
+            open(id)
         }
     }
 
@@ -84,7 +111,7 @@ struct MeetingsView: View {
                                 Spacer()
                                 if meet.live { Badge(text: "Live", kind: .live) }
                             }
-                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people"]
+                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people", tasksIn(meet.id)]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(Night.font(10)).foregroundStyle(Night.innerMeta)
                         }
@@ -123,12 +150,7 @@ struct MeetingsView: View {
                     // In rows: one line of them would make a big call's page wider than the window.
                     Flow(spacing: 6) {
                         ForEach(allSpeakers ? c.meeting.speakers : Array(c.meeting.speakers.prefix(someSpeakers)), id: \.self) { s in
-                            HStack(spacing: 6) {
-                                NameChip(name: s).scaleEffect(0.8).frame(width: 20, height: 20)
-                                Text(s).font(Night.font(11)).foregroundStyle(Night.innerTitle).lineLimit(1)
-                            }
-                            .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                            SpeakerChip(name: s, canName: !c.meeting.live && s != (m.setting("meeting", "my_name") as? String ?? "Me")) { nameSpeaker(c.meeting, s, $0) }
                         }
                         if c.meeting.speakers.count > someSpeakers {
                             Button(allSpeakers ? "Show fewer" : "\(c.meeting.speakers.count - someSpeakers) more") { allSpeakers.toggle() }
@@ -137,16 +159,34 @@ struct MeetingsView: View {
                     }
                 }
                 Seg(options: [(0, "Notes"), (1, "Transcript")], selection: $tab)
+                let tasks = m.tasks.filter { $0.meeting == c.meeting.id }
+                if tab == 0, !tasks.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        SectionHead(title: "Tasks and deadlines", link: "See all") { m.screen = .tasks }
+                        TaskList(tasks: tasks, showMeeting: false)
+                    }
+                }
                 CardBox {
                     if tab == 0 {
                         if c.notes.isEmpty {
                             Text(c.meeting.live ? "Still recording. Notes are written when the meeting ends." : "No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
                         } else {
-                            Markdown(text: c.notes)
+                            Markdown(text: tasks.isEmpty ? c.notes : withoutTasks(c.notes, unless: marked), marked: marked)
                         }
                     } else {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(c.transcript.enumerated()), id: \.offset) { _, l in TranscriptLine(line: l) }
+                            let at = marked.flatMap { c.transcript.firstIndex(of: $0) }
+                            ForEach(c.transcript.indices.map { (id: "line \($0)", n: $0) }, id: \.id) { row in
+                                if row.n == at {
+                                    TranscriptLine(line: c.transcript[row.n]).marked()
+                                } else {
+                                    TranscriptLine(line: c.transcript[row.n])
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .padding(.horizontal, 8).padding(.vertical, 3)
+                                        .background(RoundedRectangle(cornerRadius: 6).fill(row.n == taskLine ? Night.bubble : .clear))
+                                        .padding(.horizontal, -8).padding(.vertical, -3)
+                                }
+                            }
                         }
                     }
                 }
@@ -155,6 +195,27 @@ struct MeetingsView: View {
         } else {
             CardBox { Text(problem.map { "This meeting can't be opened: \($0)" } ?? "Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
         }
+    }
+
+    private func tasksIn(_ id: String) -> String? {
+        let n = m.tasks.filter { $0.meeting == id && !$0.done }.count
+        return n == 0 ? nil : n == 1 ? "1 task" : "\(n) tasks"
+    }
+
+    /// The notes without their "Action items", which have their own list above; with them when an
+    /// answer's source is one of them.
+    private func withoutTasks(_ notes: String, unless source: String?) -> String {
+        var skipping = false
+        var left: [Substring] = []
+        for l in notes.split(separator: "\n", omittingEmptySubsequences: false) {
+            if l.hasPrefix("#") { skipping = l.lowercased().contains("action item") }
+            if !skipping {
+                left.append(l)
+            } else if let source, l.trimmingCharacters(in: .whitespaces) == source.trimmingCharacters(in: .whitespaces) {
+                return notes
+            }
+        }
+        return left.joined(separator: "\n")
     }
 
     /// The open meeting's title, or the field to change it.
@@ -190,6 +251,7 @@ struct MeetingsView: View {
             case .success(let v):
                 guard let id = (v as? [String: Any])?["id"] as? String else { return }
                 if hits != nil { search() } // the results name meetings by id
+                m.meetingRenamed(meet.id, to: id, title: title)
                 if m.selectedMeeting == meet.id { open(id) }
                 m.refreshMeetings()
             case .failure(let e): m.lastError = e.localizedDescription
@@ -197,16 +259,55 @@ struct MeetingsView: View {
         }
     }
 
+    private func nameSpeaker(_ meet: MeetingInfo, _ from: String, _ to: String) {
+        m.engine.request("meeting_name_speaker", ["meeting": meet.id, "from": from, "to": to]) { r in
+            switch r {
+            case .success:
+                if m.selectedMeeting == meet.id { open(meet.id) }
+                m.refreshMeetings()
+            case .failure(let e): m.lastError = e.localizedDescription
+            }
+        }
+    }
+
     private func open(_ id: String) {
-        if contents?.meeting.id != id { allSpeakers = false; newTitle = nil }
+        if contents?.meeting.id != id { allSpeakers = false; newTitle = nil; taskLine = nil }
         m.selectedMeeting = id
+        marked = nil
         m.engine.call("meeting_read", ["meeting": id], as: MeetingContents.self) { r in
             guard m.selectedMeeting == id else { return } // another was picked meanwhile
             switch r {
-            case .success(let c): contents = c; problem = nil
+            case .success(let c):
+                contents = c; problem = nil
+                if let line = m.sourceLine {
+                    m.sourceLine = nil
+                    tab = c.transcript.contains(line) ? 1 : 0
+                    marked = line
+                    taskLine = nil
+                } else {
+                    showLine(c)
+                }
             case .failure(let e): contents = nil; problem = e.localizedDescription
             }
         }
+    }
+
+    /// Opens the transcript at the line a task was said in.
+    private func showLine(_ c: MeetingContents) {
+        guard let at = m.selectedLine.flatMap(seconds) else { return }
+        m.selectedLine = nil
+        let line = c.transcript.lastIndex { l in l.dropFirst().split(separator: "]").first.flatMap { seconds(String($0)) }.map { $0 <= at } ?? false }
+        guard let line else { return }
+        tab = 1
+        taskLine = line
+        // Once the transcript is laid out.
+        DispatchQueue.main.async { m.rowInView = "line \(line)" }
+    }
+
+    /// "12:40" → 760.
+    private func seconds(_ clock: String) -> Int? {
+        let parts = clock.split(separator: ":").map { Int($0) }
+        return parts.isEmpty || parts.contains(nil) ? nil : parts.reduce(0) { $0 * 60 + $1! }
     }
 
     private func search() {
@@ -218,6 +319,101 @@ struct MeetingsView: View {
             }
         }
     }
+}
+
+/// Someone in a meeting. A click names them, or confirms a name whisp isn't sure of ("Asha Verma?").
+struct SpeakerChip: View {
+    var name: String
+    var canName: Bool
+    var give: (String) -> Void
+    @State private var asking = false
+
+    private var unsure: Bool { name.count > 1 && name.hasSuffix("?") }
+    private var unnamed: Bool { name.hasPrefix("Speaker ") && Int(name.dropFirst(8)) != nil }
+
+    var body: some View {
+        Button { asking = true } label: {
+            HStack(spacing: 6) {
+                NameChip(name: name).scaleEffect(0.8).frame(width: 20, height: 20)
+                Text(name).font(Night.font(11)).foregroundStyle(unsure || unnamed ? Night.innerMeta : Night.innerTitle).lineLimit(1)
+            }
+            .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .allowsHitTesting(canName)
+        .help(unsure ? "whisp isn't sure of this name. Click to confirm or change it." : "Click to name this person")
+        .accessibilityLabel(unsure ? "\(name.dropLast()), not certain. Confirm or change the name" : "\(name). Change the name")
+        .popover(isPresented: $asking, arrowEdge: .bottom) {
+            NameBox(guess: unsure ? String(name.dropLast()) : nil, start: unsure ? String(name.dropLast()) : unnamed ? "" : name) { to in
+                asking = false
+                if !to.isEmpty, to != name { give(to) }
+            }
+        }
+    }
+}
+
+/// The box a click on a person opens. It holds what is typed itself: kept in the chip, the button
+/// would go on showing what the text was before the box opened.
+private struct NameBox: View {
+    var guess: String?
+    var done: (String) -> Void
+    @State private var typed: String
+    @FocusState private var typing: Bool
+
+    init(guess: String?, start: String, done: @escaping (String) -> Void) {
+        self.guess = guess
+        self.done = done
+        _typed = State(initialValue: start)
+    }
+
+    private var name: String { typed.trimmingCharacters(in: .whitespaces) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(guess.map { "Is this \($0)?" } ?? "Who is this?").font(Night.font(12)).foregroundStyle(Night.head)
+            TextField("Name", text: $typed)
+                .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                .focused($typing).onAppear { typing = true }
+                .onSubmit { done(name) }
+            HStack {
+                Text("whisp uses it in later calls too.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                Spacer()
+                Button(name == guess ? "Yes" : "Save") { done(name) }.buttonStyle(GhostButton())
+            }
+        }
+        .padding(14).frame(width: 300).background(Night.innerCard)
+    }
+}
+
+private struct BackToAnswer: EnvironmentKey { static let defaultValue: (() -> Void)? = nil }
+extension EnvironmentValues {
+    /// Goes back up to the answer whose source is shown.
+    var backToAnswer: (() -> Void)? {
+        get { self[BackToAnswer.self] }
+        set { self[BackToAnswer.self] = newValue }
+    }
+}
+
+/// The line an answer came from, with the way back.
+private struct MarkedLine: ViewModifier {
+    @Environment(\.backToAnswer) private var back
+    func body(content: Content) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+            if let back { Button("Back to the answer", action: back).buttonStyle(GhostButton()) }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Night.nameChip.opacity(0.55)))
+        .padding(.horizontal, -8)
+        .id("marked")
+    }
+}
+extension View {
+    func marked() -> some View { modifier(MarkedLine()) }
 }
 
 /// `[mm:ss] Speaker (lang): text`
@@ -245,37 +441,69 @@ struct TranscriptLine: View {
 /// Just enough Markdown for meeting notes: headings, bullets, checkboxes, bold.
 struct Markdown: View {
     var text: String
+    /// A line to show as an answer's source.
+    var marked: String? = nil
+    /// In an answer: opens the source `[1]` stands for.
+    var source: ((Int) -> Void)? = nil
+
     var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let at = marked.flatMap { m in lines.firstIndex { $0.trimmingCharacters(in: .whitespaces) == m.trimmingCharacters(in: .whitespaces) } }
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(text.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) { _, raw in
-                let line = String(raw)
-                let t = line.trimmingCharacters(in: .whitespaces)
-                if t.isEmpty {
-                    Color.clear.frame(height: 2)
-                } else if t.hasPrefix("#") {
-                    Text(t.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces))
-                        .font(Night.font(13, .medium)).foregroundStyle(Night.head).padding(.top, 6)
-                } else if t.hasPrefix("- [ ]") || t.hasPrefix("- [x]") {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: t.hasPrefix("- [x]") ? "checkmark.square" : "square").font(.system(size: 11)).foregroundStyle(Night.innerMeta)
-                        inline(String(t.dropFirst(5)))
-                    }
-                } else if t.hasPrefix("- ") || t.hasPrefix("* ") {
-                    HStack(alignment: .top, spacing: 8) {
-                        Text("•").foregroundStyle(Night.innerMeta)
-                        inline(String(t.dropFirst(2)))
-                    }.padding(.leading, CGFloat(line.prefix(while: { $0 == " " }).count) * 6)
-                } else {
-                    inline(t)
-                }
+            ForEach(Array(lines.enumerated()), id: \.offset) { i, line in
+                if i == at { row(line).marked() } else { row(line) }
             }
         }
         .textSelection(.enabled)
+        // In an answer only sources open: nothing said in a meeting becomes a link to somewhere.
+        .environment(\.openURL, OpenURLAction { url in
+            guard let source else { return .systemAction }
+            if url.scheme == "whisp-source", let n = Int(url.lastPathComponent) { source(n) }
+            return .handled
+        })
+    }
+
+    @ViewBuilder private func row(_ line: String) -> some View {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        if t.isEmpty {
+            Color.clear.frame(height: 2)
+        } else if t.hasPrefix("#") {
+            Text(t.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces))
+                .font(Night.font(13, .medium)).foregroundStyle(Night.head).padding(.top, 6)
+        } else if t.hasPrefix("- [ ]") || t.hasPrefix("- [x]") {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: t.hasPrefix("- [x]") ? "checkmark.square" : "square").font(.system(size: 11)).foregroundStyle(Night.innerMeta)
+                inline(String(t.dropFirst(5)))
+            }
+        } else if t.hasPrefix("- ") || t.hasPrefix("* ") {
+            HStack(alignment: .top, spacing: 8) {
+                Text("•").foregroundStyle(Night.innerMeta)
+                inline(String(t.dropFirst(2)))
+            }.padding(.leading, CGFloat(line.prefix(while: { $0 == " " }).count) * 6)
+        } else {
+            inline(t)
+        }
     }
     private func inline(_ s: String) -> some View {
-        Text((try? AttributedString(markdown: s)) ?? AttributedString(s))
+        Text(styled(s))
             .font(Night.font(12)).foregroundStyle(Night.innerTitle).lineSpacing(3)
             .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+extension Markdown {
+    private func styled(_ s: String) -> AttributedString {
+        var out = (try? AttributedString(markdown: s)) ?? AttributedString(s)
+        guard source != nil else { return out }
+        var from = out.startIndex
+        while let open = out[from...].range(of: "["), let close = out[open.upperBound...].range(of: "]") {
+            if let n = Int(String(out[open.upperBound..<close.lowerBound].characters)) {
+                out[open.lowerBound..<close.upperBound].link = URL(string: "whisp-source:///\(n)")
+                out[open.lowerBound..<close.upperBound].foregroundColor = Night.head
+            }
+            from = close.upperBound
+        }
+        return out
     }
 }
 

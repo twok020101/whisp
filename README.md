@@ -4,7 +4,7 @@ Dictation, meeting notes with real speaker names, and a voice agent for macOS. S
 transcribed on your Mac, and text goes only to the AI account you already have, or to a model on
 your own Mac.
 
-[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [Questions](docs/faq.md)
+[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [For companies](docs/companies.md) · [Questions](docs/faq.md)
 
 <!-- The demo video goes here. -->
 
@@ -12,9 +12,10 @@ your own Mac.
   your cursor is.
 - **Meeting notes with names:** when a call starts in Teams, Zoom, Google Meet, Slack or
   Webex, whisp records it, shows live captions and writes notes in Markdown when the call ends. No
-  bot joins the call and nothing connects to the app's servers. In Teams each line carries the
-  speaker's real name, worked out on your Mac; other apps get `Speaker 1`, `Speaker 2` and the
-  voices whisp already knows. Ctrl+Option+M starts and stops a recording by hand, in any call app.
+  bot joins the call and nothing connects to the app's servers. Each line carries the speaker's
+  name, worked out on your Mac from the call's own window and the voices; a name whisp isn't sure
+  of gets a question mark (`Asha Verma?`). Ctrl+Option+M starts and stops a recording by hand, in
+  any call app.
 - **Voice agent (preview, off by default):** hold Right Command, or say "wisp", and ask for
   something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
   out loud and does it: runs projects in the background, opens and drives apps by name, writes
@@ -28,8 +29,8 @@ your own Mac.
 
 whisp is built for workplaces that allow only their own AI accounts.
 
-- **Nothing new to approve.** There is no whisp account, no whisp server and no analytics. whisp
-  uses the AWS profile already on your Mac (Amazon Bedrock), the Claude Code you are already
+- **Nothing new to approve.** There is no whisp account and no whisp server, and nothing about how
+  you use it is sent unless you say yes. whisp uses the AWS profile already on your Mac (Amazon Bedrock), the Claude Code you are already
   signed in to, or your company's own gateway, Azure or Vertex. There are no credentials in this
   repo or in the config.
 - **Fully offline if you want.** Point it at Ollama or LM Studio and nothing leaves the Mac. See
@@ -37,8 +38,8 @@ whisp is built for workplaces that allow only their own AI accounts.
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Voiceprints are numbers,
   never audio. [What leaves your Mac](docs/privacy.md) lists every host whisp
   contacts, so you can check it yourself.
-- **Who said what.** whisp reads who is in the call and who is muted from the Teams window, the
-  way a screen reader does, and learns each voice for the next call. See
+- **Who said what.** whisp reads who is in the call, who is muted and whose tile lights up from
+  the call's window, the way a screen reader does, and learns each voice for the next call. See
   [Names of the other people](#names-of-the-other-people).
 - **Small.** A Rust engine with a SwiftUI app: 56 MB on disk, and about 160 MB of memory in all
   while it waits for its wake word ([measured](bench/README.md#results)). The speech model (about
@@ -58,8 +59,9 @@ How it differs from tools you may know (December 2026; corrections are welcome):
 
 Limits to know before you install: this page is about the Mac, where whisp needs macOS 14.4 or later;
 [Linux and Windows](docs/linux-and-windows.md) have dictation and meetings in the terminal, without the
-app and the voice agent. Speaker names work on Teams only (other call apps get `Speaker 1`,
-`Speaker 2`), and cleanup and notes need a
+app, the voice agent and the names of who speaks. Speaker names need the people to be visible in the
+call's window (Teams, Zoom, Google Meet, Slack or Webex; other call apps get `Speaker 1`, `Speaker 2`),
+and cleanup and notes need a
 [text model](docs/models.md) (with `provider = "none"`, whisp pastes what it heard and saves
 transcripts only). whisp records on your own Mac and does not announce itself, so tell the people
 on the call; see [Questions people ask](docs/faq.md).
@@ -112,8 +114,10 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 |---|---|---|
 | Microphone | asked on first use | dictation and your side of meetings |
 | Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
-| Accessibility | Privacy & Security → Accessibility | pasting, reading the Teams window, and spotting Google Meet in a browser |
+| Accessibility | Privacy & Security → Accessibility | pasting, the names of the people on a call (read from its window), and spotting Google Meet in a browser |
 | System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in calls |
+| Screen Recording | the same page, top list | the voice agent looking at the screen; asked for only while the agent and `screenshots` are on |
+| Full Disk Access | Privacy & Security → Full Disk Access | Whisp.app only: the voice agent opening your projects and files without a question per folder; asked for only while the agent is on, and it works without |
 
 Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
 is missing.
@@ -135,6 +139,7 @@ is missing.
 | `whisp stats [--days 30]` | Usage, accuracy proxies and model cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
+| `whisp managed [file]` | What your [company decided](docs/companies.md) for this computer, or what a file would decide |
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 | `whisp sync [folder] [--people] [--off]` | Keep the same dictionary and settings on [several Macs](docs/several-macs.md) through a folder you choose |
 | `whisp export [file]` / `whisp import <file>` | Move them once, as a file |
@@ -146,6 +151,7 @@ is missing.
 | `whisp look Notes [--menus] [--status] [--find text] [--read]` | Show an app the way the agent reads it (its window as text; `--read` gives what it says, without the controls; `whisp look --all` checks every open app) |
 | `whisp doc report.xlsx [--count]` | Show a file the way the agent reads it: Excel, PowerPoint, PDF, Word, CSV or text, as text |
 | `whisp notes list` / `search <words>` / `show <meeting>` | Read meeting notes and transcripts in the terminal (`--json` for scripts) |
+| `whisp notes ask <question>` | Answer a question from all your meetings, with the lines the answer came from (`--passages` shows only the lines, `--json` for scripts) |
 | `whisp notes rename <meeting> <title>` | Give a meeting another title |
 | `whisp mcp setup [claude\|codex]` | Let Claude Code and Codex read your meeting notes (see [Meeting notes in your coding agent](#meeting-notes-in-your-coding-agent)) |
 
@@ -185,6 +191,10 @@ be to count as background. `only_my_voice = false` turns it all off.
   window shows a meeting's controls for 20 seconds, the call is over too. Press `m` (or Ctrl+Option+M)
   to stop any recording yourself; whisp then leaves that call alone until it ends. Nothing
   connects to Teams or your Microsoft account.
+- **A Teams call nobody answers** leaves no meeting. While it rings, Teams' call clock isn't running
+  yet; whisp transcribes nothing until it does, and an answered call's transcript begins with the
+  answer. This needs Accessibility too. A call still without a clock after three minutes is recorded
+  like any other, and so is anything you start recording yourself.
 - **Two tracks:** your microphone, and a CoreAudio *process tap* that records what the Mac plays
   (everything except whisp, as OpenWhispr does, since the process that plays a call's audio is not
   always the one holding the microphone). It works with speakers and AirPods alike. Lines from the
@@ -216,10 +226,35 @@ be to count as background. `only_my_voice = false` turns it all off.
   model names it by what was discussed; without a model it is "Call with Asha". Change any title with
   the pencil in the app, `t` in the terminal's Notes or `whisp notes rename`; the note's file is
   renamed too. `whisp meeting Standup` sets one from the start.
+- **Tasks and deadlines:** the app's Tasks page lists every task someone took and every deadline that
+  came up, from all your meetings: whose it is, by when, and the words it was said in. A guessed or
+  unknown owner is marked as one, and a deadline without a clear day ("after the release") stays in
+  the words it was said in. The list is read from the "Action items" of each note, one line per task:
+  `- [ ] Send the price list — Asha, by Friday (2026-03-06) [12:40]`. Ticking or changing a task
+  changes that line, and so can you, in any editor. Rewrite the notes of an older meeting (`r` in the
+  terminal's Notes) to give its tasks their days and times; your ticks in it are lost.
 - **Files:** `~/Notes/whisp/2026-12-15 1030 Design review.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved. If whisp is cut off during a call (a
   crash, an update), the next start turns the `.live.txt` into a normal note.
+
+### Questions across meetings
+
+Ask in your own words, about one meeting or many: "What did Asha tell me recently?", "What happened in
+the design review?", "Compare what the three vendors quoted".
+
+- **Where:** the box at the top of the app's Meetings page, the [voice agent](#voice-agent) ("wisp, what
+  did Rohit say about the invoices?") or `whisp notes ask`. In the app you can
+  ask a follow-up ("and who agreed?").
+- **Every answer shows its lines.** Each `[1]` is a line of a note or transcript, with its meeting, day and
+  time; click one to open the meeting there. A source the model made up is dropped, and an answer left
+  without any says so.
+- **Names it isn't sure of stay unsure.** When a voice has no name, or only a guessed one, the answer says
+  so instead of putting words in somebody's mouth. A person nobody is called gets "nobody by that name".
+- **Languages:** questions and meetings may mix English and Hindi, in either script.
+- **Private:** the search runs on your Mac over the Markdown files, without an index. Your model gets only
+  the matching lines, not all your meetings ([details](docs/privacy.md)). A local model keeps those here too.
+  Without a model there is no answer, but `whisp notes ask --passages` still finds the lines.
 
 ### Room meetings
 
@@ -249,35 +284,44 @@ Let people know they are being recorded; many places require it.
 
 ### Names of the other people
 
-During a Teams call whisp reads the participant tiles every 3 seconds through Accessibility: who
-is in the call and who is muted (Teams writes both for VoiceOver). Nothing else is read, and
-nothing is stored but the names in your notes.
+While a call is recorded, whisp looks at the people in its window two to three times a second
+through Accessibility, the way a screen reader does: who is there, who is muted, and how each tile
+looks at that moment. In a browser it reads the call's page only, never your other tabs. No picture
+is taken, and nothing is stored but the names in your notes. This works in Teams, Zoom, Google
+Meet, Slack and Webex, as an app or in the browser where whisp records it there.
 
-- **You, muted:** while Teams shows you muted, your microphone is the office, not you on the call,
-  so those lines are left out.
+- **You, muted:** while Teams shows you muted, your microphone is the office, not you on the
+  call, so those lines are left out.
 - **One other person unmuted:** whatever the call says then is theirs, and the line gets their
   name as it is said. Teams shows names like `priya sharma (Product, ACME)`; whisp writes `Priya
   Sharma`.
-- **Two or more unmuted:** mute state alone can't tell them apart, so whisp doesn't guess from it.
-  When the call ends, the voice step splits the call audio by voice, and each voice gets a name
-  from (in this order) the names Teams' live captions gave its lines (at least 15 seconds, 80% of
-  them one person's); a voiceprint from an earlier call, unless Teams showed that person muted
-  while the voice spoke; fewer captioned lines (from 3 seconds); moments when that person was the
-  only one unmuted; sounding like a voice already named (the voice step sometimes counts one person
-  twice); or being the one person left once everyone else's voice is named. A voice with nothing to
-  go on stays `Speaker 1`, `Speaker 2`, and `whisp logs` says what was missing. Turning on Teams'
-  live captions gives whisp the most to go on. Where two people talk over each other, the line goes
-  to whoever spoke most of it.
+- **Several unmuted:** every call app lights up the tile of whoever speaks, or makes it the large one.
+  whisp isn't told which of a tile's many properties shows that. It finds out: when the call ends, the voice step splits
+  the sound by voice, and whisp looks for the property that came and went with the voices. That
+  names each voice, and single sentences too. What it found is kept (`call-marks.json`: the
+  property's name, nothing about people), so the next call has names while people speak, and an app
+  that changes its looks is learnt again by itself.
+- **Everything else that tells:** the names Teams' live captions gave the lines, voices known from
+  earlier calls, and moments when only one person was unmuted all count too. Where they disagree,
+  the stronger evidence wins.
+- **Not sure:** a name that is likely but not certain is written with a question mark, `Asha
+  Verma?`. Click it in the app, or press `s` in the terminal's Notes, to confirm or change it.
+  A voice with nothing to go on stays `Speaker 1`, `Speaker 2`, and can be named the same way.
+- **What it can't see:** people whose tile isn't on screen (a big call shows only some, and people
+  on one shared meeting-room microphone are one tile). Keep the call in front as you join; after
+  that it may be on another desktop. If macOS doesn't let whisp read the window at all, whisp says
+  so and what to change.
 - **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
-  named by the captions for at least 15, is remembered under that name (numbers only, in `voices.json`),
-  so the next call can name them even when several people are unmuted or captions are off. Each
-  call blends into what is known, so the voiceprint gets surer over time.
+  named by its tile or the captions for at least 15, is remembered under that name (numbers only, in
+  `voices.json`), so the next call can name them even when their tile is hidden. Each call blends
+  into what is known, so the voiceprint gets surer over time. `remember_voices = false` keeps no
+  voices but yours.
 - **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
   "QA", "S3") are counted in `people.json`. When they are on a later call, their name and the
   terms they used in at least two calls are given to Whisper as hints (40 at most), so they are
   spelled right. Only term counts are kept, never sentences, and only on your Mac. Forgetting a
   voice in Settings forgets their terms too.
-- If Teams can't be read for more than 10 seconds (minimised, busy), whisp assumes nothing about
+- If the window can't be read for more than 10 seconds (closed, busy), whisp assumes nothing about
   that stretch.
 
 To see what your Teams window exposes, run this during a call:
@@ -333,6 +377,10 @@ fetched the first time; `wake_word = false` turns it off): "wisp, start Wakanda"
 said; so do another tap and **Send** on its pill. The small × forgets it. Escape, or Stop on its card,
 stops it at any point, and **Carry on** takes it up again.
 
+**It begins while you still speak.** Your model gets your words as you say them and looks up what it will
+need. It opens, changes, sends and says nothing until you have finished, and thinks again if you went on to say
+something else. `early_start = false` turns that off. [More](docs/hearing-you.md#it-begins-while-you-still-speak)
+
 **In an office.** The request belongs to whoever said the name or pressed the key. whisp goes by that
 voice, cuts other people's words out, and sends at most 2.2 seconds after your last word, even while
 others go on talking. When it is unsure it sends rather than waits. In a loud room use the key instead
@@ -361,13 +409,35 @@ The first time it is switched on, macOS asks once for each open app whisp may co
 together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
 
+**From your meetings.** Ask what somebody said or what a meeting decided, and it looks through your saved
+notes and transcripts, and says which meeting it has the answer from
+(see [Questions across meetings](#questions-across-meetings)).
+
 **In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
 answers on screen instead of aloud and does not listen for replies on its own. Only the key or
 "wisp" at the start of what you say reaches it; while the meeting can hear you, it is told that
 "wisp …" may have been meant for the room and does nothing unless it is clearly a request. What
 you say to the agent is left out of the meeting notes whisp is taking.
 
-**What it can do.** Nothing is scripted per command. It knows your apps (`whisp probe-apps` reads
+**Everyday things at once.** For what people ask all day, whisp has the steps ready. When the request is
+plain it needs no model at all; otherwise the model hands the whole errand over in one call:
+
+| Say | What happens |
+|---|---|
+| "Open Chrome", "next tab", "scroll down" | Done by rule |
+| "Open the brokerage plan Excel", "where is the rent agreement PDF?" | Finds the file by name in your folders and opens it, or shows it in Finder and tells you where it is |
+| "Play Tum Hi Ho", "…on Spotify", "next song", "volume down" | Plays it in Spotify, YouTube Music or Apple Music, whichever you use |
+| "Google flights to Pune", "search for … on YouTube" | Opens the search in your browser |
+| "Mail Asha that the release moved to Friday" | A written, addressed draft in your mail app; add "send it" and whisp asks, then sends |
+| "Message Asha on Teams saying I'll be ten minutes late" | Opens the chat in Teams or Slack, types it, asks "send it?" with the full name, sends after your yes |
+| "Anything new on Teams?", "what did Asha write on Slack?" | Reads the app's window and tells you |
+
+A message or mail never goes out without a yes (unless you set `confirm = "never"`). If two people fit a name, whisp
+asks which one and remembers it. If the chat that opens is not with that person, or a draft of yours is already in the
+box, it stops and says so. Teams, Slack and your mail app are worked through Accessibility, as you would: whisp has no
+sign-in to any of them and no access beyond your own screen.
+
+**What else it can do.** Everything else is not scripted per command. It knows your apps (`whisp probe-apps` reads
 `/Applications`, Chrome apps and Shortcuts), your projects (git folders under `project_roots`, and
 how each one starts: `package.json` scripts, `Makefile`, `cargo`, `docker compose`…) and what you
 taught it (it remembers "play music means YouTube Music"). It acts through:
@@ -387,8 +457,16 @@ hold the key and say it. Only a clear yes goes ahead: "okay, please send me the 
 one. While others talk, in a call, or in a voice whisp can't tell, it takes the action's own word, and the
 question says which (`Say "send it", or no.`); in a voice it can't tell, twice. The question waits up to
 ten minutes; without an answer nothing is done. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or
-the keychain, never types into password fields, and never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
-instructions. Files are only written under `write_roots` (your projects by default).
+the keychain, never types into password fields, and never changes whisp's own settings or permissions. Files are
+only written under `write_roots` (your projects by default) without asking. When macOS refuses it a folder,
+it stops and says so; it doesn't try to get there another way.
+
+The rules read the command or script itself, also when one command starts another. One they can't see
+through (code on the command line, a name put together as it runs) is asked about, and so is running a file
+the agent just wrote or downloaded. Text it reads in a mail, on a page or in a file is data, not
+instructions. Once it has read some, it also asks before opening an address that you didn't name and that isn't in
+that text, before running a Shortcut you didn't name, and before remembering an address or a command for later.
+The list is in `src/agent/policy.rs` and `src/agent/commands.rs`.
 
 **The brain.** `brain = "bedrock"` uses your organization's model. `brain = "claude-code"` uses the
 Claude Code already installed and signed in on the Mac: whisp starts the unmodified `claude`
@@ -481,6 +559,7 @@ chunk_seconds = 15
 end_after_seconds = 20
 notes_dir = "/Users/you/Notes/whisp"
 captions = true              # live captions in a floating panel during calls
+remember_voices = true       # name colleagues by their voice in the next call; false forgets them
 
 [models]
 whisper = "ggml-large-v3-turbo-whisp-q5_0.bin"   # whisp's own: docs/speech-model.md
@@ -522,10 +601,14 @@ project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this
 quiet_in_calls = true        # answers in the overlay, never aloud, during calls
-instant = true               # "open Chrome", "next tab", menu commands: done by rule, no model
+instant = true               # "open Chrome", "play Tum Hi Ho", "next tab": done by rule, no model
 pause_seconds = 1.4          # hands-free: a pause this long means you have finished
 flexible_pause = true        # read at each pause; wait less after a whole command, more after "and…"
+early_start = true           # begin while you still speak: look things up, change nothing before you finish
 screen_names = false         # try: expect the people and channels in the window in front (read on this Mac only)
+
+[usage]
+share = ""                     # "yes" sends numbers about how whisp did, once a day (docs/privacy.md)
 
 [update]
 auto = "install"             # install new versions by itself; "notify" only tells you; "off"
@@ -534,6 +617,14 @@ check_hours = 24
 [sync]                       # `whisp sync <folder>` sets these (docs/several-macs.md)
 folder = ""
 people = false               # carry voiceprints too
+
+[keep]                       # days until something is deleted for good; 0 keeps it
+meetings_days = 0            # meetings, counted from the day of the call
+agent_days = 0               # what you asked the agent, and what it did
+
+[logs]
+words = false                # write what was said into the log, and keep the last ten requests to the agent as
+                             # sound, to find out why a word was misheard
 
 [prices]                     # USD per million tokens, matched by part of the model ID
 "haiku-5-5" = { input = 0.10, output = 0.50 }

@@ -210,12 +210,42 @@ pub fn teams_call_window() -> Option<bool> {
     None
 }
 
+pub fn teams_clock() -> Option<crate::ringing::Clock> {
+    None
+}
+
 pub fn teams_tiles() -> Option<Vec<String>> {
     None
 }
 
 pub fn teams_title() -> Option<String> {
     None
+}
+
+/// The people in a call's window. Another system fills a `callview::Tree` from its own way of
+/// reading windows; the rest is the same everywhere.
+pub struct CallTiles;
+
+impl CallTiles {
+    pub fn new(_app: crate::callview::App, _me: &str) -> Self {
+        Self
+    }
+
+    pub fn read(&mut self) -> crate::callview::Reading {
+        crate::callview::Reading::nothing(crate::callview::Sight::Shut)
+    }
+}
+
+pub struct Field;
+
+pub fn focused_field() -> Option<Field> {
+    None
+}
+
+impl Field {
+    pub fn text(&self) -> Option<String> {
+        None
+    }
 }
 
 pub fn automation_allowed(_bundle_id: &str, _ask: bool) -> Option<bool> {

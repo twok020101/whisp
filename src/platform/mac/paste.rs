@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Result};
+use arboard::SetExtApple;
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
@@ -33,10 +34,17 @@ pub fn copy_text(text: &str) -> Result<()> {
     clipboard.set_text(text.to_owned()).map_err(|e| anyhow!("clipboard: {e}"))
 }
 
+/// Puts text on the clipboard for a moment, marked so that clipboard managers don't keep it
+/// (http://nspasteboard.org). What was there before is put back the same way: it may be a password
+/// whose own mark was lost when it was read, and a manager that may keep it has it already.
+fn lend(clipboard: &mut arboard::Clipboard, text: String) -> Result<()> {
+    clipboard.set().exclude_from_history().text(text).map_err(|e| anyhow!("clipboard: {e}"))
+}
+
 pub fn paste_text(text: &str) -> Result<()> {
     let mut clipboard = arboard::Clipboard::new().map_err(|e| anyhow!("clipboard: {e}"))?;
     let saved = clipboard.get_text().ok();
-    clipboard.set_text(text.to_owned()).map_err(|e| anyhow!("clipboard: {e}"))?;
+    lend(&mut clipboard, text.to_owned())?;
     if !accessibility_trusted(false) {
         bail!(
             "copied to the clipboard but not pasted: allow your terminal app under System Settings → \
@@ -48,7 +56,7 @@ pub fn paste_text(text: &str) -> Result<()> {
     // Put the user's clipboard back, unless they copied something new in the meantime.
     if let Some(old) = saved {
         if clipboard.get_text().ok().as_deref() == Some(text) {
-            let _ = clipboard.set_text(old);
+            let _ = lend(&mut clipboard, old);
         }
     }
     Ok(())
