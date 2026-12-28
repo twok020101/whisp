@@ -717,7 +717,8 @@ fn changes_something(name: &str, args: &[String]) -> bool {
     }
 }
 
-/// Whether this program, given these arguments, does nothing but look. Not on the list: it may do more.
+/// Whether this program, given these arguments, does nothing but look. Not on the list: it may do more. (Nor is
+/// `pbpaste`: what they copied last may be a password, and the request may yet be thrown away.)
 fn looks(program: &str, args: &[String]) -> bool {
     let plain: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
     // One of these options, also with its value attached ("-ofile", "--output=file").
@@ -727,7 +728,7 @@ fn looks(program: &str, args: &[String]) -> bool {
     match program {
         "ls" | "cat" | "head" | "grep" | "egrep" | "fgrep" | "pwd" | "echo" | "which" | "whereis" | "df" | "du" | "cal" | "whoami" | "uname"
         | "sw_vers" | "uptime" | "wc" | "cut" | "tr" | "nl" | "jq" | "stat" | "basename" | "dirname" | "realpath" | "ps" | "pgrep" | "lsof" | "mdls"
-        | "diff" | "cmp" | "md5" | "shasum" | "pbpaste" | "cd" | "true" => true,
+        | "diff" | "cmp" | "md5" | "shasum" | "cd" | "true" => true,
         // With a file of that name in the second place it writes it.
         "uniq" => plain.len() < 2,
         "sort" => !option(&["--output", "--compress-program"]) && !short('o'),
@@ -1136,6 +1137,7 @@ mod tests {
             "rm x",
             "sudo ls",
             "\\touch x",
+            "pbpaste",
         ] {
             assert!(!p.only_looks(command), "{command}");
         }
