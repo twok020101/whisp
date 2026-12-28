@@ -25,6 +25,8 @@ const CHUNK_CHARS: usize = 700;
 const PASSAGE_CHARS: usize = 1500;
 /// Never more passages than this, however short they are.
 const MAX_PICKS: usize = 60;
+/// How many of somebody's own passages are added when only others were on the subject.
+const MAX_OWN: usize = 12;
 
 /// What to look for. Everything is optional; an empty query gives the newest meetings.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -218,23 +220,33 @@ impl Library {
                 picks.take(&chunks.remove(i));
             }
         }
+        // Whether anything the wanted person said, or that speaks of them, is on the subject.
+        let mut theirs = false;
         while picks.count < MAX_PICKS && !chunks.is_empty() {
             // Each passage already taken from a meeting makes its next one worth a bit less:
             // an answer often lies in several.
             let worth = |c: &Chunk| c.score * 0.75f32.powi(picks.taken.get(&c.doc).copied().unwrap_or(0));
             let i = (0..chunks.len()).max_by(|&a, &b| worth(&chunks[a]).total_cmp(&worth(&chunks[b])).then(b.cmp(&a))).unwrap_or(0);
-            if !picks.take(&chunks.swap_remove(i)) {
+            let c = chunks.swap_remove(i);
+            if !picks.take(&c) {
                 break;
             }
+            theirs |= c.transcript && c.person >= 0.35;
         }
-        // Room left goes to the rest of the meetings named, which may say it in other words.
-        if !named.is_empty() && !terms.phrases.is_empty() && q.people.is_empty() {
+        // Room left goes to the rest of the meetings named, which may say it in other words, and
+        // of those only to what the person asked about said. With no meeting named, their own
+        // lines are worth reading when only others' were on the subject.
+        let everyones = q.people.is_empty();
+        let more = if !named.is_empty() { everyones || !wanted.is_empty() } else { !wanted.is_empty() && !theirs && picks.count > 0 };
+        if more && !terms.phrases.is_empty() {
             let rest = Asks { terms: &Terms::new(&[]), ..asks };
-            let all: Vec<usize> = named.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            let all: Vec<usize> = if named.is_empty() { docs } else { named.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect() };
+            let most = if named.is_empty() { picks.count + MAX_OWN } else { MAX_PICKS };
             let mut more = weigh(&in_days, &all, &rest);
+            more.retain(|c| everyones || (c.transcript && c.person >= 0.8));
             more.sort_by(|a, b| b.score.total_cmp(&a.score));
             for c in &more {
-                if picks.count >= MAX_PICKS || !picks.take(c) {
+                if picks.count >= most.min(MAX_PICKS) || !picks.take(c) {
                     break;
                 }
             }
@@ -991,6 +1003,22 @@ pub(crate) mod tests {
         assert!(!r.is_empty(), "the model is told that these lines are not about it");
         let f = sample().search(&q(&[], &["cryptography"], &[]), "Kshitij", 10_000);
         assert!(f.passages.is_empty(), "nobody and no meeting named: nothing to show instead");
+    }
+
+    #[test]
+    fn what_somebody_said_in_other_words_is_found_beside_others_who_used_them() {
+        // Far enough apart that neither line is only taken along with the other.
+        let between: String = (1..9).map(|m| format!("[0{m}:00] Meera: {}\n", "The coffee machine is broken again and nobody picked that up yet. ".repeat(6))).collect();
+        let talk = format!("[00:10] Meera: Dark mode first\n[00:20] Others: We need better release notes, that is what I want\n{between}[10:40] Speaker 2: I still think the sidebar should collapse by itself\n[10:55] Meera: Okay\n");
+        let l = library(&[("Design review", 6, "## Decisions\n\n- Dark mode ships first", &talk), ("Standup", 2, "", "[00:10] Speaker 2: The build is green\n")]);
+        let words = ["need", "want", "layout"].map(str::to_owned).to_vec();
+        let mut query = Query { people: vec!["Speaker 2".into()], words, meetings: vec!["Design review".into()], ..Default::default() };
+        let f = l.search(&query, "Kabir", 40_000);
+        assert!(text(&f).contains("sidebar should collapse"), "{}", text(&f));
+        assert!(!text(&f).contains("build is green"), "only the meeting named: {}", text(&f));
+        query.meetings.clear();
+        let f = l.search(&query, "Kabir", 40_000);
+        assert!(text(&f).contains("sidebar should collapse") && text(&f).contains("release notes"), "{}", text(&f));
     }
 
     #[test]
