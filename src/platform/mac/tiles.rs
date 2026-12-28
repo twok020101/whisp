@@ -5,12 +5,16 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use accessibility_sys::{AXUIElementCopyMultipleAttributeValues, AXUIElementCreateApplication, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout};
+use accessibility_sys::{
+    kAXValueTypeCGSize, AXUIElementCopyMultipleAttributeValues, AXUIElementCreateApplication, AXUIElementSetAttributeValue, AXUIElementSetMessagingTimeout,
+    AXValueGetTypeID, AXValueGetValue, AXValueRef,
+};
 use core_foundation::array::{CFArray, CFArrayRef};
-use core_foundation::base::{CFEqual, CFType, CFTypeRef, TCFType};
+use core_foundation::base::{CFEqual, CFGetTypeID, CFType, CFTypeRef, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use core_foundation::url::CFURL;
+use core_graphics::geometry::CGSize;
 
 use super::ax::{element_list, retained};
 use super::probe::{as_text, copy_attr, elements, enable_tree, pids_named, Element};
@@ -80,7 +84,8 @@ impl CallTiles {
     }
 
     fn look(&self) -> Vec<(Tile, std::collections::BTreeSet<String>)> {
-        self.held
+        let (mut people, areas): (Vec<_>, Vec<_>) = self
+            .held
             .iter()
             .take(MAX_TILES)
             .filter_map(|h| {
@@ -89,9 +94,11 @@ impl CallTiles {
                 // An old "muted" would cost your words.
                 tile.person.muted &= h.shown || !tile.person.me;
                 let marks = callview::marks(&tree, &tile.person.name);
-                Some((tile, marks))
+                Some(((tile, marks), area(&h.element)))
             })
-            .collect()
+            .unzip();
+        callview::mark_biggest(&mut people, &areas);
+        people
     }
 
     fn scan(&mut self) {
@@ -102,7 +109,7 @@ impl CallTiles {
         for before in std::mem::take(&mut self.parts) {
             let listed = parts.iter().any(|p| same(p, &before));
             // A tab may show another page by now.
-            if !listed && self.app.site().is_none_or(|site| is_page_of(&before, site)) {
+            if !listed && (self.app.site().is_none() || is_page_of(&before, self.app)) {
                 parts.push(before);
             }
         }
@@ -156,7 +163,7 @@ impl CallTiles {
             for window in windows {
                 // Of a browser only the call's page: nothing of its tabs or other pages.
                 parts.extend(match site {
-                    Some(site) => page_of(&window, site),
+                    Some(_) => page_of(&window, self.app),
                     None => Some(window),
                 });
             }
@@ -253,7 +260,7 @@ impl Reader {
 }
 
 /// The call's page inside a browser window.
-fn page_of(window: &Element, site: &str) -> Option<Element> {
+fn page_of(window: &Element, app: App) -> Option<Element> {
     let mut next: std::collections::VecDeque<(Element, usize)> = [(retained(window), 0)].into();
     let mut looked = 0;
     while let Some((el, depth)) = next.pop_front() {
@@ -262,7 +269,7 @@ fn page_of(window: &Element, site: &str) -> Option<Element> {
             return None;
         }
         if copy_attr(el.0, "AXRole").as_ref().and_then(as_text).as_deref() == Some("AXWebArea") {
-            if is_page_of(&el, site) {
+            if is_page_of(&el, app) {
                 return Some(el);
             }
             continue;
@@ -275,9 +282,20 @@ fn page_of(window: &Element, site: &str) -> Option<Element> {
 }
 
 /// This page is the call site's.
-fn is_page_of(page: &Element, site: &str) -> bool {
+fn is_page_of(page: &Element, app: App) -> bool {
     let url = copy_attr(page.0, "AXURL").and_then(|u| u.downcast::<CFURL>()).map(|u| u.get_string().to_string()).unwrap_or_default();
-    url.split('/').nth(2).is_some_and(|host| host == site)
+    url.split('/').nth(2).is_some_and(|host| app.hosts().contains(&host))
+}
+
+/// How large an element is on the screen, 0 when it doesn't say.
+fn area(el: &Element) -> f32 {
+    let Some(value) = copy_attr(el.0, "AXSize") else { return 0.0 };
+    let mut size = CGSize::new(0.0, 0.0);
+    let read = unsafe {
+        CFGetTypeID(value.as_CFTypeRef()) == AXValueGetTypeID()
+            && AXValueGetValue(value.as_CFTypeRef() as AXValueRef, kAXValueTypeCGSize, std::ptr::from_mut(&mut size).cast())
+    };
+    if read { (size.width * size.height) as f32 } else { 0.0 }
 }
 
 /// Two references to one element.

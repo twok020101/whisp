@@ -232,14 +232,12 @@ struct SpeakerChip: View {
     var canName: Bool
     var give: (String) -> Void
     @State private var asking = false
-    @State private var typed = ""
-    @FocusState private var typing: Bool
 
     private var unsure: Bool { name.count > 1 && name.hasSuffix("?") }
     private var unnamed: Bool { name.hasPrefix("Speaker ") && Int(name.dropFirst(8)) != nil }
 
     var body: some View {
-        Button { typed = unsure ? String(name.dropLast()) : unnamed ? "" : name; asking = true } label: {
+        Button { asking = true } label: {
             HStack(spacing: 6) {
                 NameChip(name: name).scaleEffect(0.8).frame(width: 20, height: 20)
                 Text(name).font(Night.font(11)).foregroundStyle(unsure || unnamed ? Night.innerMeta : Night.innerTitle).lineLimit(1)
@@ -253,28 +251,46 @@ struct SpeakerChip: View {
         .help(unsure ? "whisp isn't sure of this name. Click to confirm or change it." : "Click to name this person")
         .accessibilityLabel(unsure ? "\(name.dropLast()), not certain. Confirm or change the name" : "\(name). Change the name")
         .popover(isPresented: $asking, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 10) {
-                Text(unsure ? "Is this \(name.dropLast())?" : "Who is this?").font(Night.font(12)).foregroundStyle(Night.head)
-                TextField("Name", text: $typed)
-                    .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.innerTitle)
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
-                    .focused($typing).onAppear { typing = true }
-                    .onSubmit(save)
-                HStack {
-                    Text("whisp uses it in later calls too.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
-                    Spacer()
-                    Button(unsure && typed == String(name.dropLast()) ? "Yes" : "Save", action: save).buttonStyle(GhostButton())
-                }
+            NameBox(guess: unsure ? String(name.dropLast()) : nil, start: unsure ? String(name.dropLast()) : unnamed ? "" : name) { to in
+                asking = false
+                if !to.isEmpty, to != name { give(to) }
             }
-            .padding(14).frame(width: 300).background(Night.innerCard)
         }
     }
+}
 
-    private func save() {
-        let to = typed.trimmingCharacters(in: .whitespaces)
-        asking = false
-        if !to.isEmpty, to != name { give(to) }
+/// The box a click on a person opens. It holds what is typed itself: kept in the chip, the button
+/// would go on showing what the text was before the box opened.
+private struct NameBox: View {
+    var guess: String?
+    var done: (String) -> Void
+    @State private var typed: String
+    @FocusState private var typing: Bool
+
+    init(guess: String?, start: String, done: @escaping (String) -> Void) {
+        self.guess = guess
+        self.done = done
+        _typed = State(initialValue: start)
+    }
+
+    private var name: String { typed.trimmingCharacters(in: .whitespaces) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(guess.map { "Is this \($0)?" } ?? "Who is this?").font(Night.font(12)).foregroundStyle(Night.head)
+            TextField("Name", text: $typed)
+                .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                .focused($typing).onAppear { typing = true }
+                .onSubmit { done(name) }
+            HStack {
+                Text("whisp uses it in later calls too.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                Spacer()
+                Button(name == guess ? "Yes" : "Save") { done(name) }.buttonStyle(GhostButton())
+            }
+        }
+        .padding(14).frame(width: 300).background(Night.innerCard)
     }
 }
 

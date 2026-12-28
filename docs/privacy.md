@@ -69,7 +69,7 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | Logs, which hold what you dictated | `logs/`, same folder; kept for 14 days |
 
 While a call is recorded, whisp reads the call's window as text through Accessibility: the names of
-the people on it, who is muted and how their tiles look. In a browser it reads the call's page only.
+the people on it, who is muted, and how their tiles look and how large they are. In a browser it reads the call's page only.
 It takes no picture. The names go into the transcript; the rest is forgotten when the call ends.
 
 The MCP server (`whisp mcp`) is a local process that a coding agent starts. It reads the notes

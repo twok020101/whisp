@@ -38,6 +38,8 @@ pub(crate) enum Style {
     OneAtATime(&'static str),
     /// Classes with meaningless names keep changing.
     Bars,
+    /// Whoever spoke for over a second last is shown large, until someone else does.
+    Large,
     /// Nothing at all.
     Nothing,
 }
@@ -156,7 +158,7 @@ pub(crate) fn play(c: &Call) -> Played {
     let open_mic: Vec<bool> = (0..c.people).map(|_| d.chance(0.6)).collect();
     let mut lights = Lights::default();
     let mut people = Timeline::default();
-    let (mut t, mut hovered, mut raised) = (0u64, 0usize, 0usize);
+    let (mut t, mut hovered, mut raised, mut large) = (0u64, 0usize, 0usize, None);
     while t < end {
         t += d.between(330.0, 480.0) as u64;
         if covered.iter().any(|(a, b)| (*a..*b).contains(&t)) {
@@ -168,6 +170,9 @@ pub(crate) fn play(c: &Call) -> Played {
         }
         // Zoom moves its mark to whoever spoke last.
         let one = marked.iter().filter(|(a, b, _)| (*a..*b).contains(&t)).max_by_key(|(a, b, _)| b - a).map(|(.., p)| *p);
+        if let Some((.., p)) = truth.iter().rfind(|(a, b, _)| a + 1_200 <= t && a + 1_200 < *b) {
+            large = Some(*p);
+        }
         let tiles: Vec<Tile> = (0..c.people)
             .map(|p| {
                 let mut marks: BTreeSet<String> = ["tile", "tile-wide", "video-off"].map(str::to_owned).into();
@@ -188,6 +193,7 @@ pub(crate) fn play(c: &Call) -> Played {
                 match c.style {
                     Style::Class(name) if on => drop(marks.insert(name.to_owned())),
                     Style::OneAtATime(name) if one == Some(p) => drop(marks.insert(name.to_owned())),
+                    Style::Large if large == Some(p) => drop(marks.insert(crate::callview::BIG.to_owned())),
                     Style::Bars if on => drop(marks.insert(format!("x{}", d.below(5)))),
                     _ => {}
                 }
@@ -305,6 +311,33 @@ fn meets_moving_bars_need_no_name() {
     let (s, found) = over_calls(3, |seed| Call { seed, style: Style::Bars, ..Call::default() }, &[]);
     assert!(found.iter().flatten().all(|f| f.mark == MOVING), "{found:?}");
     assert!(s.right > 0.9, "{s:?}");
+}
+
+#[test]
+fn the_large_tile_is_enough_when_nothing_lights_up() {
+    let (s, found) = over_calls(3, |seed| Call { seed, style: Style::Large, ..Call::default() }, KNOWN);
+    assert!(found.iter().all(|f| f.as_ref().is_some_and(|f| f.mark == crate::callview::BIG)), "{found:?}");
+    assert!(s.right > 0.93, "{s:?}");
+}
+
+/// The large tile changes hands late, so a short turn can pass under the one before. These are the
+/// amounts measured in Chrome with turns of three seconds: no line may leave its voice for them.
+#[test]
+fn a_tile_that_is_late_moves_no_line() {
+    let by = |of: &[(&str, u64)]| of.iter().map(|(n, ms)| ((*n).to_owned(), *ms)).collect::<BTreeMap<_, _>>();
+    let voices: Evidence = BTreeMap::from([
+        (0, by(&[("Asha Verma", 4_000), ("Mei Lin", 1_400), ("Omar Haddad", 1_200), ("Rohan Das", 1_200)])),
+        (1, by(&[("Mei Lin", 1_200), ("Omar Haddad", 1_000), ("Rohan Das", 3_400)])),
+        (2, by(&[("Asha Verma", 200), ("Mei Lin", 8_400)])),
+        (3, by(&[("Mei Lin", 1_200), ("Omar Haddad", 10_000)])),
+    ]);
+    let late = [(0, "Mei Lin", 1_400), (0, "Omar Haddad", 1_200), (0, "Rohan Das", 1_200), (1, "Mei Lin", 1_200), (1, "Omar Haddad", 1_000), (3, "Mei Lin", 1_200)];
+    let turns: Vec<Turn> = (0..).zip(late).map(|(i, (speaker, _, _))| Turn { speaker, start_ms: i * 3_000, end_ms: i * 3_000 + 3_000 }).collect();
+    let per_turn: Evidence = late.iter().enumerate().map(|(i, (_, n, ms))| (i, by(&[(n, *ms)]))).collect();
+    assert_eq!(other_hands(&turns, &voices, &per_turn), BTreeMap::new());
+    for (voice, name) in [(0, "Asha Verma"), (1, "Rohan Das"), (2, "Mei Lin"), (3, "Omar Haddad")] {
+        assert_eq!(decide(&voices[&voice]).expect("a name").name, name);
+    }
 }
 
 #[test]

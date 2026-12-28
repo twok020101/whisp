@@ -69,6 +69,15 @@ impl App {
         }
     }
 
+    /// Where that site's pages are. Teams moves people between its old and new address.
+    pub fn hosts(self) -> &'static [&'static str] {
+        match self {
+            Self::TeamsWeb => &["teams.microsoft.com", "teams.cloud.microsoft", "teams.live.com"],
+            Self::Meet => &["meet.google.com"],
+            _ => &[],
+        }
+    }
+
     /// What the app's processes with windows are called. Browsers are looked up in `calls`.
     pub fn processes(self) -> &'static [&'static str] {
         match self {
@@ -93,8 +102,27 @@ impl App {
             // are always there.
             Self::Teams | Self::TeamsWeb => &[("class:vdi-frame-occlusion", 400)],
             Self::Zoom => &[("says:active speaker", 1_200)],
+            // Its bars, which have no text, may be left out by the browser; this is on the tile.
+            Self::Meet => &[("class:kssMZb", 400)],
             _ => &[],
         }
+    }
+}
+
+/// The mark of a tile much larger than anyone else's: when not everyone fits, or in the small
+/// window an app shows beside other work, the large one is whoever speaks. It can be a person
+/// pinned there too, so it is only believed when it went with the voices, never during a call.
+pub const BIG: &str = "~big";
+/// "Much larger".
+const BIG_BY: f32 = 1.6;
+
+/// Gives the largest tile its mark. `areas` go with `people`; 0 where a size isn't known.
+pub fn mark_biggest(people: &mut [(Tile, BTreeSet<String>)], areas: &[f32]) {
+    let Some((at, most)) = areas.iter().copied().enumerate().max_by(|a, b| a.1.total_cmp(&b.1)) else { return };
+    let who = people[at].0.person.name.clone();
+    let next = people.iter().zip(areas).filter(|((t, _), _)| t.person.name != who).map(|(_, a)| *a).fold(0.0, f32::max);
+    if most > 0.0 && most >= BIG_BY * next {
+        people[at].1.insert(BIG.to_owned());
     }
 }
 

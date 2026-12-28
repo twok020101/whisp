@@ -81,6 +81,21 @@ Window "Weekly sync"
 "#;
 
 #[test]
+fn the_tile_much_larger_than_anyone_elses_is_marked() {
+    let tile = |name: &str| (Tile { person: Person { name: name.into(), muted: false, me: false }, mute_known: true, node: 0 }, BTreeSet::new());
+    let big = |names: &[&str], areas: &[f32]| {
+        let mut people: Vec<_> = names.iter().map(|n| tile(n)).collect();
+        mark_biggest(&mut people, areas);
+        people.iter().map(|(_, m)| m.contains(BIG)).collect::<Vec<_>>()
+    };
+    assert_eq!(big(&["Asha Verma", "Rohan Das", "Mei Lin"], &[9.0, 9.0, 100.0]), [false, false, true]);
+    assert_eq!(big(&["Asha Verma", "Rohan Das"], &[100.0, 90.0]), [false, false], "about as large");
+    assert_eq!(big(&["Asha Verma", "Asha Verma", "Rohan Das"], &[100.0, 90.0, 9.0]), [true, false, false], "she is there twice");
+    assert_eq!(big(&["Asha Verma"], &[50.0]), [true], "the one tile of a small window");
+    assert_eq!(big(&["Asha Verma", "Rohan Das"], &[0.0, 0.0]), [false, false], "sizes not known");
+}
+
+#[test]
 fn teams_shows_who_is_there_and_who_speaks() {
     let w = window(TEAMS_CALL);
     let t = tiles(App::Teams, &w, "Alex Lee");

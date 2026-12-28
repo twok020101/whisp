@@ -258,8 +258,8 @@ Meet, Slack and Webex, as an app or in the browser where whisp records it there.
 - **One other person unmuted:** whatever the call says then is theirs, and the line gets their
   name as it is said. Teams shows names like `priya sharma (Product, ACME)`; whisp writes `Priya
   Sharma`.
-- **Several unmuted:** every call app lights up the tile of whoever speaks. whisp isn't told which
-  of a tile's many properties is that light. It finds out: when the call ends, the voice step splits
+- **Several unmuted:** every call app lights up the tile of whoever speaks, or makes it the large one.
+  whisp isn't told which of a tile's many properties shows that. It finds out: when the call ends, the voice step splits
   the sound by voice, and whisp looks for the property that came and went with the voices. That
   names each voice, and single sentences too. What it found is kept (`call-marks.json`: the
   property's name, nothing about people), so the next call has names while people speak, and an app
