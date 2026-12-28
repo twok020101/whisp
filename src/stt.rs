@@ -63,6 +63,7 @@ pub fn graphics_card() -> Option<&'static (c_int, String)> {
 }
 
 /// The graphics card couldn't take the speech model: the processor does the work until whisp ends.
+#[cfg(not(target_os = "macos"))]
 static CARD_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// The card helps, but not enough to listen to anything twice: those inside older processors.
