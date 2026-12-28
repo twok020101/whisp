@@ -29,8 +29,8 @@ jobs:
       TUNED: https://huggingface.co/cstr/thewhisper-large-v3-turbo-GGML/resolve/6ca65424f45f7b73365e2808cfa74d7d62cc3be8/thewhisper-large-v3-turbo-f16.bin
       TUNED_SHA256: 8f2db0786bdf237c7f69039ddf56ca49fe7383e550e9393a5eca1e87c13383d3
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
       - run: pip install numpy==2.5.5

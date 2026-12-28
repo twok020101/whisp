@@ -41,6 +41,7 @@ mod samples;
 mod serve;
 mod setup;
 mod shortcut;
+mod signer;
 #[cfg(test)]
 mod snapshot;
 mod stats;

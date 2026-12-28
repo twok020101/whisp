@@ -156,7 +156,7 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             crate::voice::Progress::Failed(e) => json!({"event": "voice_progress", "error": e}),
         })
     });
-    crate::peer::remember_ours();
+    crate::signer::remember_ours();
     let start: Arc<dyn Fn() -> Result<Engine> + Send + Sync> = Arc::new(start);
     if config::live().is_some_and(|c| c.models.whisper_path().exists()) {
         bring_up(&start);

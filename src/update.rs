@@ -100,7 +100,7 @@ pub async fn install(to: Version) -> Result<String> {
     match this_install()? {
         Install::Npm | Install::App => {
             let spec = format!("whisp-cli@{to}");
-            let out = tokio::task::spawn_blocking(move || std::process::Command::new("npm").args(["install", "-g", &spec]).output())
+            let out = tokio::task::spawn_blocking(move || std::process::Command::new("npm").args(["install", "-g", "--ignore-scripts", &spec]).output())
                 .await?
                 .context("running npm (is Node.js on your PATH?)")?;
             if !out.status.success() {
@@ -125,8 +125,8 @@ pub async fn install(to: Version) -> Result<String> {
     }
 }
 
-/// Downloads the release archive for this Mac, checks the binary inside runs and reports the
-/// right version, then swaps it in place (a rename, so a running whisp keeps working).
+/// Downloads the release archive for this Mac, checks that the binary inside is signed by whoever
+/// signed this one, runs and reports the right version, then swaps it in place (a rename, so a running whisp keeps working).
 async fn replace_binary(path: &Path, to: Version) -> Result<()> {
     let arch = match std::env::consts::ARCH {
         "aarch64" => "arm64",
@@ -150,6 +150,7 @@ async fn replace_binary(path: &Path, to: Version) -> Result<()> {
             bail!("could not unpack {url}");
         }
         let new = work.join("whisp");
+        crate::signer::check(&new, path)?;
         let out = std::process::Command::new(&new).arg("--version").output().context("running the new whisp")?;
         let said = String::from_utf8_lossy(&out.stdout);
         if !said.contains(&to.to_string()) {
