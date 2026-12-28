@@ -810,6 +810,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_part_that_unpacks_to_more_than_fits_is_cut() {
         let d = dir("cut");
         let file = d.join("small.docx");

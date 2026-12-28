@@ -482,9 +482,8 @@ fn payload(date: NaiveDate, report: &[(&'static str, Map<String, Value>)], id: &
 
 /// A new random id for one report.
 fn random_id() -> Result<String> {
-    use std::io::Read;
     let mut b = [0u8; 16];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    getrandom::fill(&mut b).context("no random number")?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 

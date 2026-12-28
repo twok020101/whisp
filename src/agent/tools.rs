@@ -1259,6 +1259,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn what_is_opened_is_judged_like_a_command() {
         let b = bench("open-rules", false, Arc::new(NoScreen));
         let home = b.dir.join("home");

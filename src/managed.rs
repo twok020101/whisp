@@ -371,7 +371,7 @@ pub mod tests {
         assert_eq!((m.names(), &m.from), (vec!["agent.enabled".to_owned()], &vec![file.clone()]));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(Managed::read(&file, Some(&file)).unwrap(), Managed::default());
-        assert!(Managed::read(&std::env::temp_dir(), None).is_err(), "there, but it can't be read");
+        assert!(Managed::read(file.parent().unwrap(), None).is_err(), "there, but it can't be read");
         // Of two, the later one wins, setting by setting.
         let mut both = Managed::parse("[agent]\nconfirm = \"all\"\nspeak = false\n", Path::new("a")).unwrap();
         both.add(Managed::parse("[agent]\nconfirm = \"risky\"\n", Path::new("b")).unwrap());

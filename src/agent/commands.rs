@@ -1459,6 +1459,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn the_never_list_holds_however_a_command_is_written() {
         for line in [
             "\\sudo ls", "\"su\"do ls", "/usr/bin/sudo ls", "command sudo ls", "env -i sudo ls", "env -S \"sudo ls\"", "nice -n 5 sudo ls", "time sudo ls", "! sudo ls", "(sudo ls)", "{ sudo ls; }",
@@ -1476,6 +1477,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn what_reaches_others_or_cannot_be_seen_through_is_asked_about() {
         for line in [
             "python3 -c 'import os; os.system(\"id\")'", "perl -e 'unlink glob(\"*\")'", "node -e \"require('child_process').execSync('id')\"", "awk 'BEGIN{system(\"id\")}'", "$(echo ls) -la", "x=ls; $x", "ls *(.om[1])",

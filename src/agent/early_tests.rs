@@ -72,6 +72,7 @@ impl Drop for Early {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
 fn it_looks_while_they_speak_and_changes_nothing_before_they_have_finished() {
     let mut e = Early::new("holds");
     e.so_far("save the notes from today");
@@ -95,6 +96,7 @@ fn it_looks_while_they_speak_and_changes_nothing_before_they_have_finished() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
 fn a_change_decided_before_the_last_words_is_not_made() {
     let mut e = Early::new("changes");
     e.so_far("delete the notes from today");
@@ -111,6 +113,7 @@ fn a_change_decided_before_the_last_words_is_not_made() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
 fn more_words_end_the_thinking_and_it_begins_again_on_all_of_them() {
     let mut e = Early::new("more");
     e.so_far("find the budget for March");
@@ -179,6 +182,7 @@ fn a_model_that_waited_for_more_is_told_that_there_is_no_more() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
 fn thrown_away_it_never_happened() {
     let ways: [(&str, fn(&mut Early)); 4] = [
         ("esc", |e| e.d.s.on_escape()),
@@ -260,6 +264,7 @@ fn it_begins_only_on_what_is_surely_a_request_and_enough_of_one() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
 fn a_model_that_fails_early_is_asked_again_when_they_have_finished() {
     let mut e = Early::new("fails");
     e.so_far("save the notes from today");
