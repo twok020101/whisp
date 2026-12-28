@@ -16,6 +16,7 @@ The file has the same sections and names as whisp's own
 |---|---|
 | macOS | `/Library/Application Support/whisp/managed.toml` |
 | Linux | `/etc/whisp/managed.toml` |
+| Windows | `C:\Program Files\whisp\managed.toml` |
 
 It should belong to the administrator, so that nobody else can change it:
 

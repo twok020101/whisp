@@ -65,8 +65,36 @@ pub fn graphics_card() -> Option<&'static (c_int, String)> {
 /// The graphics card couldn't take the speech model: the processor does the work until whisp ends.
 static CARD_FAILED: AtomicBool = AtomicBool::new(false);
 
+/// The card helps, but not enough to listen to anything twice: those inside older processors.
+#[cfg(not(target_os = "macos"))]
+static CARD_SLOW: AtomicBool = AtomicBool::new(false);
+
+/// What the shortest window may take before a card counts as slow. A meeting is up to ten of them
+/// for every 15 seconds, when both sides talk and each phrase is asked for its language first.
+#[cfg(not(target_os = "macos"))]
+const SLOW: Duration = Duration::from_millis(800);
+
+/// Has the card listen to two made-up sounds. The driver makes its programs for the first one, which
+/// your first words would have to wait for; the second tells how fast it is.
+#[cfg(not(target_os = "macos"))]
+fn warm_up(state: &mut whisper_rs::WhisperState, own: bool) -> Option<Duration> {
+    let length = WINDOWS[0].0 as usize * WHISPER_RATE as usize;
+    // SAFETY: it only sets a number for this thread.
+    unsafe { whisp_set_lang_audio_ctx(if own { window(length) } else { 0 }) };
+    let mut listen = |pitch: f32| {
+        let hum: Vec<f32> = (0..length).map(|i| (i as f32 * pitch).sin() * 0.1).collect();
+        let started = Instant::now();
+        state.pcm_to_mel(&hum, threads() as usize).and_then(|_| state.lang_detect(0, threads() as usize)).ok()?;
+        Some(started.elapsed())
+    };
+    listen(0.05)?;
+    listen(0.1)
+}
+
 /// Loads a model, on the graphics card when there is one and it fits.
-fn load(path: &str) -> Result<WhisperContext> {
+fn load(path: &str, own: bool) -> Result<WhisperContext> {
+    #[cfg(target_os = "macos")]
+    let _ = own;
     let open = |card: Option<c_int>| {
         let mut params = WhisperContextParameters::default();
         params.flash_attn(true);
@@ -78,8 +106,11 @@ fn load(path: &str) -> Result<WhisperContext> {
     #[cfg(not(target_os = "macos"))]
     if let Some((place, name)) = graphics_card() {
         // A state is what it needs to listen, and may be what doesn't fit.
-        if let Some(ctx) = open(Some(*place)).ok().filter(|c| c.create_state().is_ok()) {
-            log::info!("speech runs on {name}");
+        if let Some((ctx, mut state)) = open(Some(*place)).ok().and_then(|c| c.create_state().ok().map(|s| (c, s))) {
+            let took = warm_up(&mut state, own).unwrap_or_default();
+            let slow = took > if own { SLOW } else { 3 * SLOW }; // another model listens to 30 seconds, not 10
+            CARD_SLOW.store(slow, Ordering::Relaxed);
+            log::info!("speech runs on {name}{}, {} ms for a sentence", if slow { ", a slow one" } else { "" }, took.as_millis());
             return Ok(ctx);
         }
         log::warn!("the speech model doesn't fit on {name}: the processor does the work");
@@ -89,16 +120,16 @@ fn load(path: &str) -> Result<WhisperContext> {
 }
 
 /// Listening costs next to nothing, so it may be done more than once. Not so on a processor, which
-/// needs about as long as people talk.
+/// needs about as long as people talk, or on a slow graphics card.
 pub fn quick() -> bool {
     #[cfg(target_os = "macos")]
     return true;
     #[cfg(not(target_os = "macos"))]
-    graphics_card().is_some()
+    return graphics_card().is_some() && !CARD_SLOW.load(Ordering::Relaxed);
 }
 
 /// A meeting is read in stretches that fit the shortest window, and each is listened to once, for its
-/// language and its words together (patches/whisper.cmake). Only without a graphics card: with one,
+/// language and its words together (patches/whisper.cmake). Only without a quick graphics card: with one,
 /// a longer stretch and the voice detector's cut are worth listening twice.
 fn listens_once(own: bool) -> bool {
     own && !quick()
@@ -293,9 +324,9 @@ impl Transcriber {
             processor_will_do()?;
             let started = Instant::now();
             let path = model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
-            let ctx = load(path)?;
-            log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
             let own = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
+            let ctx = load(path, own)?;
+            log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
             *guard = Some(Loaded { ctx, own, last_used: Instant::now() });
         }
         Ok(guard.as_mut().expect("loaded above"))
