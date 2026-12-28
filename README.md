@@ -110,6 +110,8 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 | Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
 | Accessibility | Privacy & Security → Accessibility | pasting, reading the Teams window, and spotting Google Meet in a browser |
 | System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in calls |
+| Screen Recording | the same page, top list | the voice agent looking at the screen; asked for only while the agent and `screenshots` are on |
+| Full Disk Access | Privacy & Security → Full Disk Access | Whisp.app only: the voice agent opening your projects and files without a question per folder; asked for only while the agent is on, and it works without |
 
 Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
 is missing.
