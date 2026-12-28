@@ -86,7 +86,7 @@ not to look up a place for it, and the project is set to throw the address away.
 | | `cleanup_on`, `agent_on`, `wake_word_on`, `sync_on`, `team_dictionary_on` | Whether each is switched on |
 | | `text_model_from`, `agent_brain_from` | The kind of provider: `auto`, `bedrock`, `claude-code`, `openai`, `none`. Never the model or its address |
 | | `chip` | Apple or Intel |
-| `whisp meetings` | `app`, `times`, `minutes`, `speakers_with_name`, `speakers_without_name`, `words_with_name`, `words_without_name` | One line for each calling app, from a fixed list (Teams, Zoom, Google Meet and so on; any other is "other"): how many speakers whisp could name and how many it could not. Never a name |
+| `whisp meetings` | `app`, `times`, `minutes`, `speakers_with_name`, `speakers_unsure`, `speakers_without_name`, `words_with_name`, `words_unsure`, `words_without_name` | One line for each calling app, from a fixed list (Teams, Zoom, Google Meet and so on; any other is "other"): how many speakers whisp could name, was unsure of, and could not name. Never a name |
 | `whisp task` | `about`, `came_by`, `times`, `failed`, `stopped` | One line for each kind of request to the agent: "mail or calendar", "chat", "browser" and so on, from a fixed list of well-known apps (any other is "another app"), and whether it came by key, wake word or typing |
 | `whisp trouble` | `place`, `level`, `times` | Where in whisp's code a warning, error or crash came from, like `src/stt.rs:120`. Never its message |
 

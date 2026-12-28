@@ -526,10 +526,16 @@ fn record(
             continue;
         }
         words_others += n;
-        let unnamed = voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker);
-        *(if unnamed { &mut who.unnamed_words } else { &mut who.named_words }) += n;
+        let (voices, words) = if voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker) {
+            (&mut who.unnamed, &mut who.unnamed_words)
+        } else if l.speaker.ends_with('?') {
+            (&mut who.unsure, &mut who.unsure_words)
+        } else {
+            (&mut who.named, &mut who.named_words)
+        };
+        *words += n;
         if voices_seen.insert(l.speaker.clone()) {
-            *(if unnamed { &mut who.unnamed } else { &mut who.named }) += 1;
+            *voices += 1;
         }
     }
     stats::record(stats::Event::Meeting {

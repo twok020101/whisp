@@ -97,11 +97,16 @@ impl Event {
 pub struct Who {
     /// The calling app ("Teams", "Zoom"), "room", or empty when it is none whisp knows.
     pub app: String,
-    /// Voices with a name, and voices left as "Speaker 1" or "Others".
+    /// Voices with a name, voices with a name whisp wasn't sure of ("Asha?"), and voices left as
+    /// "Speaker 1" or "Others".
     pub named: u32,
+    #[serde(default)]
+    pub unsure: u32,
     pub unnamed: u32,
-    /// Words said by each of the two.
+    /// Words said by each of the three.
     pub named_words: u32,
+    #[serde(default)]
+    pub unsure_words: u32,
     pub unnamed_words: u32,
 }
 

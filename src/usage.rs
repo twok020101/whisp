@@ -404,19 +404,19 @@ fn tasks(asked: &[&Request]) -> Vec<Map<String, Value>> {
 
 /// How well speakers were named, for each calling app.
 fn calls(today: &[&Event]) -> Vec<Map<String, Value>> {
-    let mut sums: BTreeMap<&'static str, [u32; 6]> = BTreeMap::new();
+    let mut sums: BTreeMap<&'static str, [u32; 8]> = BTreeMap::new();
     for e in today {
         let Event::Meeting { minutes, who, .. } = e else { continue };
         let s = sums.entry(known(&who.app, CALL_APPS)).or_default();
-        for (sum, n) in s.iter_mut().zip([1, *minutes, who.named, who.unnamed, who.named_words, who.unnamed_words]) {
+        for (sum, n) in s.iter_mut().zip([1, *minutes, who.named, who.unsure, who.unnamed, who.named_words, who.unsure_words, who.unnamed_words]) {
             *sum += n;
         }
     }
     sums.into_iter()
-        .map(|(app, [times, minutes, named, unnamed, named_words, unnamed_words])| {
+        .map(|(app, [times, minutes, named, unsure, unnamed, named_words, unsure_words, unnamed_words])| {
             let Value::Object(m) = json!({
-                "app": app, "times": times, "minutes": minutes, "speakers_with_name": named, "speakers_without_name": unnamed,
-                "words_with_name": named_words, "words_without_name": unnamed_words,
+                "app": app, "times": times, "minutes": minutes, "speakers_with_name": named, "speakers_unsure": unsure, "speakers_without_name": unnamed,
+                "words_with_name": named_words, "words_unsure": unsure_words, "words_without_name": unnamed_words,
             }) else { unreachable!() };
             m
         })
@@ -591,7 +591,7 @@ mod tests {
     }
 
     fn meeting(d: u32, app: &str, named: u32, unnamed: u32) -> Event {
-        let who = stats::Who { app: app.into(), named, unnamed, named_words: named * 100, unnamed_words: unnamed * 100 };
+        let who = stats::Who { app: app.into(), named, unnamed, named_words: named * 100, unnamed_words: unnamed * 100, ..Default::default() };
         Event::Meeting { at: at(d), minutes: 30, words_me: 1, words_others: 1, confidence: 0.9, langs: BTreeMap::new(), notes: true, who }
     }
 
