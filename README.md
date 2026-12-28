@@ -413,7 +413,8 @@ Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. 
 
 **From your meetings.** Ask what somebody said or what a meeting decided, and it looks through your saved
 notes and transcripts, and says which meeting it has the answer from
-(see [Questions across meetings](#questions-across-meetings)).
+(see [Questions across meetings](#questions-across-meetings)). "What do I owe this week?" is answered from the tasks
+whisp wrote down in them.
 
 **In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
 answers on screen instead of aloud and does not listen for replies on its own. Only the key or
