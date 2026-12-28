@@ -243,6 +243,10 @@ impl Provider for ClaudeCodeText {
         self.ask("catchup", model, CATCH_UP_SYSTEM, &user, Duration::from_secs(30)).context("writing the catch-up")
     }
 
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, _: u32, timeout: Duration) -> Result<String> {
+        self.ask(purpose, model, system, user, timeout)
+    }
+
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok([("haiku", "Claude Haiku (fastest)"), ("sonnet", "Claude Sonnet"), ("opus", "Claude Opus")]
             .into_iter()

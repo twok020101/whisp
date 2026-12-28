@@ -72,8 +72,18 @@ pub struct Filter {
 
 /// All meetings in `dir`, newest first. The live recording, if any, comes first.
 pub fn list(dir: &Path) -> Vec<Meeting> {
+    load(dir, |m, _| m)
+}
+
+/// Every meeting with its contents, in the same order. Each file is read once.
+pub fn read_all(dir: &Path) -> Vec<(Meeting, Contents)> {
+    load(dir, |m, c| (m, c))
+}
+
+/// Reads every meeting, keeping what `keep` makes of each, so a list never holds all transcripts.
+fn load<T>(dir: &Path, keep: impl Fn(Meeting, Contents) -> T) -> Vec<T> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<(std::time::SystemTime, Meeting)> = Vec::new();
+    let mut out: Vec<((bool, String, std::time::SystemTime), T)> = Vec::new();
     for e in entries.flatten() {
         let path = e.path();
         let name = e.file_name().to_string_lossy().into_owned();
@@ -87,16 +97,16 @@ pub fn list(dir: &Path) -> Vec<Meeting> {
             continue;
         }
         let modified = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-        if let Some(m) = describe(&path, live) {
-            out.push((modified, m));
+        if let Some((m, c)) = describe(&path, live) {
+            out.push(((m.live, m.id.clone(), modified), keep(m, c)));
         }
     }
     // File names start with the date, so they sort by time; the file's age breaks ties.
-    out.sort_by(|(ta, a), (tb, b)| b.live.cmp(&a.live).then(b.id.cmp(&a.id)).then(tb.cmp(ta)));
-    out.into_iter().map(|(_, m)| m).collect()
+    out.sort_by(|(a, _), (b, _)| b.cmp(a));
+    out.into_iter().map(|(_, t)| t).collect()
 }
 
-fn describe(path: &Path, live: bool) -> Option<Meeting> {
+fn describe(path: &Path, live: bool) -> Option<(Meeting, Contents)> {
     let name = path.file_name()?.to_string_lossy().into_owned();
     let unfinished = name.ends_with(LIVE);
     let id = name.strip_suffix(if unfinished { LIVE } else { ".md" })?.to_owned();
@@ -104,7 +114,7 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
     let (stem_date, stem_title) = split_stem(&id);
     if unfinished {
         let transcript = live_lines(&text);
-        return Some(Meeting {
+        let m = Meeting {
             title: stem_title.unwrap_or(&id).to_owned(),
             date: stem_date.unwrap_or_default(),
             minutes: None,
@@ -113,7 +123,8 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
             live,
             path: path.to_owned(),
             id,
-        });
+        };
+        return Some((m, Contents { notes: String::new(), transcript }));
     }
     let title = text
         .lines()
@@ -124,7 +135,7 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
         .unwrap_or_else(|| id.clone());
     let (date, minutes) = byline(&text).unwrap_or((stem_date.unwrap_or_default(), None));
     let c = parse(&text);
-    Some(Meeting {
+    let m = Meeting {
         title,
         date,
         minutes,
@@ -133,7 +144,8 @@ fn describe(path: &Path, live: bool) -> Option<Meeting> {
         live: false,
         path: path.to_owned(),
         id,
-    })
+    };
+    Some((m, c))
 }
 
 /// "2026-12-17 1030 Standup" → ("2026-12-17 10:30", "Standup").
