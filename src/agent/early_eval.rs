@@ -19,7 +19,7 @@ struct Ask {
 }
 
 const ASKS: &[Ask] = &[
-    Ask { says: &[("What's on the shopping list on my desktop?", 0.0)], right: |_, said| said.contains("rice") },
+    Ask { says: &[("What's on the shopping list on my desktop?", 0.0)], right: |_, said| said.to_lowercase().contains("rice") },
     Ask { says: &[("Create a folder called Taxes on my desktop.", 0.0)], right: |home, _| home.join("Desktop/Taxes").is_dir() },
     Ask {
         says: &[("Find the November invoice from Meera in my downloads", 0.5), ("and copy it to my documents folder.", 0.0)],
@@ -97,13 +97,14 @@ fn how_much_sooner() {
     let early = std::env::var("WHISP_EVAL_EARLY").is_ok_and(|v| v == "1");
     let times = std::env::var("WHISP_EVAL_TIMES").ok().and_then(|t| t.parse().ok()).unwrap_or(1);
     println!("counted from the last word: when it can be heard, when it is done; early start {early}");
-    for (n, ask) in (0..times).flat_map(|_| ASKS.iter().enumerate()) {
+    for (nth, (n, ask)) in (0..times).flat_map(|_| ASKS.iter().enumerate()).enumerate() {
         for folder in FOLDERS {
             let _ = std::fs::remove_dir_all(home.join(folder));
             std::fs::create_dir_all(home.join(folder)).unwrap();
         }
         FILES.iter().for_each(|(name, text)| std::fs::write(home.join(name), text).unwrap());
-        let (mut s, _rx) = session_in("early-eval", true, Around::default(), |tools| {
+        // (Each its own folder: the socket of the one before may still be closing.)
+        let (mut s, _rx) = session_in(&format!("early-eval-{nth}"), true, Around::default(), |tools| {
             let dir = tools.home.parent().unwrap().to_owned();
             // (Some tools ask the system for the home folder, others whisp.)
             for folder in FOLDERS {
