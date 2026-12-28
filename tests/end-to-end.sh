@@ -45,6 +45,7 @@ fi
 until_true() { for _ in $(seq 600); do "$@" >/dev/null 2>&1 && return; sleep 0.5; done; echo "never happened: $*" >&2; return 1; }
 # Whether the words are in a file, whatever stands between them: where a sentence ends is the model's guess.
 has_words() { tr -s '[:space:]' ' ' <"$1" | tr '[:upper:]' '[:lower:]' | tr -d '[:punct:]' | grep -qF "$words"; }
+written() { ls "$work"/notes/*"$1"; }
 now() { date +%s%N; }
 since() { echo "$((($(now) - $1) / 1000000)) ms"; }
 
@@ -85,13 +86,14 @@ background+=($!)
 until_true sh -c '"$1" calls | grep -q "doesn.t know"' - "$whisp" || { "$whisp" calls; false; }
 "$whisp" record
 start=$(now)
+until_true written .live.txt
 until_true has_words "$work"/notes/*.live.txt
 echo "✓ the first text of the meeting $(since "$start") after it began"
 sleep "${LONGER:-0}"  # seconds of meeting after that, to see whether the text keeps up
 cat "$work"/notes/*.live.txt
 "$whisp" record
 start=$(now)
-until_true ls "$work"/notes/*.md
+until_true written .md
 echo "✓ its note $(since "$start") after its end"
 cat "$work"/notes/*.md
 has_words "$work"/notes/*.md
