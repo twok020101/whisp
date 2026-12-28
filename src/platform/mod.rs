@@ -33,6 +33,9 @@ pub use mac::*;
 #[cfg(not(target_os = "macos"))]
 mod pc;
 
+#[cfg(all(test, not(target_os = "macos")))]
+mod desktop;
+
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]

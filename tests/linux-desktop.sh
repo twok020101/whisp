@@ -1,10 +1,11 @@
 #!/bin/sh
 # Runs the tests that need a desktop on one of their own: a screen in memory, and a sound server
 # whose speaker and microphone exist only there. The ones you use stay out of it.
+# With arguments, runs that command there instead: tests/linux-desktop.sh tests/end-to-end.sh …
 # Needs these packages: xvfb openbox xterm pulseaudio pulseaudio-utils
 set -eu
 cd "$(dirname "$0")/.."
-tests=$(cargo test --locked --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)
+[ $# -gt 0 ] || set -- "$(cargo test --locked --no-run --message-format=json | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -1)" --ignored --test-threads=1 desktop_
 
 work=$(mktemp -d)
 sound= screen= windows=
@@ -30,4 +31,4 @@ windows=$!
 pactl set-default-sink speaker
 pactl set-default-source whisp_mic
 
-"$tests" --ignored --test-threads=1 "${1:-desktop_}"
+"$@"

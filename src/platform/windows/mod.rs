@@ -10,6 +10,8 @@ use super::pc::{app_id, with_clipboard};
 use crate::calls::{self, Browser, CallState, SeenSites};
 
 mod desk;
+#[cfg(test)]
+mod desktop_tests;
 mod sound;
 
 pub use super::pc::*;

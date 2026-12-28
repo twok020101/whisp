@@ -5,10 +5,10 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-try
+  group: windows-try-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  windows:
+  tests:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -19,3 +19,51 @@ jobs:
           prefix-key: static-crt
       - run: cargo test --locked --no-run
       - run: cargo test --locked
+        timeout-minutes: 10
+      - name: A sound card
+        if: always()
+        run: choco install vb-cable -y --no-progress
+      - name: Which sound cards
+        if: always()
+        run: Get-CimInstance Win32_SoundDevice | Format-List Name, Status
+      - name: Shortcuts, pasting, sound and calls on the desktop
+        if: always()
+        timeout-minutes: 5
+        run: cargo test --locked -- --ignored --test-threads 1 desktop_
+
+  whole:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: |
+          echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          sudo apt-get update && sudo apt-get install -y libasound2-dev xvfb openbox xterm pulseaudio pulseaudio-utils
+        id: cpu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: whole
+          key: ${{ steps.cpu.outputs.flags }}
+      - run: cargo build --release --locked
+      - uses: actions/cache@v5
+        with:
+          path: models
+          key: models-1
+      - if: runner.os == 'Windows'
+        run: choco install vb-cable -y --no-progress
+      - run: curl -fsSL -o speech.wav https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
+      - name: One dictation and one meeting
+        timeout-minutes: 15
+        run: |
+          mkdir -p models
+          args=(tests/end-to-end.sh target/release/whisp "$PWD/speech.wav" "ask not what your country can do for you" "$PWD/models")
+          if [ "$RUNNER_OS" = Linux ]; then tests/linux-desktop.sh "${args[@]}"; else "${args[@]}"; fi
