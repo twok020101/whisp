@@ -266,7 +266,8 @@ struct TaskRow: View {
 
     private var unsure: String {
         guard let who = task.owner else { return "Nobody took this. Give it to" }
-        return task.people.contains(who) ? "whisp isn't sure this is \(who). Pick" : "whisp doesn't know who \(who) is. Pick"
+        let voice = who == "Others" || who == "Room" || who.hasPrefix("Speaker ")
+        return voice ? "whisp doesn't know who \(who) is. Pick" : "whisp isn't sure this is \(who). Pick"
     }
 
     private var evidence: some View {
@@ -292,7 +293,9 @@ struct TaskRow: View {
             }
             HStack(spacing: 6) {
                 Button("Open meeting\(task.at.map { " at \($0)" } ?? "")") { m.openMeeting(task.meeting, at: task.at) }.buttonStyle(GhostButton())
-                Button("Change") { changing.toggle() }.buttonStyle(GhostButton()).help("Change the task, its owner or its date")
+                if !changing {
+                    Button("Change") { changing = true }.buttonStyle(GhostButton()).help("Change the task, its owner or its date")
+                }
                 Spacer()
                 Button("Not a task") { m.dropTask(task) }.buttonStyle(.plain).font(Night.font(11)).foregroundStyle(Night.innerMeta)
             }
@@ -330,7 +333,7 @@ struct TaskEditor: View {
             }
             HStack(spacing: 8) {
                 Toggle("Due", isOn: $dated).toggleStyle(.checkbox).font(Night.font(11)).foregroundStyle(Night.innerTitle)
-                if dated { DatePicker("", selection: $date, displayedComponents: .date).labelsHidden() }
+                if dated { DatePicker("", selection: $date, displayedComponents: .date).labelsHidden().controlSize(.small).font(Night.font(11)) }
                 Spacer()
                 Button("Cancel", action: close).buttonStyle(GhostButton())
                 Button("Save", action: save).buttonStyle(PrimaryButton()).disabled(words.isEmpty)

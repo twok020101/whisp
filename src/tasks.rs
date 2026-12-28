@@ -397,6 +397,19 @@ fn day_said(said: &str, met: NaiveDate) -> Option<NaiveDate> {
     if has("today") || has("tonight") || has("eod") || run(&["end", "of", "day"]) || run(&["end", "of", "the", "day"]) {
         return Some(met);
     }
+    // "before the year closes", "by the end of the month", "end of January".
+    let last_of = |y: i32, m: u32| NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, m % 12 + 1, 1).and_then(|d| d.pred_opt());
+    if words.iter().any(|w| matches!(*w, "end" | "ends" | "close" | "closes")) {
+        if has("year") {
+            return last_of(met.year(), 12);
+        }
+        if has("month") {
+            return last_of(met.year(), met.month());
+        }
+        if let (Some(m), false) = (words.iter().find_map(|w| month(w)), words.iter().any(|w| w.starts_with(|c: char| c.is_ascii_digit()))) {
+            return last_of(met.year() + i32::from(m < met.month()), m);
+        }
+    }
     // "15 January", "January 15th", with or without a year.
     for (i, w) in words.iter().enumerate() {
         let Some(m) = month(w) else { continue };
@@ -505,10 +518,13 @@ mod tests {
             ("before Jan 5th", "2027-01-05"),
             ("on the 3rd of January", "2027-01-03"),
             ("by 10 March 2027", "2027-03-10"),
+            ("before the year closes", "2026-12-31"),
+            ("by the end of this month", "2026-12-31"),
+            ("end of February", "2027-02-28"),
         ] {
             assert_eq!(day(said).as_deref(), Some(want), "{said}");
         }
-        for said in ["next week", "next Friday", "by Monday", "after Wednesday", "Tuesday or Wednesday", "in January", "soon", "every Friday", "it may slip"] {
+        for said in ["next week", "next Friday", "by Monday", "after Wednesday", "Tuesday or Wednesday", "in January", "soon", "every Friday", "it may slip", "end of the week", "the end of next month", "this year"] {
             assert_eq!(day(said), None, "{said}");
         }
     }

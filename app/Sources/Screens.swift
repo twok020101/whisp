@@ -163,6 +163,7 @@ struct MeetingsView: View {
                         LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(c.transcript.indices.map { (id: "line \($0)", n: $0) }, id: \.id) { row in
                                 TranscriptLine(line: c.transcript[row.n])
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .padding(.horizontal, 8).padding(.vertical, 3)
                                     .background(RoundedRectangle(cornerRadius: 6).fill(row.n == marked ? Night.bubble : .clear))
                                     .padding(.horizontal, -8).padding(.vertical, -3)
