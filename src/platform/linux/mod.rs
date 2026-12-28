@@ -72,7 +72,8 @@ pub fn paste_text(text: &str) -> Result<()> {
     for (kind, old) in both.into_iter().zip(saved) {
         if with_clipboard(|c| c.get().clipboard(kind).text()).is_ok_and(|now| now == text) {
             let _ = match old {
-                Some(old) => with_clipboard(|c| c.set().clipboard(kind).text(old)),
+                // It may be a password, whose own mark was lost when it was read.
+                Some(old) => with_clipboard(|c| c.set().clipboard(kind).exclude_from_history().text(old)),
                 None => with_clipboard(|c| c.clear_with().clipboard(kind)),
             };
         }

@@ -13,6 +13,8 @@ use super::commandline::{self, Command};
 use super::commands;
 use super::paths::{own_files, place, secret_touch, startup};
 use super::seen::Seen;
+use super::uiplan::parse_keys;
+use crate::shortcut::{key_name, mods};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -429,29 +431,30 @@ impl Policy {
         if base != Verdict::Allow {
             return base;
         }
-        let lower = combo.to_lowercase();
-        let mut parts: Vec<&str> = lower.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
-        let key = parts.pop().unwrap_or("");
-        let cmd = parts.iter().any(|m| matches!(*m, "cmd" | "command" | "⌘" | "meta" | "super"));
-        let bare = parts.is_empty();
+        // Judged by what is pressed, not by how it is written: "⌘+Enter" and "cmd+return" are one key
+        // press. What can't be read can't be pressed either.
+        let Ok((flags, code)) = parse_keys(combo) else { return Verdict::Allow };
+        let with = |m: u64| flags & m != 0;
+        let (cmd, ctrl) = (with(mods::COMMAND), with(mods::CONTROL));
+        // Fn changes nothing about these keys.
+        let bare = !with(mods::ALL);
         let app_l = app.to_lowercase();
-        let shift = parts.iter().any(|m| matches!(*m, "shift" | "⇧"));
-        let option = parts.iter().any(|m| matches!(*m, "option" | "opt" | "alt" | "⌥"));
-        let ctrl = parts.iter().any(|m| matches!(*m, "ctrl" | "control"));
-        let why = match key {
+        let why = match key_name(code).unwrap_or_default() {
             // Ctrl+M and Ctrl+J are Return to a terminal, and pasted text can end in one.
-            "return" | "enter" if is_terminal(app) => Some("it runs what is typed there"),
+            "return" if is_terminal(app) => Some("it runs what is typed there"),
             "m" | "j" if ctrl && is_terminal(app) => Some("it runs what is typed there"),
             "v" if (cmd || ctrl) && is_terminal(app) => Some("it may run a command"),
-            "return" | "enter" if runs_commands(app) && !in_search => Some("it may run a command"),
-            "return" | "enter" if cmd => Some("it may send"),
+            "return" if runs_commands(app) && !in_search => Some("it may run a command"),
+            // Many pages take Ctrl+Return for Cmd+Return.
+            "return" if cmd || ctrl => Some("it may send"),
             // Chats on the web send on Return like the ones with an app of their own.
-            "return" | "enter" if bare && !in_search && is_browser(app) && self.seen.outside() => Some("it may send"),
-            "return" | "enter" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
+            "return" if bare && !in_search && is_browser(app) && self.seen.outside() => Some("it may send"),
+            "return" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
             // These work in every app, whatever is in front. With Option neither asks again.
-            "q" if cmd && shift => Some("it logs you out of the Mac"),
-            "escape" | "esc" if cmd && shift && option => Some("it force-quits the app"),
-            "delete" | "backspace" | "forwarddelete" if cmd => Some("it may delete"),
+            "q" if cmd && with(mods::SHIFT) => Some("it logs you out of the Mac"),
+            "escape" if cmd && with(mods::SHIFT) && with(mods::OPTION) => Some("it force-quits the app"),
+            "delete" if cmd => Some("it may delete"),
+            _ if cmd && code == FORWARD_DELETE => Some("it may delete"),
             _ => None,
         };
         match why {
@@ -460,6 +463,9 @@ impl Policy {
         }
     }
 }
+
+/// The key that deletes forwards. Shortcuts can't end in it, so it has no name there.
+const FORWARD_DELETE: u16 = 117;
 
 /// Programs that do nothing but look, whatever they are given. (Not `pbpaste`: what they copied last may be a password,
 /// and the request may yet be thrown away.)
@@ -622,6 +628,15 @@ mod tests {
         assert!(ask(p.ui_keys("Notes", "option+shift+cmd+q", false)) && ask(p.ui_keys("Notes", "⌘+⇧+q", false)));
         assert!(ask(p.ui_keys("Notes", "cmd+option+shift+esc", false)));
         assert_eq!(p.ui_keys("Notes", "ctrl+cmd+q", false), Verdict::Allow);
+        // However it is written, it is the same key press.
+        for combo in ["⌘+return", "⌘ + Enter", "meta+return", "ctrl+return", "⌃+enter", "cmd+fn+return"] {
+            assert!(ask(p.ui_keys("Microsoft Outlook", combo, false)), "{combo}");
+        }
+        assert!(ask(p.ui_keys("Slack", "fn+return", false)) && ask(p.ui_keys("Slack", "globe+enter", false)));
+        assert!(ask(p.ui_keys("Terminal", "⌃+m", false)) && ask(p.ui_keys("Terminal", "⌘+v", false)));
+        for combo in ["⌘+backspace", "cmd+del", "cmd+forwarddelete", "fn+cmd+delete"] {
+            assert!(ask(p.ui_keys("Finder", combo, false)), "{combo}");
+        }
         // Return after typing into a search box only searches; elsewhere it is an ordinary key.
         assert_eq!(p.ui_keys("Microsoft Teams", "return", true), Verdict::Allow);
         assert_eq!(p.ui_keys("Google Chrome", "return", false), Verdict::Allow);

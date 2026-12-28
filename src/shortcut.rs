@@ -114,7 +114,7 @@ pub(crate) fn key_codes() -> Vec<u16> {
     codes
 }
 
-fn key_name(code: u16) -> Option<&'static str> {
+pub(crate) fn key_name(code: u16) -> Option<&'static str> {
     KEYS.iter().find(|(_, c)| *c == code).map(|(n, _)| *n)
 }
 
