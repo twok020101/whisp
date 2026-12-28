@@ -137,7 +137,7 @@ pub fn split(reply: &str) -> (Option<String>, String) {
 }
 
 /// Gives a saved note this title, in its heading and its file name, and returns where it is now.
-/// The voices saved beside it move along.
+/// The voices heard in it move along.
 pub fn set(note: &Path, title: &str) -> Result<PathBuf> {
     let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
     // An underscore at its end would pass for the end of the byline under it.
@@ -168,11 +168,8 @@ pub fn set(note: &Path, title: &str) -> Result<PathBuf> {
     let base = if base.to_lowercase() == stem.to_lowercase() { base } else { recover::free_name(dir, &base) };
     let to = dir.join(format!("{base}.md"));
     std::fs::rename(note, &to).with_context(|| format!("renaming {}", note.display()))?;
-    let side = voices::sidecar_path(note);
-    if side.exists() {
-        if let Err(e) = std::fs::rename(&side, voices::sidecar_path(&to)) {
-            log::warn!("the meeting's voices stay under its old name: {e}");
-        }
+    if let Err(e) = voices::move_sidecar(note, &to) {
+        log::warn!("the meeting's voices stay under its old name: {e:#}");
     }
     Ok(to)
 }
@@ -251,14 +248,14 @@ mod tests {
         let note = d.join("2026-12-17 1500 Teams call 15 00.md");
         let md = note_markdown("Teams call 15:00", "2026-12-17 15:00", 30, Some("## Summary\n- # Teams call"), "[00:01] Asha: hi\n");
         std::fs::write(&note, md).unwrap();
-        std::fs::write(voices::sidecar_path(&note), "{}").unwrap();
+        voices::save_sidecar(&note, &[("Speaker 1".to_owned(), vec![1.0])].into()).unwrap();
         // Another meeting of that minute has the name already.
         std::fs::write(d.join("2026-12-17 1500 Pricing v2.0 Acme Zen.md"), "# other").unwrap();
 
         let now = set(&note, " Pricing v2.0:  Acme/Zen_\n").unwrap();
         assert_eq!(now, d.join("2026-12-17 1500 Pricing v2.0 Acme Zen (2).md"));
-        assert!(!note.exists() && !voices::sidecar_path(&note).exists());
-        assert!(d.join("2026-12-17 1500 Pricing v2.0 Acme Zen (2).voices.json").exists());
+        assert!(!note.exists() && voices::load_sidecar(&note).is_empty());
+        assert!(voices::load_sidecar(&now).contains_key("Speaker 1"));
         let text = std::fs::read_to_string(&now).unwrap();
         assert_eq!(parse_note(&text).unwrap(), ("Pricing v2.0: Acme/Zen".into(), "[00:01] Asha: hi\n".into()));
         assert!(text.contains("- # Teams call"), "only the heading changes");

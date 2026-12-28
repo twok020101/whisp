@@ -18,6 +18,7 @@ pub struct Config {
     pub update: Update,
     pub agent: Agent,
     pub sync: Sync,
+    pub logs: Logs,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates. Models
     /// without an entry here are priced from LiteLLM's list, the way `ccusage` does.
     pub prices: BTreeMap<String, Price>,
@@ -49,6 +50,16 @@ pub struct Sync {
     /// Carry voiceprints and the words colleagues use too. Off by default: the folder then holds
     /// numbers that can recognise people by voice.
     pub people: bool,
+}
+
+/// What whisp writes into its own log (`whisp logs`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logs {
+    /// Writes down what was said, asked and answered, word for word, and keeps the last ten
+    /// requests to the agent as sound, to find out why a word was misheard. Off, the log says how
+    /// many words there were, not which, and no sound is kept.
+    pub words: bool,
 }
 
 /// The voice agent: talk to whisp and it answers aloud and does things on the Mac.
@@ -330,7 +341,7 @@ impl Default for Meeting {
             language: "auto".into(),
             chunk_seconds: 15,
             end_after_seconds: 20,
-            notes_dir: home().join("Notes").join("whisp"),
+            notes_dir: default_notes_dir(),
             speakers: true,
             name_heard_as: Vec::new(),
             alert_on_name: true,
@@ -426,9 +437,15 @@ pub fn live() -> Option<std::sync::Arc<Config>> {
 }
 
 pub fn set_live(cfg: std::sync::Arc<Config>) {
+    crate::logfile::keep_words(cfg.logs.words);
     if let Ok(mut g) = LIVE.write() {
         *g = Some(cfg);
     }
+}
+
+/// Where meetings are saved unless `[meeting] notes_dir` says otherwise.
+pub fn default_notes_dir() -> PathBuf {
+    home().join("Notes").join("whisp")
 }
 
 pub fn data_dir() -> PathBuf {

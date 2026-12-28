@@ -177,17 +177,17 @@ fn record(
 
     let started_wall = chrono::Local::now();
     let started = Instant::now();
-    std::fs::create_dir_all(&cfg.meeting.notes_dir)
+    crate::folders::create(&cfg.meeting.notes_dir)
         .with_context(|| format!("creating {}", cfg.meeting.notes_dir.display()))?;
     let base = format!("{} {}", started_wall.format("%Y-%m-%d %H%M"), safe_file_name(&title));
     let base = recover::free_name(&cfg.meeting.notes_dir, &base);
     let live_path = cfg.meeting.notes_dir.join(format!("{base}{}", recover::LIVE));
     let mut live = recover::create_live(&live_path)?;
-    log::info!("● recording \"{title}\" (live transcript: {})", live_path.display());
+    log::info!("● recording \"{}\" (live transcript: {})", crate::logfile::private(&title), crate::logfile::private(live_path.display()));
     if room_from_ms.is_some() {
         log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the Mac plays" } else { "" });
     } else if tracks.app.is_none() {
-        log::info!("microphone only: every line will be labelled {}", cfg.meeting.my_name);
+        log::info!("microphone only: every line will be labelled {}", crate::logfile::private(&cfg.meeting.my_name));
     }
 
     // Voices: the raw tracks go to temporary files so they can be told apart when the call ends.
@@ -386,14 +386,14 @@ fn record(
             let mut next = profiles.hints(&words, &people.names());
             next.retain(|w| mention::find(w, &names).is_none());
             if next != call_words {
-                log::debug!("hints for this call: {}", next.join(", "));
+                log::debug!("hints for this call: {}", crate::logfile::private(next.join(", ")));
                 call_words = next;
             }
         }
         let added = transcript.add_chunk(mic_lines, app_lines);
         for line in &added {
             let text = format_line(line);
-            log::info!("{text}");
+            log::info!("{}", crate::logfile::private(&text));
             use std::io::Write;
             let _ = writeln!(live, "{text}");
         }
@@ -410,7 +410,7 @@ fn record(
                 let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms));
                 let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).max(a + 1);
                 if focus::coverage(&app_keep, a..b) < 0.3 {
-                    log::info!("ignored your name heard over silence on the call: \"{}\"", line.text);
+                    log::info!("ignored your name heard over silence on the call: \"{}\"", crate::logfile::private(&line.text));
                     continue;
                 }
                 if throttle.ready(Instant::now()) {
@@ -549,7 +549,7 @@ fn record(
     drop(live);
     drop(shown);
     platform::play_sound("Glass");
-    log::info!("■ saved {}", note_path.display());
+    log::info!("■ saved {}", crate::logfile::private(note_path.display()));
     Ok(note_path)
 }
 
@@ -855,7 +855,7 @@ fn tell_voices_apart(
     for (id, emb) in &clusters {
         match named.get(id) {
             Some((name, basis)) => {
-                log::info!("voice {id}: {name} ({basis:?})");
+                log::info!("voice {id}: {name} ({basis:?})", name = crate::logfile::private(&name));
                 if matches!(basis, Basis::Teams(ms) if *ms >= TEAMS_SURE_MS) || matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
                     learned.learn(name, emb);
                     learn = true;
@@ -954,7 +954,7 @@ fn alert(llm: Arc<dyn Provider>, me: &str, who: Option<String>, line: &Line, rec
         Some(w) => format!("{w} said your name"),
         None => "Your name came up in the call".to_owned(),
     };
-    log::info!("🔔 {title}: {}", line.text);
+    log::info!("🔔 {}: {}", crate::logfile::private(&title), crate::logfile::private(&line.text));
     std::thread::spawn(move || {
         let body = match llm.catch_up(&recent, &me, &said) {
             Ok(b) => b,
@@ -989,7 +989,7 @@ fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str, dict: &std::
             })
             .collect(),
         Err(e) => {
-            log::error!("transcribing {speaker}: {e:#}");
+            log::error!("transcribing {speaker}: {e:#}", speaker = crate::logfile::private(&speaker));
             Vec::new()
         }
     }

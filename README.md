@@ -538,6 +538,10 @@ check_hours = 24
 folder = ""
 people = false               # carry voiceprints too
 
+[logs]
+words = false                # write what was said into the log, and keep the last ten requests to the agent as
+                             # sound, to find out why a word was misheard
+
 [prices]                     # USD per million tokens, matched by part of the model ID
 "haiku-5-5" = { input = 0.10, output = 0.50 }
 ```

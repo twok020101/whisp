@@ -350,7 +350,7 @@ struct SettingsView: View {
             Row("Engine log", "What the engine wrote") {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
             }
-            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
+            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. Nothing anyone said or wrote is in it, and no names.") {
                 Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
             }
         }

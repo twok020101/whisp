@@ -117,7 +117,7 @@ fn result_for(tools: &Toolbox, serial: &Mutex<()>, method: &str, params: &Value)
             let started = std::time::Instant::now();
             let out = tools.call(name, input);
             log::info!("agent tool {name}: {} in {} ms", if out.error { "failed" } else { "ok" }, started.elapsed().as_millis());
-            log::debug!("agent tool {name} {input} -> {}", out.text);
+            log::debug!("agent tool {name} {} -> {}", crate::logfile::private(&input), crate::logfile::private(&out.text));
             let mut content = Vec::new();
             if !out.text.is_empty() || out.image.is_none() {
                 content.push(json!({ "type": "text", "text": if out.text.is_empty() { "done" } else { out.text.as_str() } }));

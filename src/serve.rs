@@ -109,7 +109,8 @@ fn state_event(name: &str, state: &overlay::State) -> Value {
     v
 }
 
-/// Log lines go to the app (and stderr, which the app keeps in its log file).
+/// Log lines go to the app. Warnings also go to stderr, which the app keeps in a file beside what
+/// a crash leaves there; the day's log has the rest.
 pub struct Logger {
     pub level: log::LevelFilter,
 }
@@ -126,9 +127,10 @@ impl log::Log for Logger {
                 log::Level::Warn => "WARN ",
                 _ => "",
             };
-            let line = format!("{t} {lvl}{}", r.args());
-            eprintln!("{line}");
-            status::push_log(line);
+            if r.level() <= log::Level::Warn {
+                crate::logfile::with_words(crate::logfile::keeps_words(), || eprintln!("{t} {lvl}{}", r.args()));
+            }
+            status::push_log(format!("{t} {lvl}{}", r.args()));
             LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         }
     }

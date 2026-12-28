@@ -614,6 +614,7 @@ mod tests {
             "llm.provider", "llm.base_url", "llm.api_key_env", "llm.api_key_command", "llm.aws_profile", "llm.aws_region", "llm.cleanup_model", "llm.notes_model", // where text goes
             "agent.enabled", "agent.brain", "agent.model", "agent.claude_code_model", "agent.claude_code_user_settings", "agent.confirm", "agent.screenshots", // what the agent may do
             "agent.wake_mic", "update.auto", "update.check_hours", "sync.folder", "sync.people",
+            "logs.words", // another Mac must not start writing down what is said there
         ];
         let v = serde_json::to_value(Config::default()).unwrap();
         for (section, keys) in v.as_object().unwrap() {

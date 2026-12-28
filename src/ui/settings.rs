@@ -696,7 +696,7 @@ impl App {
             }
             Act::NotesDir => {
                 let dir = self.cfg.meeting.notes_dir.clone();
-                let _ = std::fs::create_dir_all(&dir);
+                let _ = crate::folders::create(&dir);
                 let _ = std::process::Command::new("open").arg(&dir).spawn();
             }
             Act::Voice(_) | Act::MyVoice => self.notify("x forgets this voice"),
@@ -829,7 +829,7 @@ impl App {
         let mut profiles = crate::profiles::Profiles::load();
         if profiles.forget(name) {
             if let Err(e) = profiles.save() {
-                log::warn!("terms {name} used not forgotten: {e:#}");
+                log::warn!("terms {name} used not forgotten: {e:#}", name = crate::logfile::private(&name));
             }
         }
         match self.voices.save() {

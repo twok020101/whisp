@@ -831,7 +831,7 @@ impl Toolbox {
             bail!("screenshots need macOS");
         }
         self.front.acting("Looking at the screen");
-        let file = std::env::temp_dir().join(format!("whisp-screen-{}.jpg", std::process::id()));
+        let file = crate::folders::passing()?.join(format!("screen-{}.jpg", std::process::id()));
         let path = file.to_string_lossy().into_owned();
         let never = AtomicBool::new(false);
         let shot = shell::run_program("/usr/sbin/screencapture", &["-x", "-t", "jpg", &path], Duration::from_secs(10), &never)?;

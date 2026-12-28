@@ -341,11 +341,11 @@ impl<M: Model> Brain for Conversation<M> {
                     // What was asked of the tool, and why it failed, are what a bug report needs.
                     let asked = super::shell::clip(&input.to_string(), 300);
                     if output.error {
-                        log::info!("agent tool {name} {asked}: failed in {} ms: {}", started.elapsed().as_millis(), super::shell::clip(&output.text, 300));
+                        log::info!("agent tool {name} {}: failed in {} ms: {}", crate::logfile::private(asked), started.elapsed().as_millis(), crate::logfile::private(super::shell::clip(&output.text, 300)));
                     } else {
-                        log::info!("agent tool {name} {asked}: ok in {} ms", started.elapsed().as_millis());
+                        log::info!("agent tool {name} {}: ok in {} ms", crate::logfile::private(asked), started.elapsed().as_millis());
                     }
-                    log::debug!("agent tool {name} {input} -> {}", output.text);
+                    log::debug!("agent tool {name} {} -> {}", crate::logfile::private(&input), crate::logfile::private(&output.text));
                     Block::ToolResult { id, output }
                 })
                 .collect();

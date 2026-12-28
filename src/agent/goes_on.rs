@@ -272,7 +272,7 @@ impl Session {
             self.on_heard(Words { kind: Kind::CutIn, text: Some(rest), whose: Is::Them, stops: self.stops });
             return;
         }
-        log::info!("agent: they had only paused. All of it: \"{text}\"");
+        log::info!("agent: they had only paused. All of it: \"{text}\"", text = crate::logfile::private(&text));
         let on_it = self.works_on_half();
         if let Some(on) = &mut self.goes_on {
             note_spoken_to_agent(std::mem::replace(&mut on.since, Instant::now()), Instant::now());

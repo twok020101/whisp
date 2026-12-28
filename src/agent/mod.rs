@@ -331,7 +331,7 @@ impl Hearing {
             Default::default()
         });
         if whose != Is::Them && sure < SURE_WORDS && !text.is_empty() {
-            log::info!("agent: unsure words ({sure:.2}) in a voice that may be anybody's: \"{text}\" taken as noise");
+            log::info!("agent: unsure words ({sure:.2}) in a voice that may be anybody's: \"{text}\" taken as noise", text = crate::logfile::private(&text));
             return String::new();
         }
         text
@@ -348,7 +348,7 @@ impl Hearing {
     fn whole_request(&self, text: &str, crowded: bool) -> Option<String> {
         self.request(text).or_else(|| {
             let asked = wake::nameless(text).filter(|_| !crowded)?;
-            log::info!("agent: called by its name, which isn't in what was read: \"{asked}\" taken as asked");
+            log::info!("agent: called by its name, which isn't in what was read: \"{asked}\" taken as asked", asked = crate::logfile::private(&asked));
             Some(asked)
         })
     }
@@ -424,8 +424,25 @@ pub fn heard_dir() -> PathBuf {
     dir().join("heard")
 }
 
-/// Keeps a request's recording on this Mac, so "it dropped a word" can be checked afterwards:
-/// was the word in the audio, and did the voice filter cut it? Only the newest few stay.
+/// Deletes the recordings kept while `[logs] words` was on, or by a whisp before 2.10.
+fn forget_heard(folder: &Path) {
+    for f in heard_files(folder) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+fn heard_files(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("heard-")))
+        .collect()
+}
+
+/// Keeps a request's recording on this Mac (`[logs] words`), so "it dropped a word" can be checked
+/// afterwards: was the word in the audio, and did the voice filter cut it? Only the newest few stay.
 fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>) -> Option<PathBuf> {
     if audio.is_empty() || std::fs::create_dir_all(folder).is_err() {
         return None;
@@ -436,12 +453,7 @@ fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>
         return Some(file);
     }
     crate::audio::save_wav(&file, crate::audio::WHISPER_RATE, audio).ok()?;
-    let mut kept: Vec<PathBuf> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wav") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("heard-")))
-        .collect();
+    let mut kept = heard_files(folder);
     kept.sort();
     let extra = kept.len().saturating_sub(HEARD_KEPT);
     for old in &kept[..extra] {
@@ -478,12 +490,12 @@ fn hear(cfg: &Config, stt: &Transcriber, sound: &[f32], called: bool) -> Result<
     let text = dictionary::apply(&text, dict);
     // Near-silence can come back as a run of the hints; five or more in a row is never a request.
     if text.split_whitespace().count() >= 5 && stt::is_prompt_echo(&text, &words) {
-        log::info!("agent: only the hint words (\"{text}\"), taken as noise");
+        log::info!("agent: only the hint words (\"{text}\"), taken as noise", text = crate::logfile::private(&text));
         return Ok(Default::default());
     }
     let kept = without_noise(&text);
     if kept.is_empty() && !text.is_empty() {
-        log::info!("agent: not a request, only \"{text}\"");
+        log::info!("agent: not a request, only \"{text}\"", text = crate::logfile::private(&text));
     }
     Ok((kept, stt::mean_confidence(&pieces)))
 }
@@ -848,7 +860,7 @@ impl Drop for Clear<'_> {
 
 impl Front for VoiceFront {
     fn acting(&self, what: &str) {
-        log::info!("agent: {what}");
+        log::info!("agent: {what}", what = crate::logfile::private(&what));
         // Stopped: its last step is not shown as work going on.
         if !self.cancel.load(Ordering::Relaxed) {
             show_work(pill::acting(what, &pill::key()));
@@ -858,7 +870,7 @@ impl Front for VoiceFront {
     /// Asks twice, then the question stands. Only a clear yes is one: silence, other people's talk
     /// and anything unclear answer nothing.
     fn confirm(&self, what: &str, question: &Question) -> Reply {
-        log::info!("agent asks: {what}");
+        log::info!("agent asks: {what}", what = crate::logfile::private(&what));
         let asking = |on: bool| self.asking.store(on, Ordering::Relaxed);
         asking(true);
         let _asking = Clear(&self.asking);
@@ -1020,7 +1032,7 @@ impl VoiceFront {
         };
         let answer = meant::answer(&said, how, *loud, what);
         let settled = how != How::Unasked(Is::Unsure) || settles(answer, *before, *loud, self.around.knows());
-        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}{}", if settled { "" } else { ", if it is said again" });
+        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}{}", if settled { "" } else { ", if it is said again" }, said = crate::logfile::private(&said));
         *before = Some(answer);
         if answer == Answer::Unclear || !settled {
             return None;
@@ -1815,7 +1827,7 @@ fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> o
         };
         let text = read_unasked(said, &cfg.agent.wake_words, &read)?;
         let counts = around.for_whisp(&text, said.voice, &cfg.agent.wake_words);
-        log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" });
+        log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" }, text = crate::logfile::private(&text));
         counts.then_some(text)
     })
 }
@@ -1841,7 +1853,7 @@ fn read_unasked(said: &Said, names: &[String], read: &dyn Fn(&[String]) -> Optio
     let hints: Vec<String> = meant::HINDI_STOPS.iter().map(|w| (*w).to_owned()).collect();
     let stop = read(&hints).filter(|(_, sure)| *sure >= SURE_STOP).and_then(|(again, _)| meant::hindi_stop(&again));
     if let Some(stop) = stop {
-        log::info!("agent: \"{text}\" read again with stops as hints: \"{stop}\"");
+        log::info!("agent: \"{text}\" read again with stops as hints: \"{stop}\"", text = crate::logfile::private(&text), stop = crate::logfile::private(&stop));
     }
     Some(stop.map_or(text, str::to_owned))
 }
@@ -2033,10 +2045,10 @@ impl Session {
         // A voice it can't tell may stop the work, no more: a change must be theirs.
         let now = Now { doing: Doing::Working, how: How::Unasked(voice), again: false, more: false };
         if voice == Is::Unsure && matches!(meant::meant(&text, now), Meant::Change { .. }) {
-            log::info!("agent: \"{text}\" may be a change, but not surely yours");
+            log::info!("agent: \"{text}\" may be a change, but not surely yours", text = crate::logfile::private(&text));
             return;
         }
-        log::info!("agent: \"{text}\" while it worked ({voice:?})");
+        log::info!("agent: \"{text}\" while it worked ({voice:?})", text = crate::logfile::private(&text));
         self.close_ear();
         self.on_heard(Words { kind: Kind::CutIn, text: Some(text), whose: voice, stops: self.stops });
     }
@@ -2076,7 +2088,7 @@ impl Session {
 
     /// Says something on the card in passing. The work and the voice go on.
     fn aside(&self, text: &str) {
-        log::info!("agent: on the card: {text}");
+        log::info!("agent: on the card: {text}", text = crate::logfile::private(&text));
         if self.working.is_none() {
             sorry(text);
         } else if overlay_on() {
@@ -2321,7 +2333,7 @@ impl Session {
             Kind::More | Kind::FollowUp | Kind::CutIn => How::Unasked(whose),
         };
         if kind == Kind::CutIn && self.cut_off.as_ref().is_some_and(|saying| echoes(&text, saying)) {
-            log::info!("agent: that was whisp itself (\"{text}\"), so it goes on talking");
+            log::info!("agent: that was whisp itself (\"{text}\"), so it goes on talking", text = crate::logfile::private(&text));
             self.go_on();
             return;
         }
@@ -2364,7 +2376,7 @@ impl Session {
             // The task hears of it, with the doubt. Only the asker throws it away for something else.
             meant = Meant::Change { sure: false };
         }
-        log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}");
+        log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}", text = crate::logfile::private(&text));
         let ends_it = matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. });
         let answers_as = if guessed { How::Unasked(whose) } else { how };
         if how.called() && !ends_it && self.answers(&text, answers_as) {
@@ -2569,12 +2581,12 @@ impl Session {
         let read = move |sound: &[f32]| {
             let whose = me.whose(sound);
             let text = me.words(sound, whose);
-            log::info!("agent: read at a pause: \"{text}\"");
+            log::info!("agent: read at a pause: \"{text}\"", text = crate::logfile::private(&text));
             let first = me.request(&text).and_then(|request| instant::opens_first(&request)).filter(|_| early && whose == Is::Them && !over.load(Ordering::Relaxed));
             let mut opened = opened.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(app) = first.filter(|app| opened.as_deref() != Some(app)) {
                 if let Some(done) = instant::open_app(&app, &core.tools) {
-                    log::info!("agent: {} while you were still speaking", done.what);
+                    log::info!("agent: {} while you were still speaking", crate::logfile::private(&done.what));
                     core.did.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} while they were still speaking", done.what));
                     *opened = Some(app);
                 }
@@ -2643,13 +2655,15 @@ impl Session {
                 // Whatever goes wrong in here, the session hears that this is over.
                 let mut tell = Tell(tx, Some(Words { kind, text: Some(String::new()), whose: Is::Unsure, stops }));
                 let mut listen = listen.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(file) = keep_heard(&heard_dir(), &[listen.lead(), &all].concat(), chrono::Local::now()) {
+                if !hearing.cfg.logs.words {
+                    forget_heard(&heard_dir());
+                } else if let Some(file) = keep_heard(&heard_dir(), &[listen.lead(), &all].concat(), chrono::Local::now()) {
                     log::info!("agent recording kept: {}", file.display());
                 }
                 let (sound, read) = listen.end(&all, ended);
                 let whose = hearing.whose(&sound);
                 let text = read.unwrap_or_else(|| hearing.words(&sound, whose));
-                log::info!("agent heard ({:.1} s of it, {whose:?}, {} ms): {text}", sound.len() as f32 / audio::WHISPER_RATE as f32, started.elapsed().as_millis());
+                log::info!("agent heard ({:.1} s of it, {whose:?}, {} ms): {text}", sound.len() as f32 / audio::WHISPER_RATE as f32, started.elapsed().as_millis(), text = crate::logfile::private(&text));
                 let (around, cfg) = (&hearing.around, &hearing.cfg);
                 if kind.asks() {
                     let (how, mic) = match (kind, ended) {
@@ -3099,7 +3113,7 @@ impl Worker {
         log::info!(
             "agent answered (first words {:.1} s, all {:.1} s): {said}",
             first.unwrap_or_default().as_secs_f32(),
-            started.elapsed().as_secs_f32()
+            started.elapsed().as_secs_f32(), said = crate::logfile::private(&said)
         );
         if doubt && said.trim().is_empty() {
             // Not for whisp after all: no tick, and the answer it was said over goes on.
@@ -4068,6 +4082,9 @@ mod tests {
         assert_eq!(names.len(), HEARD_KEPT);
         assert_eq!(names[0], format!("heard-{}.wav", (start + chrono::Duration::seconds(3)).format("%Y%m%d-%H%M%S")));
         assert!(keep_heard(&folder, &[], start).is_none());
+        std::fs::write(folder.join("other.wav"), "").unwrap();
+        forget_heard(&folder);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "only recordings of requests go");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
