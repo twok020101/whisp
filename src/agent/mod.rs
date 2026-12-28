@@ -15,11 +15,15 @@
 //! small wake word model, if that is on).
 
 pub mod activity;
+mod addresses;
 mod after;
+mod applescript;
 pub mod appmap;
 pub mod brain;
 pub mod called;
 pub mod claude_code;
+mod commandline;
+mod commands;
 pub mod docs;
 mod floor;
 mod gesture;
@@ -32,11 +36,13 @@ pub mod meanwhile;
 pub mod memory;
 pub mod overhear;
 pub mod owner;
+mod paths;
 mod pill;
 pub mod policy;
 pub mod projects;
 pub mod question;
 pub mod screen_names;
+pub mod seen;
 pub mod shell;
 pub mod speech;
 pub mod tasks;
@@ -1098,6 +1104,7 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
         }
     };
     let input = format!("{}{text}", core.context());
+    core.tools.policy.seen.heard(text);
     activity::log().begin("typed", text);
     let result = core.turn(&input, &mut out, cancel);
     match &result {
@@ -2435,6 +2442,7 @@ impl Session {
         }
         // "No, make it Thursday": the task hears the rest too.
         if answer == Answer::No && text.split_whitespace().count() > 2 {
+            self.core.tools.policy.seen.heard(text);
             self.core.tools.meanwhile.add(text, true);
         }
         if answer != Answer::Unclear {
@@ -2491,6 +2499,7 @@ impl Session {
         }
         activity::log().add(activity::Kind::Step, &format!("Heard \"{text}\""), "handed to the task with its next step", false);
         if sure {
+            self.core.tools.policy.seen.heard(&text);
             // What it was saying is about the way it was going.
             self.speaker.stop();
         }
@@ -2808,6 +2817,7 @@ impl Session {
                 let system = core.fresh_system();
                 if let Ok(mut b) = core.brain.lock() {
                     b.reset(system);
+                    core.tools.policy.seen.forget();
                 }
                 log::info!("agent: idle, conversation forgotten");
             });
@@ -3011,6 +3021,9 @@ impl Worker {
         let doubt = matches!(&input, Input::Heard(r) if r.doubt.is_some());
         let request = match input {
             Input::Heard(Request { kind, text, call, over, resumes, goes_on, .. }) => {
+                if !doubt {
+                    self.core.tools.policy.seen.heard(&text);
+                }
                 if goes_on {
                     activity::log().add(activity::Kind::Request, &text, "", false);
                 } else {
@@ -3023,6 +3036,8 @@ impl Worker {
                 format!("{}{call}{over}{resumes}{goes_on}<heard>{text}</heard>", self.core.context())
             }
             Input::Note(note) => {
+                // What a task printed, or an answer from a project's files.
+                self.core.tools.policy.seen.read(&note.text);
                 activity::log().begin("background", &note.text);
                 let how = if note.answer { ANSWER_NOTE } else { STATUS_NOTE };
                 format!("{}<background>{}</background>\n{how}", self.core.context(), note.text)
