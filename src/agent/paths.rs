@@ -50,7 +50,7 @@ pub fn place(text: &str, home: &Path, cwd: Option<&Path>) -> Option<PathBuf> {
     Some(out)
 }
 
-fn percent(text: &str) -> String {
+pub(super) fn percent(text: &str) -> String {
     let mut bytes = Vec::new();
     let mut rest = text.as_bytes();
     while let Some((&b, after)) = rest.split_first() {

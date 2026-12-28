@@ -20,6 +20,21 @@ Things that count:
 - A way for another local user or app to read notes, voiceprints or logs it should not reach.
 - Problems in the update path or the release build.
 
+## What protects your data
+
+- whisp's folders open for your account only, and the logs count words instead of holding them
+  ([privacy](docs/privacy.md)).
+- The engine behind Whisp.app, which has the macOS permissions, takes orders only from the app and
+  from the `whisp` it was released with. The agent's tools answer only what that engine started.
+- The voice agent's steps go through rules in whisp's own code, not in the model
+  ([voice agent](README.md#voice-agent)).
+- An update is put in place only when it carries the same signature as the whisp it replaces, and
+  nothing in the npm package runs while it installs.
+- The models whisp fetches by itself are checked against checksums in its code before they are used.
+- When macOS refuses the agent a folder, it stops and tells you, and whisp asks before it goes near
+  that folder again.
+- A company can decide settings for everyone: [whisp in a company](docs/companies.md).
+
 ## Supported versions
 
 Fixes go into the latest release. whisp updates itself once a day unless `[update] auto` is set
@@ -28,4 +43,5 @@ to `"notify"` or `"off"`.
 ## How releases are built
 
 Releases are built by GitHub Actions from this repo (`.github/workflows/release.yml`) and
-published to npm with trusted publishing, so no npm token exists to steal.
+published to npm with trusted publishing, so no npm token exists to steal. The actions the build uses
+are named by commit, and the libraries are looked up in the RustSec advisory database every week.

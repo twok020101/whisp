@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::addresses::{runs_when_opened, scheme};
 use super::applescript::{bare, given_to, looks_js, reads_page, texts, tidy};
+use super::commandline::{self, Command};
 use super::commands;
 use super::paths::{own_files, place, secret_touch, startup};
 use super::seen::Seen;
@@ -108,6 +109,12 @@ impl Policy {
         }
     }
 
+    /// One of whisp's own ready-made errands. `asks`: it reaches other people, so they are asked
+    /// first; anything else only when they want to be asked about everything.
+    pub fn errand(&self, what: &str, asks: bool) -> Verdict {
+        if asks || self.mode == Mode::All { self.settle(Verdict::Ask(what.to_owned())) } else { Verdict::Allow }
+    }
+
     /// A shell command line, run somewhere not known.
     pub fn shell(&self, command: &str) -> Verdict {
         self.shell_in(command, None)
@@ -126,6 +133,13 @@ impl Policy {
             (None, None, Some(what), Mode::All) => Verdict::Ask(what),
             _ => Verdict::Allow,
         }
+    }
+
+    /// Whether a command, run in `cwd`, surely only looks. `shell` allows much more: `python`, `open` and `git commit` run
+    /// without a question, but not before the request is whole.
+    pub fn only_looks(&self, command: &str, cwd: &std::path::Path) -> bool {
+        let line = commandline::read(&command.replace("$HOME/", "~/"));
+        !line.odd && line.commands.iter().all(surely_looks) && self.shell_in(command, Some(cwd)) == Verdict::Allow
     }
 
     /// AppleScript (or JavaScript for Automation) source. `front` is the app in front, which gets
@@ -442,6 +456,65 @@ impl Policy {
     }
 }
 
+/// Programs that do nothing but look, whatever they are given. (Not `pbpaste`: what they copied last may be a password,
+/// and the request may yet be thrown away.)
+const LOOKS: &[&str] = &[
+    "ls", "cat", "head", "grep", "egrep", "fgrep", "pwd", "echo", "which", "whereis", "df", "du", "cal", "whoami",
+    "uname", "sw_vers", "uptime", "wc", "cut", "tr", "nl", "jq", "stat", "basename", "dirname", "realpath", "ps",
+    "pgrep", "lsof", "mdls", "diff", "cmp", "md5", "shasum", "cd", "true",
+];
+
+fn surely_looks(c: &Command) -> bool {
+    // What the shell fills in may be anything.
+    if c.words.iter().chain(&c.reads).any(|w| w.filled) || c.writes.iter().any(|w| w.text != "/dev/null") {
+        return false;
+    }
+    let Some((program, args)) = c.words.split_first() else { return true };
+    let texts: Vec<String> = args.iter().map(|w| w.text.clone()).collect();
+    // (`*` and `{-a,-b}` may become an option, or one file more than there seems to be.)
+    !program.pattern && (LOOKS.contains(&program.text.as_str()) || !args.iter().any(|w| w.pattern) && looks(&program.text, &texts))
+}
+
+/// Whether this program, given these arguments, does nothing but look. Not on the list: it may do more.
+fn looks(program: &str, args: &[String]) -> bool {
+    let plain: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    // One of these options, also with its value attached ("-ofile", "--output=file").
+    let option = |ones: &[&str]| args.iter().any(|a| ones.iter().any(|o| a == o || (a.starts_with(o) && (!o.starts_with("--") || a[o.len()..].starts_with('=')))));
+    // One letter among the short ones ("-20f").
+    let short = |letter: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter));
+    match program {
+        // With a file of that name in the second place it writes it.
+        "uniq" => plain.len() < 2,
+        "sort" => !option(&["--output", "--compress-program"]) && !short('o'),
+        "rg" => !option(&["--pre", "--hostname-bin"]),
+        // These never end.
+        "tail" => !option(&["--follow"]) && !short('f') && !short('F'),
+        "mdfind" => !option(&["-live"]),
+        // Without the plus sign it sets the clock.
+        "date" => plain.iter().all(|a| a.starts_with('+') || args.iter().any(|v| v == "-v" || v == "-r" || v == "-d")) && !option(&["-s", "--set", "-f"]),
+        "find" => !args.iter().any(|a| ["-exec", "-ok", "-delete", "-fprint", "-fls"].iter().any(|does| a.starts_with(does))),
+        "defaults" => plain.first() == Some(&"read"),
+        "git" => {
+            let at = if args.first().is_some_and(|a| a == "-C") { 2 } else { 0 };
+            let Some((what, rest)) = args.get(at..).and_then(<[String]>::split_first) else { return false };
+            let only_flags = rest.iter().all(|a| ["-a", "-r", "-v", "-vv", "-av", "-avv", "--all", "--list", "--show-current", "--sort=-committerdate"].contains(&a.as_str()));
+            match what.as_str() {
+                "status" | "log" | "diff" | "show" | "blame" | "ls-files" | "rev-parse" | "describe" | "shortlog" => !option(&["--output", "--ext-diff", "--textconv"]),
+                "branch" | "remote" => only_flags,
+                _ => false,
+            }
+        }
+        "gh" => {
+            let looks = matches!(
+                plain.get(..2),
+                Some(["pr", "list" | "view" | "status" | "checks" | "diff"] | ["issue", "list" | "view" | "status"] | ["run", "list" | "view"] | ["repo", "list" | "view"] | ["release", "list" | "view"])
+            );
+            looks && !option(&["-w", "--web"]) && !args.iter().any(|a| a == "--watch")
+        }
+        _ => false,
+    }
+}
+
 /// Ways a script does something that can't be read off it; what the question says.
 fn hidden_work(bare: &str, tidy: &str, js: bool) -> Option<&'static str> {
     const BUILDS: &[&str] = &["run script", "load script", "store script", "use framework", "current application", "use script", "system attribute", "run vb macro", "do visual basic", "run xlm macro", "launchagents", "launchdaemons"];
@@ -503,6 +576,8 @@ pub(super) fn short(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     impl Policy {
@@ -825,5 +900,87 @@ mod tests {
         assert_eq!(Mode::parse("never"), Mode::Never);
         assert_eq!(Mode::parse("risky"), Mode::Risky);
         assert_eq!(Mode::parse("anything else"), Mode::Risky);
+    }
+
+    #[test]
+    fn only_what_surely_looks_runs_before_a_request_is_whole() {
+        let p = policy(Mode::Risky);
+        for command in [
+            "ls -la ~/Downloads | head -20",
+            "mdfind -name 'budget' 2>/dev/null | head",
+            "cd ~/Projects/whisp && git status && git log --oneline -5",
+            "git -C ~/Projects/whisp diff --stat",
+            "find ~/Documents -name '*.xlsx' -mtime -7",
+            "grep -rn \"fn main\" src; wc -l src/main.rs",
+            "date +%A",
+            "date -v+1d +%F",
+            "gh pr list --limit 5",
+            "tail -50 build.log",
+            "sort names.txt | uniq -c",
+            "defaults read com.apple.dock autohide",
+            "ls -t \"$HOME/Downloads\" 2>&1 | head -3",
+            "cat *.md 2>/dev/null",
+            "wc -l < notes.txt",
+        ] {
+            assert!(p.only_looks(command, Path::new("/Users/me/Projects/app")), "{command}");
+        }
+        for command in [
+            "open -a Safari",
+            "python3 report.py",
+            "echo done > notes.txt",
+            "ls >> list.txt",
+            "find . -name '*.log' -delete",
+            "find . -name '*.log' -exec mv {} /tmp \\;",
+            "ls $(touch x)",
+            "ls `touch x`",
+            "diff <(touch x) y",
+            "cat a; touch b",
+            "ls | xargs touch",
+            "ls & osascript -e 'beep'",
+            "git commit -am wip",
+            "git branch new-one",
+            "git diff --output=x",
+            "git -c core.pager=x log",
+            "git",
+            "sort -o names.txt names.txt",
+            "sort --output=names.txt names.txt",
+            "sort -uo names.txt names.txt",
+            "uniq a b",
+            "tail -f build.log",
+            "tail -20f build.log",
+            "rg --pre ./x y",
+            "gh pr view 5 --web",
+            "gh pr merge 5",
+            "gh",
+            "date 0101000026",
+            "defaults write com.apple.dock autohide -bool true",
+            "PAGER=./x git log",
+            "env touch x",
+            "awk 'BEGIN { system(\"touch x\") }'",
+            "sed -i s/a/b/ x",
+            "curl https://example.com",
+            "cat ~/.ssh/id_rsa",
+            "rm x",
+            "sudo ls",
+            "\\touch x",
+            "pbpaste",
+            "> notes.txt",
+            "ls &> list.txt",
+            "find . {-delete,-print}",
+            "find . -{delete,print}",
+            "find . $(echo -delete)",
+            "find . $X",
+            "find *",
+            "uniq a*",
+            "uniq a{,b}",
+            "l* x",
+            "$X x",
+            "git {commit,log}",
+            "ls() { touch x; }; ls",
+            "ls *(e:'touch x':)",
+            "cat 'x",
+        ] {
+            assert!(!p.only_looks(command, Path::new("/Users/me/Projects/app")), "{command}");
+        }
     }
 }

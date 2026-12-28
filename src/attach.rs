@@ -29,11 +29,32 @@ struct Conn {
     lines: BufReader<UnixStream>,
 }
 
+/// The engine turned this whisp away: it isn't signed as the app is.
+#[derive(Debug)]
+struct Refused;
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Whisp.app takes orders only from the whisp it was released with. Update both (`whisp update`), or \
+             run this one by itself with WHISP_STANDALONE=1",
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
 impl Conn {
     fn open(timeout: Duration) -> Result<Self> {
         let out = UnixStream::connect(socket_path())?;
         out.set_read_timeout(Some(timeout))?;
-        let lines = BufReader::new(out.try_clone()?);
+        let mut lines = BufReader::new(out.try_clone()?);
+        // It greets whoever may give it orders (src/peer.rs).
+        let mut greeting = String::new();
+        lines.read_line(&mut greeting)?;
+        if serde_json::from_str::<Value>(&greeting).is_ok_and(|v| v["event"] == "refused") {
+            return Err(Refused.into());
+        }
         Ok(Conn { out, lines })
     }
 
@@ -74,14 +95,21 @@ pub fn wanted() -> bool {
 /// Connects to Whisp.app's engine, opening the app (in the background) if it isn't running.
 pub fn connect() -> Result<Arc<Remote>> {
     let app = crate::app::installed().ok_or_else(|| anyhow!("Whisp.app is not installed"))?;
-    if Conn::open(Duration::from_secs(5)).is_err() {
+    let refused = |e: &anyhow::Error| e.is::<Refused>();
+    if let Err(e) = Conn::open(Duration::from_secs(5)) {
+        if refused(&e) {
+            return Err(e);
+        }
         std::process::Command::new("open")
             .arg("-g")
             .arg(&app)
             .status()
             .with_context(|| format!("opening {}", app.display()))?;
         let start = Instant::now();
-        while Conn::open(Duration::from_secs(5)).is_err() {
+        while let Err(e) = Conn::open(Duration::from_secs(5)) {
+            if refused(&e) {
+                return Err(e);
+            }
             if start.elapsed() > Duration::from_secs(20) {
                 bail!("Whisp.app did not answer. Open it once from Applications, or run with WHISP_STANDALONE=1");
             }

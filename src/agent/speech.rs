@@ -468,7 +468,7 @@ impl Inner {
                     }
                     Err(e) => log::warn!("voice: {e}"),
                 },
-                None => log::info!("(would say) {next}"),
+                None => log::info!("(would say) {next}", next = crate::logfile::private(&next)),
             }
             if self.again.swap(false, Ordering::SeqCst) && go_on() {
                 if let Ok(mut q) = self.queue.lock() {
@@ -520,7 +520,7 @@ pub fn best_voice(list: &str) -> Option<String> {
 /// None when the voice won't write to a file (some Siri voices don't).
 fn rendered(voice: &str, rate: u32, sentence: &str) -> Option<Vec<f32>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let file = std::env::temp_dir().join(format!("whisp-say-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let file = crate::folders::passing().ok()?.join(format!("say-{}-{}.wav", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     let mut cmd = voice_command(voice, rate, "")?;
     cmd.args(["--file-format=WAVE", "--data-format=LEI16@24000", "-o"]).arg(&file).args(["--", sentence]);
     let ok = cmd.status().is_ok_and(|s| s.success());

@@ -18,7 +18,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
-use super::{accept_cleanup, cleanup_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
+use super::{accept_cleanup, cleanup_request, notes_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
 use crate::agent::shell;
 use crate::config::Llm as LlmConfig;
 use crate::stats;
@@ -183,7 +183,7 @@ impl Inner {
             bail!("no model set: put the name your server uses in [llm] cleanup_model and notes_model");
         }
         let started = Instant::now();
-        let no_thinking = self.cfg.fast_cleanup && (purpose == "cleanup" || purpose == "catchup");
+        let no_thinking = self.cfg.fast_cleanup && super::quick(purpose);
         let once = || -> Result<(String, (u32, u32))> {
             let key = self.key()?;
             self.rt.block_on(async {
@@ -470,10 +470,8 @@ impl Provider for OpenAi {
         accept_cleanup(text, &out)
     }
 
-    fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String> {
-        let user = format!(
-            "Meeting: {title}\nThe person taking these notes is \"{my_name}\" (lines labelled {my_name}).\n\n<transcript>\n{transcript}\n</transcript>"
-        );
+    fn notes_with(&self, model: &str, transcript: &str, title: &str, date: &str, my_name: &str) -> Result<String> {
+        let user = notes_request(transcript, title, date, my_name);
         // Room for a model that thinks first, and time for one running on this Mac.
         let timeout = Duration::from_secs(if self.inner.local() { 600 } else { 240 });
         self.inner.ask("notes", model, NOTES_SYSTEM, &user, 8192, timeout).context("writing meeting notes")
@@ -484,6 +482,14 @@ impl Provider for OpenAi {
             "The person away from the keyboard is \"{my_name}\". This line just mentioned them:\n{said}\n\n<transcript>\n{recent}\n</transcript>"
         );
         self.inner.ask("catchup", model, CATCH_UP_SYSTEM, &user, 1024, Duration::from_secs(25)).context("writing the catch-up")
+    }
+
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, max_tokens: u32, timeout: Duration) -> Result<String> {
+        self.inner.ask(purpose, model, system, user, max_tokens, timeout)
+    }
+
+    fn runs(&self) -> super::Runs {
+        if self.inner.local() { super::Runs::ThisMac } else { super::Runs::Away }
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {

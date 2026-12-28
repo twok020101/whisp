@@ -25,7 +25,8 @@ const INSTRUCTIONS: &str = "Meeting notes and transcripts recorded locally by wh
 Start with search_meetings to find what was said about a topic, or list_meetings for recent meetings, then get_meeting \
 for the notes (summary, decisions, action items) and the transcript. Meetings are named by id (the file name, e.g. \
 \"2026-12-17 1030 Standup\"), by words of the title or date, by \"latest\", or by \"live\" for the call being recorded now. \
-Transcript lines read \"[mm:ss] Speaker (lang): text\"; \"Speaker 1\" etc. are voices whisp couldn't name. Lines may be \
+Transcript lines read \"[mm:ss] Speaker (lang): text\"; \"Speaker 1\" etc. are voices whisp couldn't name, and a \
+name with a question mark (\"Asha Verma?\") is likely but not certain, so say so when you use it. Lines may be \
 in Hindi (Devanagari) or Hinglish.";
 
 /// Runs the server until stdin closes.
@@ -74,6 +75,7 @@ fn handle(dir: &Path, msg: &Value) -> Option<Value> {
         "ping" => ok(id, json!({})),
         "tools/list" => ok(id, json!({ "tools": tools() })),
         "tools/call" => {
+            crate::stats::note(crate::stats::Noted::NotesRead);
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
             match call(dir, name, &args) {
