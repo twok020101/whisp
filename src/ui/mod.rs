@@ -84,7 +84,7 @@ impl Screen {
 enum Msg {
     Models(Result<Vec<ModelInfo>, String>),
     Tested(String, Result<(String, u32), String>),
-    Regenerated(PathBuf, Result<(), String>),
+    Regenerated(Result<PathBuf, String>),
     MeetingSaved(Result<PathBuf, String>),
     /// The shortcut pressed while recording one (None: cancelled with Escape).
     Captured(Action, Option<Shortcut>),
@@ -110,6 +110,8 @@ enum Input {
     MyName,
     HeardAs,
     SpeakerName,
+    /// Another title for this note.
+    NoteTitle(PathBuf),
     /// Adding words to the dictionary (None), or changing the word at this index.
     DictWord(Option<usize>),
     /// Adding a replacement (None), or changing the one for this heard phrase.
@@ -448,14 +450,21 @@ impl App {
                 }
                 self.tests.insert(id, r);
             }
-            Msg::Regenerated(path, r) => {
-                self.regenerating = None;
-                match r {
-                    Ok(()) => self.notify_tone(format!("Notes rewritten: {}", note_title(&path)), Tone::Good),
-                    Err(e) => self.notify_tone(format!("Could not rewrite notes: {e}"), Tone::Bad),
-                }
+            Msg::Regenerated(r) => {
+                // Looking at the note that was rewritten: stay on it, whatever it is called now.
+                let was = self.regenerating.take();
+                let on_it = was.is_some() && self.selected_note() == was;
                 self.preview_for = None;
                 self.reload_notes();
+                match r {
+                    Ok(path) => {
+                        self.notify_tone(format!("Notes rewritten: {}", note_title(&path)), Tone::Good);
+                        if on_it {
+                            self.select_note(&path);
+                        }
+                    }
+                    Err(e) => self.notify_tone(format!("Could not rewrite notes: {e}"), Tone::Bad),
+                }
             }
             Msg::MeetingSaved(r) => {
                 match r {
@@ -665,6 +674,7 @@ impl App {
                         self.save_heard_as(list);
                     }
                     Input::SpeakerName => self.apply_speaker_name(text.trim()),
+                    Input::NoteTitle(note) => self.rename_note(&note, text.trim()),
                     Input::DictWord(row) => self.save_dict_word(row, &text),
                     Input::DictReplacement(old) => self.save_dict_replacement(old, &text),
                     _ => {}
@@ -845,6 +855,7 @@ impl App {
                 self.notify("Notes reloaded");
             }
             KeyCode::Char('s') => self.start_naming(),
+            KeyCode::Char('t') => self.start_renaming(),
             KeyCode::Char('o') | KeyCode::Enter => {
                 if let Some(p) = self.selected_note() {
                     let _ = std::process::Command::new("open").arg(&p).spawn();
@@ -879,6 +890,43 @@ impl App {
             *terminal = ratatui::init();
             let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
             self.preview_for = None;
+        }
+    }
+
+    /// Asks for the selected note's new title, starting from the one it has.
+    fn start_renaming(&mut self) {
+        let Some(note) = self.selected_note() else {
+            self.notify("Pick a note first");
+            return;
+        };
+        if note.extension().is_none_or(|e| e != "md") {
+            self.notify("A meeting can be renamed once its note is saved");
+            return;
+        }
+        let heading = std::fs::read_to_string(&note).ok().and_then(|md| md.lines().next()?.strip_prefix("# ").map(|t| t.trim().to_owned()));
+        self.buffer = heading.unwrap_or_else(|| note_title(&note));
+        self.input = Input::NoteTitle(note);
+    }
+
+    fn rename_note(&mut self, note: &Path, title: &str) {
+        if title.is_empty() {
+            return;
+        }
+        match crate::title::set(note, title) {
+            Ok(now) => {
+                self.preview_for = None;
+                self.reload_notes();
+                self.select_note(&now);
+                crate::serve::meetings_changed();
+                self.notify_tone(format!("✓ Renamed: {title}"), Tone::Good);
+            }
+            Err(e) => self.notify_tone(format!("Could not rename: {e:#}"), Tone::Bad),
+        }
+    }
+
+    fn select_note(&mut self, note: &Path) {
+        if let Some(i) = self.visible_notes().iter().position(|p| p.as_path() == note) {
+            self.notes_state.select(Some(i));
         }
     }
 
@@ -955,14 +1003,19 @@ impl App {
         self.notify_tone(format!("Rewriting notes with {}…", short_model(&self.llm.model(Role::Notes))), Tone::Info);
         self.regenerating = Some(path.clone());
         std::thread::spawn(move || {
-            let r = (|| -> Result<(), String> {
+            let r = (|| -> Result<PathBuf, String> {
                 let md = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let (title, text) = transcript::parse_note(&md).ok_or("not a whisp note (no transcript)")?;
                 let notes = llm.notes(&text, &title, &me).map_err(|e| short_error(&format!("{e:#}")))?;
-                let updated = transcript::replace_notes(&md, &notes).ok_or("could not find the notes section")?;
-                std::fs::write(&path, updated).map_err(|e| e.to_string())
+                let updated = transcript::replace_notes(&md, &notes.text).ok_or("could not find the notes section")?;
+                std::fs::write(&path, updated).map_err(|e| e.to_string())?;
+                // A note from before meetings got titles ("Teams call 15:00") gets one now.
+                match crate::title::better(&title, notes.title.as_deref()) {
+                    Some(t) => crate::title::set(&path, &t).map_err(|e| format!("{e:#}")),
+                    None => Ok(path),
+                }
             })();
-            let _ = tx.send(Msg::Regenerated(path, r));
+            let _ = tx.send(Msg::Regenerated(r));
         });
     }
 

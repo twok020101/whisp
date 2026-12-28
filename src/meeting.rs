@@ -26,7 +26,7 @@ use crate::calls::{Source, TEAMS};
 use crate::watch::{Action, Watches};
 use crate::roster::{self, Basis, Clues, Timeline, TEAMS_SURE_MS};
 use crate::room::{self, ROOM};
-use crate::{mention, recover, stats, status};
+use crate::{mention, recover, stats, status, title};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
 
 /// A recording in progress. Dropping it without [`Session::stop`] still writes the note.
@@ -456,6 +456,7 @@ fn record(
     }
     drop(tracks);
     drop(captions);
+    let window_titles = people.titles();
     let people = people.finish();
     if dropped_muted > 0 {
         log::info!("left out {dropped_muted} microphone line(s) said while you were muted in Teams");
@@ -496,12 +497,17 @@ fn record(
         }
     }
     let rendered = transcript.render();
+    let from_teams = title::from_teams_windows(&window_titles, &people.names());
+    let mut from_model = None;
     let notes = if transcript.is_empty() {
         None
     } else {
         log::info!("writing notes…");
-        match llm.notes(&rendered, &title, &cfg.meeting.my_name) {
-            Ok(n) => Some(n),
+        match llm.notes(&rendered, from_teams.as_deref().unwrap_or(&title), &cfg.meeting.my_name) {
+            Ok(n) => {
+                from_model = n.title;
+                Some(n.text)
+            }
             Err(e) => {
                 log::warn!("notes unavailable: {e:#}");
                 None
@@ -536,6 +542,7 @@ fn record(
         notes: notes.is_some(),
         who,
     });
+    let title = title::choose(&title, from_teams, from_model.as_deref(), transcript.lines().iter().map(|l| l.speaker.as_str()), &cfg.meeting.my_name);
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
@@ -546,6 +553,11 @@ fn record(
     }
     let _ = std::fs::remove_file(&live_path);
     recover::delete_audio(&tmp, &cfg.meeting.notes_dir);
+    // Last: until here the note, the live file and the audio are one meeting by their name.
+    let note_path = title::set(&note_path, &title).unwrap_or_else(|e| {
+        log::warn!("the note's file keeps its first name: {e:#}");
+        note_path
+    });
     drop(live);
     drop(shown);
     platform::play_sound("Glass");
@@ -726,6 +738,8 @@ struct PeopleWatch {
     timeline: Arc<Mutex<Timeline>>,
     /// Teams' live captions, when they are on: who said what.
     heard: Arc<Mutex<Heard>>,
+    /// Titles of the window showing the meeting, and how often each was seen.
+    titles: Arc<Mutex<std::collections::BTreeMap<String, u32>>>,
     on_call: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -735,10 +749,11 @@ impl PeopleWatch {
     fn start(started: Instant) -> Self {
         let timeline = Arc::new(Mutex::new(Timeline::default()));
         let heard = Arc::new(Mutex::new(Heard::default()));
+        let titles = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let on_call = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (timeline, heard, on_call, done) = (timeline.clone(), heard.clone(), on_call.clone(), done.clone());
+            let (timeline, heard, titles, on_call, done) = (timeline.clone(), heard.clone(), titles.clone(), on_call.clone(), done.clone());
             std::thread::Builder::new()
                 .name("teams-people".into())
                 .spawn(move || {
@@ -763,6 +778,9 @@ impl PeopleWatch {
                         }
                         if people_due && on_call.load(Ordering::Relaxed) {
                             let at = started.elapsed().as_millis() as u64;
+                            if let Some(t) = platform::teams_title() {
+                                *titles.lock().unwrap_or_else(|e| e.into_inner()).entry(t).or_insert(0) += 1;
+                            }
                             if let Some(tiles) = platform::teams_tiles() {
                                 let seen: Vec<_> = tiles.iter().filter_map(|t| roster::parse_tile(t)).collect();
                                 let mut t = timeline.lock().unwrap_or_else(|e| e.into_inner());
@@ -781,7 +799,7 @@ impl PeopleWatch {
                 .map_err(|e| log::warn!("who is unmuted in Teams won't be read: {e}"))
                 .ok()
         };
-        Self { timeline, heard, on_call, done, thread }
+        Self { timeline, heard, titles, on_call, done, thread }
     }
 
     /// Reads the window only while the call's own audio is being recorded.
@@ -795,6 +813,10 @@ impl PeopleWatch {
 
     fn now(&self) -> std::sync::MutexGuard<'_, Timeline> {
         self.timeline.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn titles(&self) -> std::collections::BTreeMap<String, u32> {
+        self.titles.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn finish(mut self) -> Timeline {

@@ -142,6 +142,7 @@ is missing.
 | `whisp look Notes [--menus] [--status] [--find text] [--read]` | Show an app the way the agent reads it (its window as text; `--read` gives what it says, without the controls; `whisp look --all` checks every open app) |
 | `whisp doc report.xlsx [--count]` | Show a file the way the agent reads it: Excel, PowerPoint, PDF, Word, CSV or text, as text |
 | `whisp notes list` / `search <words>` / `show <meeting>` | Read meeting notes and transcripts in the terminal (`--json` for scripts) |
+| `whisp notes rename <meeting> <title>` | Give a meeting another title |
 | `whisp mcp setup [claude\|codex]` | Let Claude Code and Codex read your meeting notes (see [Meeting notes in your coding agent](#meeting-notes-in-your-coding-agent)) |
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
@@ -206,7 +207,12 @@ be to count as background. `only_my_voice = false` turns it all off.
 - **Only sound is transcribed:** silent stretches of either track (a muted call) never reach
   Whisper, which otherwise invents words over silence. Your own name is never among Whisper's hints
   in meetings, and a name alert needs the name in audible call audio.
-- **Files:** `~/Notes/whisp/2026-12-15 1030 Teams call 10:30.md`, with the notes on top and the full
+- **Titles:** when a meeting ends, its note is named after the Teams meeting (read from the title of
+  its window). For other calls, a Teams call with one person or a meeting nobody named, the notes
+  model names it by what was discussed; without a model it is "Call with Asha". Change any title with
+  the pencil in the app, `t` in the terminal's Notes or `whisp notes rename`; the note's file is
+  renamed too. `whisp meeting Standup` sets one from the start.
+- **Files:** `~/Notes/whisp/2026-12-15 1030 Design review.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved. If whisp is cut off during a call (a
   crash, an update), the next start turns the `.live.txt` into a normal note.
@@ -290,7 +296,7 @@ it can contain names and meeting text, so check it before sharing any part of it
   `/` filters, `c` uses the selected one for cleanup, `n` for notes (saved to the config file),
   `t` runs a speed test on your last dictation, `i` types a model ID by hand, `r` reloads.
 - **Notes:** your meeting notes, newest first, with a preview. `/` searches, `r` rewrites the notes
-  with the current notes model, `o` opens, `e` opens in `$EDITOR`, `f` shows in Finder.
+  with the current notes model (and titles an old "Teams call 10:30"), `t` changes the title, `o` opens, `e` opens in `$EDITOR`, `f` shows in Finder.
 - **Stats:** today, 7 days, 30 days or all time (`←` `→`): dictations, words, meetings, minutes,
   languages, and Bedrock calls, latency, tokens and estimated cost per model.
 - **Shortcuts:** the global shortcuts for dictation and for starting/stopping a meeting. Pick one
