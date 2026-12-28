@@ -181,6 +181,10 @@ be to count as background. `only_my_voice = false` turns it all off.
   window shows a meeting's controls for 20 seconds, the call is over too. Press `m` (or Ctrl+Option+M)
   to stop any recording yourself; whisp then leaves that call alone until it ends. Nothing
   connects to Teams or your Microsoft account.
+- **A Teams call nobody answers** leaves no meeting. While it rings, Teams' call clock isn't running
+  yet; whisp transcribes nothing until it does, and an answered call's transcript begins with the
+  answer. This needs Accessibility too. A call still without a clock after three minutes is recorded
+  like any other, and so is anything you start recording yourself.
 - **Two tracks:** your microphone, and a CoreAudio *process tap* that records what the Mac plays
   (everything except whisp, as OpenWhispr does, since the process that plays a call's audio is not
   always the one holding the microphone). It works with speakers and AirPods alike. Lines from the

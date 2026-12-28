@@ -40,6 +40,16 @@ pub fn delete_audio(audio: &Path, notes_dir: &Path) {
     }
 }
 
+/// Removes everything a recording that is not to be kept has written.
+pub fn discard(live: &Path, audio: &Path, base: &str) {
+    let files = AUDIO.iter().map(|end| audio.join(format!("{base}{end}"))).chain([live.to_owned()]);
+    for path in files.filter(|p| p.exists()) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!("{} not deleted: {e}", path.display());
+        }
+    }
+}
+
 /// Where locks don't work (some network folders), a live file untouched for this long is over.
 const QUIET: Duration = Duration::from_secs(30 * 60);
 
@@ -174,6 +184,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn a_recording_not_kept_leaves_nothing_and_touches_no_other() {
+        let dir = std::env::temp_dir().join(format!("whisp-discard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.live.txt", "a.app.pcm", "a.mic.pcm", "a (2).live.txt", "a (2).mic.pcm"] {
+            std::fs::write(dir.join(f), "x").unwrap();
+        }
+        discard(&dir.join("a.live.txt"), &dir, "a");
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, ["a (2).live.txt", "a (2).mic.pcm"]);
     }
 
     #[test]
