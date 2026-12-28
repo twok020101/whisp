@@ -52,7 +52,7 @@ struct MeetingsView: View {
                 }.buttonStyle(PrimaryButton())
             }
             AskMeetings { s in
-                m.selectedLine = s.line
+                m.sourceLine = s.line
                 open(s.meeting)
             }
             .id("ask")
@@ -229,8 +229,8 @@ struct MeetingsView: View {
             switch r {
             case .success(let c):
                 contents = c; problem = nil
-                if let line = m.selectedLine {
-                    m.selectedLine = nil
+                if let line = m.sourceLine {
+                    m.sourceLine = nil
                     tab = c.transcript.contains(line) ? 1 : 0
                     marked = line
                 }
