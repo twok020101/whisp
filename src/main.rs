@@ -590,6 +590,9 @@ fn real_main(cli: Cli) -> Result<()> {
             for a in &state.apps {
                 println!("  {}: microphone {}, sound {}", a.app, if a.mic { "on" } else { "off" }, if a.sound { "on" } else { "off" });
             }
+            if !state.unknown.is_empty() {
+                println!("  a program whisp doesn't know: microphone on, sound on (a recording you start takes it in)");
+            }
             println!("processes: {}", if state.bundle_ids.is_empty() { "none using audio".into() } else { state.bundle_ids.join(", ") });
             println!("pids: {:?}", state.pids);
             Ok(())

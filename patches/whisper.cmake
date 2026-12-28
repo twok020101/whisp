@@ -6,6 +6,9 @@
 # 2. whisp_set_lang_audio_ctx gives language detection a short window too. whisper_full's
 #    audio_ctx is set only after the language has been found.
 #
+# Linux and Windows get two more changes, for speed without a GPU, and Linux one that keeps it from
+# crashing: see below.
+#
 # whisp calls whisp_set_lang_audio_ctx, so a build that skipped this file does not link. After
 # changing this file, or moving to another whisper.cpp: cargo clean -p whisper-rs-sys
 
@@ -14,6 +17,11 @@
 if(CMAKE_HOST_WIN32)
     set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /O2 /Ob2 /DNDEBUG")
     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /O2 /Ob2 /DNDEBUG")
+endif()
+
+# Away from the Mac's GPU the processor does the work: these kernels take a sixth to a third off it.
+if(NOT CMAKE_HOST_APPLE)
+    set(GGML_LLAMAFILE ON CACHE BOOL "")
 endif()
 
 set(whisp_source "${CMAKE_SOURCE_DIR}/src/whisper.cpp")
@@ -118,6 +126,104 @@ whisp_replace(
         WHISPER_LOG_ERROR("%s: failed to encode\n", __func__);
         return -6;
 ]==])
+
+# Whisper asks whether to give up only after it has listened, and without a GPU that is seconds: the
+# live preview held up the final text. The processor can be asked before every step of it.
+if(NOT CMAKE_HOST_APPLE)
+whisp_replace(
+[==[static bool ggml_graph_compute_helper(
+      ggml_backend_sched_t   sched,
+]==]
+[==[static thread_local ggml_abort_callback whisp_give_up = nullptr;
+static thread_local void * whisp_give_up_data = nullptr;
+
+struct whisp_may_give_up {
+    whisp_may_give_up(ggml_abort_callback when, void * data) { whisp_give_up = when; whisp_give_up_data = data; }
+    ~whisp_may_give_up() { whisp_give_up = nullptr; whisp_give_up_data = nullptr; }
+};
+
+static bool ggml_graph_compute_helper(
+      ggml_backend_sched_t   sched,
+]==])
+whisp_replace(
+[==[            fn_set_n_threads(backend, n_threads);
+        }
+]==]
+[==[            fn_set_n_threads(backend, n_threads);
+        }
+
+        auto * fn_set_abort = (ggml_backend_set_abort_callback_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_abort_callback");
+        if (fn_set_abort) {
+            fn_set_abort(backend, whisp_give_up, whisp_give_up_data);
+        }
+]==])
+whisp_replace(
+[==[    const int64_t t_start_us = ggml_time_us();
+
+    // conv
+]==]
+[==[    const int64_t t_start_us = ggml_time_us();
+    const whisp_may_give_up may_give_up(abort_callback, abort_callback_data);
+
+    // conv
+]==])
+endif()
+
+# Linux: ONNX Runtime comes compiled, with another GCC than ours, and std::regex is laid out
+# differently in the two. Linked into one program both use the same one of them, and naming the
+# speakers of a meeting ended whisp ("free(): invalid pointer"). So no regex on this side: this one
+# splits words the same way (compared on 400,000 made-up texts), and the other is never used.
+if(CMAKE_HOST_UNIX AND NOT CMAKE_HOST_APPLE)
+whisp_replace(
+[==[    // first split the text into words
+    {
+        std::string str = text;
+        std::string pat = R"('s|'t|'re|'ve|'m|'ll|'d| ?[[:alpha:]]+| ?[[:digit:]]+| ?[^\s[:alpha:][:digit:]]+|\s+(?!\S)|\s+)";
+
+        std::regex re(pat);
+        std::smatch m;
+
+        while (std::regex_search(str, m, re)) {
+            for (auto x : m) {
+                words.push_back(x);
+            }
+            str = m.suffix();
+        }
+    }
+]==]
+[==[    // first split the text into words, as the regex above does
+    {
+        const auto is = [](const std::string & set, char c) { return set.find(c) != std::string::npos; };
+        const auto kind = [&](char c) { return is(" \t\n\v\f\r", c) ? 0 : (c | 32) >= 'a' && (c | 32) <= 'z' ? 1 : c >= '0' && c <= '9' ? 2 : 3; };
+        for (size_t at = 0; at < text.size();) {
+            size_t end = at;
+            for (const char * s : { "'s", "'t", "'re", "'ve", "'m", "'ll", "'d" }) {
+                if (end == at && text.compare(at, strlen(s), s) == 0) { end = at + strlen(s); }
+            }
+            if (end == at) {
+                // one space may stand before a word, and of more only the last does
+                const size_t from = text[at] == ' ' && at + 1 < text.size() && kind(text[at + 1]) != 0 ? at + 1 : at;
+                end = from + 1;
+                while (end < text.size() && kind(text[end]) == kind(text[from])) { ++end; }
+                if (kind(text[from]) == 0 && end < text.size() && end - from > 1) { --end; }
+            }
+            words.push_back(text.substr(at, end - at));
+            at = end;
+        }
+    }
+]==])
+whisp_replace(
+[==[        if (params.suppress_regex != nullptr) {
+            std::regex re(params.suppress_regex);
+            for (std::pair<whisper_vocab::token, whisper_vocab::id> token_id : vocab.token_to_id) {
+                if (std::regex_match(token_id.first, re)) {
+                    logits[token_id.second] = -INFINITY;
+                }
+            }
+        }
+]==]
+[==[]==])
+endif()
 
 file(READ "${whisp_source}" whisp_now)
 if(NOT whisp_now STREQUAL whisp_code)

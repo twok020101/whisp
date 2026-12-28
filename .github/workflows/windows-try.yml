@@ -12,6 +12,9 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+      - name: A sound card
+        continue-on-error: true
+        run: tests/windows-sound.ps1
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -20,12 +23,6 @@ jobs:
       - run: cargo test --locked --no-run
       - run: cargo test --locked
         timeout-minutes: 10
-      - name: A sound card
-        if: always()
-        run: choco install vb-cable -y --no-progress
-      - name: Which sound cards
-        if: always()
-        run: Get-CimInstance Win32_SoundDevice | Format-List Name, Status
       - name: Shortcuts, pasting, sound and calls on the desktop
         if: always()
         timeout-minutes: 5
@@ -42,6 +39,9 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: tests/windows-sound.ps1
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         run: |
@@ -58,8 +58,6 @@ jobs:
         with:
           path: models
           key: models-1
-      - if: runner.os == 'Windows'
-        run: choco install vb-cable -y --no-progress
       - run: curl -fsSL -o speech.wav https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
       - name: One dictation and one meeting
         timeout-minutes: 15

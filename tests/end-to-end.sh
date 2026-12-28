@@ -16,8 +16,13 @@ trap 'status=$?; "$whisp" stop >/dev/null 2>&1 || true; kill "${background[@]}" 
 
 if [ "${OS:-}" = Windows_NT ]; then
     here() { cygpath -m "$1"; }
-    play() { powershell -NoProfile -Command "(New-Object Media.SoundPlayer '$(here "$speech")').PlaySync()"; }
-    say() { play; }
+    say() { powershell -NoProfile -Command "(New-Object Media.SoundPlayer '$(here "$speech")').PlaySync()"; }
+    # A program that takes the microphone and plays the speech over and over, as a call would.
+    call() {
+        powershell -NoProfile -Command "Add-Type -Name M -Namespace W -MemberDefinition '[DllImport(\"winmm.dll\", CharSet=CharSet.Unicode)] public static extern int mciSendString(string c, IntPtr r, int l, IntPtr h);'
+            [W.M]::mciSendString('open new type waveaudio alias r', 0, 0, 0); [W.M]::mciSendString('record r', 0, 0, 0)
+            (New-Object Media.SoundPlayer '$(here "$speech")').PlayLooping(); Start-Sleep 600"
+    }
     editor() {
         powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms; \$f = New-Object Windows.Forms.Form
             \$t = New-Object Windows.Forms.TextBox; \$t.Multiline = \$true; \$t.Dock = 'Fill'; \$f.Controls.Add(\$t); \$f.TopMost = \$true
@@ -26,8 +31,12 @@ if [ "${OS:-}" = Windows_NT ]; then
     }
 else
     here() { echo "$1"; }
-    play() { paplay "$speech"; }                # what the computer plays
     say() { paplay --device=voice "$speech"; }  # what the microphone hears
+    # A program that takes the microphone and plays the speech over and over, as a call would.
+    call() {
+        parecord --property=application.process.binary=caller /dev/null --file-format=wav &
+        while paplay --property=application.process.binary=caller "$speech"; do :; done
+    }
     # A terminal hands on a line when it ends, and what is dictated doesn't end one.
     editor() { xterm -u8 -e sh -c "stty -icanon; cat > '$work/typed'"; }
 fi
@@ -70,11 +79,13 @@ start=$(now)
 until_true has_words "$work/typed"
 echo "✓ dictated: $(cat "$work/typed") ($(since "$start") after the last word)"
 
+call >/dev/null 2>&1 &
+background+=($!)
+until_true sh -c '"$1" calls | grep -q "doesn.t know"' - "$whisp"
 "$whisp" record
-play
+until_true has_words "$work"/notes/*.live.txt
 "$whisp" record
 until_true ls "$work"/notes/*.md
-note=$(ls "$work"/notes/*.md)
-until_true has_words "$note"
-cat "$note"
+cat "$work"/notes/*.md
+has_words "$work"/notes/*.md
 echo "✓ a meeting"
