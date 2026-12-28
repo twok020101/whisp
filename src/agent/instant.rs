@@ -247,6 +247,14 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Done> {
     Some(done)
 }
 
+/// Whether `run` would do this. It is only looked up, and nothing is done.
+pub fn knows(text: &str, tools: &Toolbox) -> bool {
+    match parse(text) {
+        Some(Quick::Menu(words)) => front_app(tools).and_then(|front| tools.screen.snapshot(&front, Scope::Menubar).ok()).is_some_and(|nodes| menu_command(&nodes, &words).is_some()),
+        quick => quick.is_some(),
+    }
+}
+
 /// The app in front, unless it is whisp's own window: keys and menus are for the user's app.
 fn front_app(tools: &Toolbox) -> Option<String> {
     let front = tools.screen.frontmost().ok()?;

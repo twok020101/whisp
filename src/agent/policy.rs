@@ -186,6 +186,21 @@ impl Policy {
         }
     }
 
+    /// Whether a command surely only looks. `shell` allows much more: `python`, `open` and `git commit` run without a
+    /// question, but not before the request is whole.
+    pub fn only_looks(&self, command: &str) -> bool {
+        // Where output goes when nobody wants it.
+        let command = ["2>/dev/null", "2> /dev/null", "2>&1"].iter().fold(command.to_owned(), |c, quiet| c.replace(quiet, " "));
+        // A command within a word, a file that is written, code in a pattern or a group.
+        let hides = ["`", "$(", "$'", "${", "<(", "=(", "*(", ">"].iter().any(|sign| command.contains(sign));
+        self.shell(&command) == Verdict::Allow
+            && !hides
+            && segments(&command).iter().all(|segment| {
+                let words = words(segment);
+                words.split_first().is_none_or(|(program, args)| looks(program, args))
+            })
+    }
+
     /// `rm` and friends: only inside the folders the user allowed, and always asked.
     fn deletes(&self, name: &str, args: &[String]) -> Option<Verdict> {
         let deleting = matches!(name, "rm" | "rmdir" | "shred" | "srm" | "trash")
@@ -702,6 +717,49 @@ fn changes_something(name: &str, args: &[String]) -> bool {
     }
 }
 
+/// Whether this program, given these arguments, does nothing but look. Not on the list: it may do more.
+fn looks(program: &str, args: &[String]) -> bool {
+    let plain: Vec<&str> = args.iter().map(String::as_str).filter(|a| !a.starts_with('-')).collect();
+    // One of these options, also with its value attached ("-ofile", "--output=file").
+    let option = |ones: &[&str]| args.iter().any(|a| ones.iter().any(|o| a == o || (a.starts_with(o) && (!o.starts_with("--") || a[o.len()..].starts_with('=')))));
+    // One letter among the short ones ("-20f").
+    let short = |letter: char| args.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(letter));
+    match program {
+        "ls" | "cat" | "head" | "grep" | "egrep" | "fgrep" | "pwd" | "echo" | "which" | "whereis" | "df" | "du" | "cal" | "whoami" | "uname"
+        | "sw_vers" | "uptime" | "wc" | "cut" | "tr" | "nl" | "jq" | "stat" | "basename" | "dirname" | "realpath" | "ps" | "pgrep" | "lsof" | "mdls"
+        | "diff" | "cmp" | "md5" | "shasum" | "pbpaste" | "cd" | "true" => true,
+        // With a file of that name in the second place it writes it.
+        "uniq" => plain.len() < 2,
+        "sort" => !option(&["--output", "--compress-program"]) && !short('o'),
+        "rg" => !option(&["--pre", "--hostname-bin"]),
+        // These never end.
+        "tail" => !option(&["--follow"]) && !short('f') && !short('F'),
+        "mdfind" => !option(&["-live"]),
+        // Without the plus sign it sets the clock.
+        "date" => plain.iter().all(|a| a.starts_with('+') || args.iter().any(|v| v == "-v" || v == "-r" || v == "-d")) && !option(&["-s", "--set", "-f"]),
+        "find" => !args.iter().any(|a| ["-exec", "-ok", "-delete", "-fprint", "-fls"].iter().any(|does| a.starts_with(does))),
+        "defaults" => plain.first() == Some(&"read"),
+        "git" => {
+            let at = if args.first().is_some_and(|a| a == "-C") { 2 } else { 0 };
+            let Some((what, rest)) = args.get(at..).and_then(<[String]>::split_first) else { return false };
+            let only_flags = rest.iter().all(|a| ["-a", "-r", "-v", "-vv", "-av", "-avv", "--all", "--list", "--show-current", "--sort=-committerdate"].contains(&a.as_str()));
+            match what.as_str() {
+                "status" | "log" | "diff" | "show" | "blame" | "ls-files" | "rev-parse" | "describe" | "shortlog" => !option(&["--output", "--ext-diff", "--textconv"]),
+                "branch" | "remote" => only_flags,
+                _ => false,
+            }
+        }
+        "gh" => {
+            let looks = matches!(
+                plain.get(..2),
+                Some(["pr", "list" | "view" | "status" | "checks" | "diff"] | ["issue", "list" | "view" | "status"] | ["run", "list" | "view"] | ["repo", "list" | "view"] | ["release", "list" | "view"])
+            );
+            looks && !option(&["-w", "--web"]) && !args.iter().any(|a| a == "--watch")
+        }
+        _ => false,
+    }
+}
+
 /// The file a `>` redirection would overwrite, if any.
 fn overwrite_target(command: &str) -> Option<String> {
     let mut quote: Option<char> = None;
@@ -1018,5 +1076,68 @@ mod tests {
         assert_eq!(Mode::parse("never"), Mode::Never);
         assert_eq!(Mode::parse("risky"), Mode::Risky);
         assert_eq!(Mode::parse("anything else"), Mode::Risky);
+    }
+
+    #[test]
+    fn only_what_surely_looks_runs_before_a_request_is_whole() {
+        let p = policy(Mode::Risky);
+        for command in [
+            "ls -la ~/Downloads | head -20",
+            "mdfind -name 'budget' 2>/dev/null | head",
+            "cd ~/Projects/whisp && git status && git log --oneline -5",
+            "git -C ~/Projects/whisp diff --stat",
+            "find ~/Documents -name '*.xlsx' -mtime -7",
+            "grep -rn \"fn main\" src; wc -l src/main.rs",
+            "date +%A",
+            "date -v+1d +%F",
+            "gh pr list --limit 5",
+            "tail -50 build.log",
+            "sort names.txt | uniq -c",
+            "defaults read com.apple.dock autohide",
+        ] {
+            assert!(p.only_looks(command), "{command}");
+        }
+        for command in [
+            "open -a Safari",
+            "python3 report.py",
+            "echo done > notes.txt",
+            "ls >> list.txt",
+            "find . -name '*.log' -delete",
+            "find . -name '*.log' -exec mv {} /tmp \\;",
+            "ls $(touch x)",
+            "ls `touch x`",
+            "diff <(touch x) y",
+            "cat a; touch b",
+            "ls | xargs touch",
+            "ls & osascript -e 'beep'",
+            "git commit -am wip",
+            "git branch new-one",
+            "git diff --output=x",
+            "git -c core.pager=x log",
+            "git",
+            "sort -o names.txt names.txt",
+            "sort --output=names.txt names.txt",
+            "sort -uo names.txt names.txt",
+            "uniq a b",
+            "tail -f build.log",
+            "tail -20f build.log",
+            "rg --pre ./x y",
+            "gh pr view 5 --web",
+            "gh pr merge 5",
+            "gh",
+            "date 0101000026",
+            "defaults write com.apple.dock autohide -bool true",
+            "PAGER=./x git log",
+            "env touch x",
+            "awk 'BEGIN { system(\"touch x\") }'",
+            "sed -i s/a/b/ x",
+            "curl https://example.com",
+            "cat ~/.ssh/id_rsa",
+            "rm x",
+            "sudo ls",
+            "\\touch x",
+        ] {
+            assert!(!p.only_looks(command), "{command}");
+        }
     }
 }

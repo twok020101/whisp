@@ -21,6 +21,7 @@ pub mod brain;
 pub mod called;
 pub mod claude_code;
 pub mod docs;
+mod early;
 mod floor;
 mod gesture;
 mod goes_on;
@@ -47,6 +48,7 @@ mod cutin;
 pub(crate) mod ears;
 pub mod wake;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -395,6 +397,7 @@ fn begin(hearing: &Hearing, mic: &SharedBuffer) -> Begin {
         by_words: cfg.agent.flexible_pause,
         patience_s: None,
         names: cfg.agent.wake_words.clone(),
+        early: cfg.agent.early_start && !hearing.answer,
     }
 }
 
@@ -1144,6 +1147,8 @@ enum Event {
     /// Listen for a request now, hands-free (from whisp's window).
     Listen,
     Heard(Words),
+    /// What was said so far in the recording with this id, and whether they have said nothing since.
+    SoFar(u64, String, bool),
     /// What the microphone of the recording with this id hears after the request.
     GoesOn(u64, goes_on::News),
     /// The user started talking while whisp spoke: what they said so far, and the microphone.
@@ -1657,6 +1662,8 @@ struct Session {
     stopped: Option<Stopped>,
     /// The request before this, while its microphone is still open.
     goes_on: Option<goes_on::GoingOn>,
+    /// What is worked on while it is still being said.
+    early: Option<early::Early>,
     /// Whose request it is, and whether a word may come unasked: what its listeners go by.
     around: Arc<Around>,
 }
@@ -1789,6 +1796,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         pausing: None,
         stopped: None,
         goes_on: None,
+        early: None,
         around,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
@@ -1940,6 +1948,7 @@ impl Session {
                         self.half_heard(words);
                     }
                 }
+                Event::SoFar(id, text, paused) => self.so_far(id, &text, paused),
                 Event::GoesOn(id, news) => self.on_news(id, news),
                 Event::Finished(id) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
                     let Some(rec) = self.recording.take() else { continue };
@@ -1998,6 +2007,7 @@ impl Session {
                 }
                 Event::WakeOn(listener) => self._wake = Some(listener),
             }
+            self.settle_early();
             // The card shows the work for as long as there is any, and what comes after it.
             if self.working.is_none() && self.recording.is_none() && self.hearing == 0 {
                 overlay::work(None);
@@ -2091,6 +2101,7 @@ impl Session {
         if let Some(w) = self.working.take() {
             w.cancel.store(true, Ordering::Relaxed);
         }
+        self.drop_early();
         self.current.store(0, Ordering::SeqCst);
         self._wake = None;
         self.busy.store(false, Ordering::Relaxed);
@@ -2167,6 +2178,7 @@ impl Session {
         self.close_ear();
         if let Some(rec) = self.recording.take() {
             log::info!("agent: not sent");
+            self.drop_early();
             if rec.kind == Kind::More {
                 self.end_pause();
             }
@@ -2200,6 +2212,7 @@ impl Session {
         }
         self.stops += 1;
         self.close_ear();
+        self.drop_early();
         // Nobody's turn any more: a request still waiting for the brain sees it and never starts.
         self.current.store(0, Ordering::SeqCst);
         if let Some(w) = &self.working {
@@ -2674,8 +2687,10 @@ impl Session {
 
     /// Starts a request on a worker thread. What was going on is put aside for "carry on"; only
     /// "stop and …" does that to a task whose model is still at work.
-    fn begin(&mut self, mut input: Input) {
+    fn begin(&mut self, input: Input) {
         self.end_pause();
+        // It may be at it already, since before they had finished.
+        let Some(mut input) = self.take_up_early(input) else { return };
         let goes_on = matches!(&input, Input::Heard(request) if request.goes_on);
         let (doubt, asked, steps) = match &input {
             Input::Heard(Request { kind, text, doubt, resumes, .. }) => match resumes {
@@ -2717,27 +2732,29 @@ impl Session {
         self.speaker.release(Hold::Listening);
         // The tools share one cancel flag; the new request clears it once the old one has let
         // go of the brain (it stops within moments).
-        let cancel = self.cancel.clone();
-        let hushed = Arc::new(AtomicBool::new(false));
-        let work = Worker {
+        let work = self.worker(id);
+        self.working = Some(Working { id, cancel: work.cancel.clone(), asked, doubts, hushed: work.hushed.clone(), doubt: doubt.is_some() });
+        std::thread::Builder::new().name("whisp-agent-turn".into()).spawn(move || work.run(|w| w.handle(input))).ok();
+    }
+
+    fn worker(&self, id: u64) -> Worker {
+        Worker {
             cfg: self.cfg.clone(),
             core: self.core.clone(),
             speaker: self.speaker.clone(),
             quiet: self.quiet.clone(),
-            hushed: hushed.clone(),
-            cancel: cancel.clone(),
+            hushed: Arc::new(AtomicBool::new(false)),
+            cancel: self.cancel.clone(),
             tx: self.tx.clone(),
             current: self.current.clone(),
             asked: self.asked.clone(),
             id,
-        };
-        self.working = Some(Working { id, cancel, asked, doubts, hushed, doubt: doubt.is_some() });
-        std::thread::Builder::new().name("whisp-agent-turn".into()).spawn(move || work.run(input)).ok();
+        }
     }
 
     /// Tells the user about background tasks once nothing else is going on.
     fn pass_on_notes(&mut self) {
-        if self.waiting_notes.is_empty() || self.recording.is_some() || self.working.is_some() {
+        if self.waiting_notes.is_empty() || self.recording.is_some() || self.working.is_some() || self.early.is_some() {
             return;
         }
         let notes = std::mem::take(&mut self.waiting_notes);
@@ -2849,6 +2866,9 @@ fn meter(
             Step::Read(asked) => {
                 let only_named = asked.as_deref() == Some("") && !listen.spoke();
                 words = asked.unwrap_or_default();
+                if !words.is_empty() {
+                    let _ = tx.send(Event::SoFar(id, words.clone(), listen.all_read()));
+                }
                 if only_named && std::mem::take(&mut chime) {
                     platform::play_sound("Tink");
                 }
@@ -2893,8 +2913,8 @@ impl Worker {
         self.current.load(Ordering::SeqCst) == 0
     }
 
-    fn run(self, input: Input) {
-        let listen = self.handle(input).unwrap_or_else(|e| {
+    fn run(self, work: impl FnOnce(&Self) -> Result<bool>) {
+        let listen = work(&self).unwrap_or_else(|e| {
             log::error!("agent: {e:#}");
             if self.stopped() {
                 return false;
@@ -2947,18 +2967,25 @@ impl Worker {
         }
     }
 
-    /// Runs one request. True when whisp should listen for a reply afterwards.
-    fn handle(&self, input: Input) -> Result<bool> {
-        // Wait until the brain is free (an earlier request was cut off and is winding down),
-        // then this request owns the cancel flag.
+    /// Waits until the brain is free (an earlier request was cut off and is winding down), then this
+    /// request owns the cancel flag. False when nobody wants it any more.
+    fn my_turn(&self) -> bool {
         drop(self.core.brain.lock());
         if !self.still_wanted() {
-            return Ok(false);
+            return false;
         }
         self.cancel.store(false, Ordering::Relaxed);
         // Stopped in between: that stop's cancel was just cleared, so put it back.
         if self.stopped() {
             self.cancel.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Runs one request. True when whisp should listen for a reply afterwards.
+    fn handle(&self, input: Input) -> Result<bool> {
+        if !self.my_turn() {
             return Ok(false);
         }
         if let Input::Rest(left) = &input {
@@ -3022,13 +3049,21 @@ impl Worker {
             return Ok(false);
         }
         // The answer these words were said over, while nothing has come of them.
-        let old_answer = std::cell::Cell::new(doubt && self.speaker.speaking());
-        if !old_answer.get() {
+        let old_answer = doubt && self.speaker.speaking();
+        if !old_answer {
             show_work(pill::thinking(&heard, &pill::key()));
         }
+        self.answer(doubt, old_answer, |out, _| Ok(Some((self.core.turn(&request, out, &self.cancel)?, asked))))
+    }
+
+    /// Says and shows what the model answers, until it is done. `begin` gives it the request, and gives back
+    /// what it said and whether they asked for an answer; it may set the moment they had finished asking. None:
+    /// there was no request after all.
+    fn answer(&self, doubt: bool, old_answer: bool, begin: impl FnOnce(&mut dyn FnMut(&str), &Cell<Instant>) -> Result<Option<(String, bool)>>) -> Result<bool> {
+        let old_answer = Cell::new(old_answer);
         let mut splitter = Splitter::default();
         let mut shown = String::new();
-        let started = Instant::now();
+        let started = Cell::new(Instant::now());
         let mut first = None;
         // Once they have moved on, nothing more of this answer is said or shown.
         let over = || self.cancel.load(Ordering::Relaxed) || !self.still_wanted();
@@ -3037,7 +3072,7 @@ impl Worker {
                 return;
             }
             if first.is_none() && !piece.trim().is_empty() {
-                first = Some(started.elapsed());
+                first = Some(started.get().elapsed());
                 if old_answer.replace(false) {
                     self.speaker.stop();
                     self.speaker.release(Hold::Waiting);
@@ -3054,7 +3089,7 @@ impl Worker {
             }
             self.show_answer(&shown);
         };
-        let mut said = self.core.turn(&request, &mut out, &self.cancel)?;
+        let Some((mut said, asked)) = begin(&mut out, &started)? else { return Ok(false) };
         if asked && said.trim().is_empty() && !self.cancel.load(Ordering::Relaxed) && self.still_wanted() {
             // A question answered with silence ("check if I have unread mail" → Outlook opens,
             // nothing said): opening the app was a step, not the answer. Asked once more.
@@ -3074,7 +3109,7 @@ impl Worker {
         }
         let stopped = over();
         if !stopped {
-            activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
+            activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.get().elapsed().as_secs_f32()), false);
         }
         if let Some(rest) = splitter.finish() {
             if self.speaks() && !stopped {
@@ -3084,7 +3119,7 @@ impl Worker {
         log::info!(
             "agent answered (first words {:.1} s, all {:.1} s): {said}",
             first.unwrap_or_default().as_secs_f32(),
-            started.elapsed().as_secs_f32()
+            started.get().elapsed().as_secs_f32()
         );
         if doubt && said.trim().is_empty() {
             // Not for whisp after all: no tick, and the answer it was said over goes on.
@@ -3275,6 +3310,10 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 }
 
 #[cfg(test)]
+mod early_eval;
+#[cfg(test)]
+mod early_tests;
+#[cfg(test)]
 mod office_tests;
 #[cfg(test)]
 mod wiring_tests;
@@ -3346,7 +3385,7 @@ mod tests {
         session_in(name, speak, Around::default(), brain)
     }
 
-    fn session_in(name: &str, speak: bool, around: Around, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
+    pub(super) fn session_in(name: &str, speak: bool, around: Around, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
         let mut cfg = Config::default();
         cfg.agent.speak = speak;
         cfg.dictation.sounds = false;
@@ -3410,6 +3449,7 @@ mod tests {
             pausing: None,
             stopped: None,
             goes_on: None,
+            early: None,
             around,
         };
         (session, rx)
@@ -3422,6 +3462,8 @@ mod tests {
         Say(&'static str),
         /// End the turn.
         Finish,
+        /// The model can't be reached.
+        Fail,
     }
 
     /// A brain that takes its orders from the test, and tells it what it was asked and what its
@@ -3437,6 +3479,7 @@ mod tests {
             "puppet".into()
         }
         fn turn(&mut self, user: &str, out: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<String> {
+            self.tools.meanwhile.new_reply();
             let _ = self.told.send(format!("asked: {user}"));
             let mut said = String::new();
             let started = Instant::now();
@@ -3452,6 +3495,7 @@ mod tests {
                         out(text);
                         said.push_str(text);
                     }
+                    Ok(Order::Fail) => return Err(anyhow::anyhow!("no connection")),
                     // The test is over: without this it asked again, without a pause, for half a minute.
                     Ok(Order::Finish) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
