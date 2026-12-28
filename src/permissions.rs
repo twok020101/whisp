@@ -209,7 +209,7 @@ fn say_what_is_missing(first: bool) {
             log::warn!("{help}");
             crate::status::push_alert(if cfg!(target_os = "macos") { "macOS permissions missing" } else { "The microphone is turned off" }.to_owned(), help);
         }
-        None if first => log::info!("macOS permissions are all set"),
+        None if first && cfg!(target_os = "macos") => log::info!("macOS permissions are all set"),
         None => {}
     }
     let recently = std::fs::metadata(opened_marker())

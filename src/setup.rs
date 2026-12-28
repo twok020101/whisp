@@ -405,7 +405,7 @@ pub fn sync_command(cfg: &Config, config_file: Option<&Path>, folder: Option<Pat
     config::save_setting_item(config_file, "sync", "people", toml_edit::value(people))?;
     println!("synced with {}: {changed}", folder.display());
     if !people {
-        println!("Voices and people stay on this Mac (add --people to carry them; the folder then holds voiceprints).");
+        println!("Voices and people stay on this computer (add --people to carry them; the folder then holds voiceprints).");
     }
     println!("A running whisp looks at the folder every {} minutes. Changed shortcuts apply from its next start.", EVERY.as_secs() / 60);
     Ok(())
@@ -453,7 +453,7 @@ pub fn import(config_file: Option<&Path>, file: &Path, people: bool) -> Result<(
     let (local, _) = collect(&places, people)?;
     let changed = apply(&places, &local, &read_setup(file)?.entries, people)?;
     println!("{changed}. Restart whisp to use it.");
-    println!("Not carried, set them on this Mac: AWS profile or model server, folders, and whether the agent is on.");
+    println!("Not carried, set them on this computer: AWS profile or model server, folders, and whether the agent is on.");
     Ok(())
 }
 

@@ -235,11 +235,11 @@ fn base_url(setting: &str) -> Result<Url> {
     let s = setting.trim().trim_end_matches('/');
     let s = s.strip_suffix("/chat/completions").unwrap_or(s).trim_end_matches('/');
     if s.is_empty() {
-        bail!("llm.provider is \"openai\" but [llm] base_url is empty. Ollama on this Mac is http://localhost:11434/v1");
+        bail!("llm.provider is \"openai\" but [llm] base_url is empty. Ollama on this computer is http://localhost:11434/v1");
     }
     let mut url = Url::parse(s).with_context(|| format!("[llm] base_url \"{s}\" is not a web address"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("[llm] base_url must start with https:// (or http:// for this Mac)");
+        bail!("[llm] base_url must start with https:// (or http:// for this computer)");
     }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("[llm] base_url holds a name or password. Use api_key_env or api_key_command for the key");
@@ -516,7 +516,7 @@ impl Provider for OpenAi {
 
     fn describe(&self) -> String {
         match &self.inner.base {
-            Ok(u) if is_this_mac(u) => format!("a model on this Mac ({})", host_label(u)),
+            Ok(u) if is_this_mac(u) => format!("a model on {} ({})", crate::os::here("this Mac"), host_label(u)),
             Ok(u) => format!("OpenAI-compatible server at {}", host_label(u)),
             Err(e) => e.clone(),
         }
