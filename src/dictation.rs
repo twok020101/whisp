@@ -23,6 +23,16 @@ use crate::{dictionary, stats, status, usage};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
 pub(crate) const TAP: Duration = Duration::from_millis(300);
+/// The key may be the first half of another shortcut (right command and C), which follows within
+/// this. Until then whisp records and doesn't show it, or every such shortcut would chime and
+/// flash its card.
+pub(crate) const ALONE: Duration = Duration::from_millis(250);
+
+/// Whether a press is for whisp for all that is known: it was let go of as a tap, or has been
+/// down by itself for a while.
+pub(crate) fn alone(pressed: Instant, tapped: bool, now: Instant) -> bool {
+    tapped || now.saturating_duration_since(pressed) >= ALONE
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
@@ -141,8 +151,12 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
     let mut recording_id = 0u64;
     for msg in rx {
         let how = gesture.how();
+        let mut pressed = Instant::now();
         let action = match msg {
-            Msg::Key(event, at) => gesture.on(event, at),
+            Msg::Key(event, at) => {
+                pressed = at;
+                gesture.on(event, at)
+            }
             // Only the pause of the recording still running counts.
             Msg::Pause(AutoStop(id)) if id == recording_id => gesture.pause_ended(),
             Msg::Pause(_) => None,
@@ -157,17 +171,15 @@ pub fn run(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provider>, keys
             llm.warm(); // Claude Code starts while you speak
         }
         match action {
-            // Tink plays once the microphone really hears (AirPods take a moment to switch).
+            // The session plays Tink once the microphone really hears (AirPods take a moment to
+            // switch) and no other key came with this one.
             Some(Action::Start) => match MicRecorder::start_ready() {
                 Ok(r) => {
                     recording_id += 1;
                     let live_cfg = crate::config::live_or(&cfg);
-                    let session = Session::start(&live_cfg, r.buffer.clone(), stt.clone(), recording_id, pause_tx.clone());
+                    let session = Session::start(&live_cfg, r.buffer.clone(), stt.clone(), recording_id, Some(pressed), pause_tx.clone());
                     recorder = Some((r, session, crate::audio::input_name(None).unwrap_or_default()));
                     status::set_dictating(true);
-                    if sounds {
-                        platform::play_sound("Tink");
-                    }
                     // Load the model while the user speaks.
                     let warm = stt.clone();
                     std::thread::spawn(move || {
@@ -371,6 +383,14 @@ mod tests {
         g.on(KeyEvent::Down, t);
         assert_eq!(g.on(KeyEvent::Chord, at(t, 50)), Some(Action::Cancel));
         assert_eq!(g.on(KeyEvent::Up, at(t, 400)), None);
+    }
+
+    #[test]
+    fn a_press_shows_once_it_is_no_other_shortcuts() {
+        let t = Instant::now();
+        assert!(!alone(t, false, at(t, 100)), "right command, and C is about to follow");
+        assert!(alone(t, true, at(t, 100)), "a tap: nothing can follow any more");
+        assert!(alone(t, false, at(t, 250)), "held by itself: they are about to speak");
     }
 
     #[test]

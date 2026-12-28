@@ -6,6 +6,7 @@
 
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::{Hit, KeyEvent};
 use crate::shortcut::{self, mods, Action, Modifier, Shortcut, Shortcuts};
@@ -16,6 +17,9 @@ pub enum Change {
     Modifier,
     Down,
     Up,
+    /// A mouse button went down. Only the Mac's listener says so.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    Click,
 }
 
 /// One change of the keyboard, in macOS terms: virtual key codes, and CGEventFlags bits for the
@@ -29,23 +33,29 @@ pub struct KeyChange {
     pub repeat: bool,
 }
 
+/// A click this soon after the key went down belongs to it (right command and a click opens a link
+/// in a new tab). Later they are speaking, and may click where the words are to go.
+const CLICK: Duration = Duration::from_secs(1);
+
 /// One hold-to-talk shortcut (dictation, the agent) and whether its key is down.
 #[derive(Default)]
 struct Held {
     shortcut: Option<Shortcut>,
     held: bool,
+    /// When it went down.
+    since: Option<Instant>,
 }
 
 impl Held {
     /// A shortcut changed in the UI starts from "not held".
     fn sync(&mut self, now: Option<Shortcut>) {
         if self.shortcut != now {
-            *self = Held { shortcut: now, held: false };
+            *self = Held { shortcut: now, ..Held::default() };
         }
     }
 
     /// What a change means for this shortcut: up to two events (a chord, then a press).
-    fn on(&mut self, k: KeyChange) -> [Option<KeyEvent>; 2] {
+    fn on(&mut self, k: KeyChange, now: Instant) -> [Option<KeyEvent>; 2] {
         let mut out = [None, None];
         match k.what {
             Change::Modifier => {
@@ -53,8 +63,11 @@ impl Held {
                     let (key, bit) = m.key_spec();
                     if k.code == key {
                         let down = k.flags & bit != 0;
-                        if down != self.held {
-                            self.held = down;
+                        // Pressed while Shift or another one is down, it is the next key of a
+                        // shortcut (shift, right command and 4) and not for whisp.
+                        let joins = down && k.flags & mods::ALL & !m.flag() != 0;
+                        if down != self.held && !joins {
+                            (self.held, self.since) = (down, Some(now));
                             out[0] = Some(if down { KeyEvent::Down } else { KeyEvent::Up });
                         }
                     } else if self.held {
@@ -79,6 +92,12 @@ impl Held {
                         self.held = false;
                         out[0] = Some(KeyEvent::Up);
                     }
+                }
+            }
+            Change::Click => {
+                let fresh = self.since.is_some_and(|since| now.saturating_duration_since(since) < CLICK);
+                if matches!(self.shortcut, Some(Shortcut::Hold(_))) && self.held && fresh {
+                    out[0] = Some(KeyEvent::Chord);
                 }
             }
         }
@@ -111,8 +130,9 @@ impl Listener {
         let send = |hit: Hit| {
             let _ = self.tx.send(hit);
         };
-        self.dictation.on(k).into_iter().flatten().for_each(|e| send(Hit::Dictation(e)));
-        self.agent.on(k).into_iter().flatten().for_each(|e| send(Hit::Agent(e)));
+        let now = Instant::now();
+        self.dictation.on(k, now).into_iter().flatten().for_each(|e| send(Hit::Dictation(e)));
+        self.agent.on(k, now).into_iter().flatten().for_each(|e| send(Hit::Agent(e)));
         if k.what == Change::Down && !k.repeat {
             let pressed = Shortcut::Combo { mods: k.flags & mods::ALL, key: k.code };
             if self.shortcuts.get(Action::Meeting) == Some(pressed) {
@@ -273,5 +293,58 @@ mod tests {
         let mut codes: Vec<u16> = PC_KEYS.iter().map(|(_, c)| *c).collect();
         codes.sort_unstable();
         assert_eq!(codes, shortcut::key_codes(), "the same keys as src/shortcut.rs");
+    }
+
+    /// The agent's key as it comes: right command, which is one flag for the key itself and one
+    /// for "a command key".
+    struct Keys {
+        held: Held,
+        t0: Instant,
+    }
+
+    const RIGHT: u16 = 54;
+    const RIGHT_COMMAND: u64 = mods::COMMAND | 0x10;
+
+    impl Keys {
+        fn new() -> Self {
+            Keys { held: Held { shortcut: Some(Shortcut::Hold(Modifier::RightCommand)), ..Held::default() }, t0: Instant::now() }
+        }
+
+        fn on(&mut self, ms: u64, what: Change, code: u16, flags: u64) -> Vec<KeyEvent> {
+            let out = self.held.on(KeyChange { what, code, flags, repeat: false }, self.t0 + Duration::from_millis(ms));
+            out.into_iter().flatten().collect()
+        }
+    }
+
+    #[test]
+    fn a_click_with_the_key_is_not_for_whisp() {
+        let mut k = Keys::new();
+        assert_eq!(k.on(0, Change::Modifier, RIGHT, RIGHT_COMMAND), [KeyEvent::Down]);
+        assert_eq!(k.on(180, Change::Click, 0, RIGHT_COMMAND), [KeyEvent::Chord], "it opens a link in a new tab");
+        assert_eq!(k.on(240, Change::Modifier, RIGHT, 0), [KeyEvent::Up]);
+        assert_eq!(k.on(900, Change::Click, 0, 0), [], "the key is up");
+        // Speaking, they click where the words are to go.
+        assert_eq!(k.on(5_000, Change::Modifier, RIGHT, RIGHT_COMMAND), [KeyEvent::Down]);
+        assert_eq!(k.on(8_000, Change::Click, 0, RIGHT_COMMAND), []);
+        assert_eq!(k.on(9_000, Change::Modifier, RIGHT, 0), [KeyEvent::Up]);
+    }
+
+    #[test]
+    fn the_key_of_a_shortcut_begun_with_another_is_not_for_whisp() {
+        // Shift, right command and 4: a screenshot.
+        let mut k = Keys::new();
+        assert_eq!(k.on(0, Change::Modifier, 56, mods::SHIFT), []);
+        assert_eq!(k.on(90, Change::Modifier, RIGHT, mods::SHIFT | RIGHT_COMMAND), []);
+        assert_eq!(k.on(200, Change::Down, 21, mods::SHIFT | RIGHT_COMMAND), []);
+        assert_eq!(k.on(260, Change::Up, 21, mods::SHIFT | RIGHT_COMMAND), []);
+        assert_eq!(k.on(300, Change::Modifier, 56, RIGHT_COMMAND), []);
+        assert_eq!(k.on(350, Change::Modifier, RIGHT, 0), []);
+        // The other way round it is only known afterwards.
+        assert_eq!(k.on(2_000, Change::Modifier, RIGHT, RIGHT_COMMAND), [KeyEvent::Down]);
+        assert_eq!(k.on(2_090, Change::Modifier, 56, mods::SHIFT | RIGHT_COMMAND), [KeyEvent::Chord]);
+        assert_eq!(k.on(2_300, Change::Modifier, RIGHT, mods::SHIFT), [KeyEvent::Up]);
+        // And alone it is theirs again.
+        assert_eq!(k.on(4_000, Change::Modifier, RIGHT, RIGHT_COMMAND), [KeyEvent::Down]);
+        assert_eq!(k.on(4_100, Change::Down, 8, RIGHT_COMMAND), [KeyEvent::Chord]);
     }
 }

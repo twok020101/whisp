@@ -85,6 +85,11 @@ impl Key {
         }
     }
 
+    /// When it went down, while it is down.
+    pub fn pressed(&self) -> Option<Instant> {
+        self.press.map(|press| press.at)
+    }
+
     /// The key is down: only letting go of it ends the recording.
     pub fn down(&self) -> bool {
         self.press.is_some()

@@ -157,7 +157,9 @@ is missing.
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
-you press the key again. Using the key with another key (Option+e) cancels the recording.
+you press the key again. Using the key with another key (Option+e), or with a click in its first
+second, cancels the recording. Nothing chimes or shows until the key has been down by itself for a
+quarter of a second.
 
 **While you dictate** a small panel floats at the bottom of the screen, over whatever app you are
 typing into (it never takes focus or clicks): a level meter, the words as you speak them, the

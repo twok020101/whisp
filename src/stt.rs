@@ -153,6 +153,8 @@ pub struct Piece {
     pub lang: String,
     /// Mean token probability Whisper gave this piece, 0–1.
     pub confidence: f32,
+    /// Each word as Whisper wrote it, and how sure it was of that word, 0–1.
+    pub words: Vec<(String, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,6 +210,8 @@ pub struct Transcriber {
     hindi_missed: tokio::sync::Notify,
     /// How much Hindi that was so far, in samples.
     hindi_heard: std::sync::atomic::AtomicUsize,
+    /// See `first_try_only`.
+    first_try_only: bool,
 }
 
 struct Loaded {
@@ -231,7 +235,16 @@ impl Transcriber {
             hindi: OnceLock::new(),
             hindi_missed: Default::default(),
             hindi_heard: Default::default(),
+            first_try_only: false,
         }
+    }
+
+    /// What Whisper isn't happy with it writes again, up to five times, each time more of a guess,
+    /// and it calls itself surer of a guess than of what it heard. A model that is asked how sure
+    /// it is should not.
+    pub fn first_try_only(mut self) -> Self {
+        self.first_try_only = true;
+        self
     }
 
     /// With a second model for the Hindi in a meeting, used from the moment its file is there.
@@ -404,6 +417,9 @@ impl Transcriber {
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
         params.set_n_threads(if once { threads_beside_a_call() } else { threads() });
+        if self.first_try_only {
+            params.set_temperature_inc(0.0);
+        }
         let short = if loaded.own && (!opts.vad || once) { window(samples.len()) } else { 0 };
         let timed = short == 0 || once;
         if short > 0 {
@@ -455,8 +471,8 @@ impl Transcriber {
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| whole_letters(t.trim())).unwrap_or_default();
-            let n = seg.n_tokens();
-            let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
+            let tokens = || (0..seg.n_tokens()).filter_map(|i| seg.get_token(i));
+            let probs: Vec<f32> = tokens().map(|t| t.token_probability()).collect();
             let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
             if text.is_empty() || seg.no_speech_probability() > 0.8 {
                 continue;
@@ -481,8 +497,12 @@ impl Transcriber {
             } else {
                 (seg.start_timestamp().max(0) as u64 * 10, seg.end_timestamp().max(0) as u64 * 10)
             };
+            // (What comes after the last word in the token list are times and marks, not text.)
+            let written = tokens().filter(|t| t.token_id() < loaded.ctx.token_eot());
+            let words = words(written.map(|t| (t.to_str_lossy().unwrap_or_default().into_owned(), t.token_probability())));
             pieces.push(Piece {
                 confidence,
+                words,
                 start_ms,
                 end_ms,
                 text,
@@ -540,6 +560,23 @@ impl Transcriber {
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.filter(|(_, at)| *at >= since).map(|(lang, _)| lang)
     }
+}
+
+/// Puts the pieces Whisper writes words in together: a word is as sure as all of its pieces are.
+/// A comma or full stop belongs to the word before it and says nothing about how sure that is.
+fn words(tokens: impl Iterator<Item = (String, f32)>) -> Vec<(String, f32)> {
+    let mut words: Vec<(String, f32)> = Vec::new();
+    for (text, sure) in tokens {
+        let sure = if text.chars().any(char::is_alphanumeric) { sure } else { 1.0 };
+        match words.last_mut().filter(|_| !text.starts_with(' ')) {
+            Some((word, all)) => {
+                word.push_str(&text);
+                *all *= sure;
+            }
+            None => words.push((text.trim_start().to_owned(), sure)),
+        }
+    }
+    words
 }
 
 /// Whisper's question "should I give up?", answered from the `AtomicBool` it was given.
@@ -948,6 +985,13 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_as_sure_as_its_pieces() {
+        let tokens = [(" Hey", 0.9), (" W", 0.5), ("isp", 0.8), (",", 0.1), (" open", 1.0), (".", 0.2)];
+        let words = words(tokens.into_iter().map(|(t, p)| (t.to_owned(), p)));
+        assert_eq!(words, [("Hey".to_owned(), 0.9), ("Wisp,".to_owned(), 0.4), ("open.".to_owned(), 1.0)]);
+    }
+
+    #[test]
     fn too_many_hints_lose_the_last_ones() {
         let words: Vec<String> = (0..50).map(|i| format!("w{i}")).collect();
         let room = |n: usize| move |w: &[String]| w.len() <= n;
@@ -976,7 +1020,7 @@ mod tests {
 
     #[test]
     fn words_heard_twice_are_written_once() {
-        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8 };
+        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8, words: Vec::new() };
         let first = piece(3060, 3220, "प्लस फिर पहले मैं सोच रही थी कि flatmates देखूँ पर flatmates में भी");
         let again = piece(3220, 9840, "पहले मैं सोच रही थी कि flatmates देखूँ, बट flatmates में भी आगे है।");
         let before = piece(1020, 3060, "ये समझ नहीं आ रहा।");
@@ -1115,7 +1159,7 @@ mod tests {
 
     #[test]
     fn join_keeps_order() {
-        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into(), confidence: 0.5 };
+        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into(), confidence: 0.5, words: Vec::new() };
         assert_eq!(join_text(&[p("Hello"), p("world.")]), "Hello world.");
         assert_eq!(mean_confidence(&[p("Hello"), p("world.")]), 0.5);
     }

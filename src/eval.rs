@@ -263,7 +263,7 @@ fn the_wait_after_you_stop() {
             cfg.dictation.live_preview = live;
             let buffer = SharedBuffer::new(WHISPER_RATE);
             let (tx, _rx) = std::sync::mpsc::channel();
-            let session = crate::live::Session::start(&cfg, buffer.clone(), stt.clone(), 1, tx);
+            let session = crate::live::Session::start(&cfg, buffer.clone(), stt.clone(), 1, None, tx);
             let started = Instant::now();
             for (n, chunk) in audio.chunks(RATE / 50).enumerate() {
                 buffer.push(chunk);

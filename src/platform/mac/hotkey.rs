@@ -1,6 +1,7 @@
 //! Global shortcuts, read with a listen-only CGEventTap (needs Input Monitoring for the terminal
-//! app). Listen-only means whisp never swallows a key: the app in front still receives it.
-//! `keys` says what each press means.
+//! app). Listen-only means whisp never swallows a key: the app in front still receives it. Of the
+//! mouse it only learns that a button went down, for a click with the key held. `keys` says what
+//! each press means.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
@@ -53,7 +54,14 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
         CGEventTapLocation::HID,
         CGEventTapPlacement::HeadInsertEventTap,
         CGEventTapOptions::ListenOnly,
-        vec![CGEventType::FlagsChanged, CGEventType::KeyDown, CGEventType::KeyUp],
+        vec![
+            CGEventType::FlagsChanged,
+            CGEventType::KeyDown,
+            CGEventType::KeyUp,
+            CGEventType::LeftMouseDown,
+            CGEventType::RightMouseDown,
+            CGEventType::OtherMouseDown,
+        ],
         move |_proxy, event_type, event| {
             if matches!(event_type, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
                 let port = TAP_PORT.load(Ordering::Relaxed);
@@ -66,6 +74,7 @@ pub fn listen_shortcuts(shortcuts: Arc<Shortcuts>, tx: Sender<Hit>) -> Result<()
                 CGEventType::FlagsChanged => Change::Modifier,
                 CGEventType::KeyDown => Change::Down,
                 CGEventType::KeyUp => Change::Up,
+                CGEventType::LeftMouseDown | CGEventType::RightMouseDown | CGEventType::OtherMouseDown => Change::Click,
                 _ => return CallbackResult::Keep,
             };
             listener.lock().unwrap_or_else(|e| e.into_inner()).on(KeyChange {
