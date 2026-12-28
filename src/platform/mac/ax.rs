@@ -275,7 +275,7 @@ impl Walk {
 }
 
 /// A second owner of the same element.
-fn retained(el: &Element) -> Element {
+pub(super) fn retained(el: &Element) -> Element {
     unsafe { CFRetain(el.0 as CFTypeRef) };
     Element(el.0)
 }
@@ -296,7 +296,7 @@ pub(super) fn value_text(v: &CFType) -> Option<String> {
 }
 
 /// The AXUIElements an array attribute holds.
-fn element_list(value: Option<CFType>) -> Vec<Element> {
+pub(super) fn element_list(value: Option<CFType>) -> Vec<Element> {
     let Some(value) = value else { return Vec::new() };
     if !value.instance_of::<CFArray>() {
         return Vec::new();

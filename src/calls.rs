@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::callview::App;
+
 pub const TEAMS: &str = "Teams";
 
 /// What `[meeting] apps` holds unless changed: bundle ID prefixes, and sites for calls in a
@@ -162,6 +164,18 @@ pub struct Source {
     pub app: String,
 }
 
+impl Source {
+    /// Whose window shows the people on the call. With no call seen, one in Teams may still be joined.
+    pub fn window(&self) -> App {
+        if self.app.is_empty() { App::Teams } else { App::named(&self.app) }
+    }
+}
+
+/// What the browsers' processes with windows are called.
+pub fn browser_processes() -> impl Iterator<Item = &'static str> {
+    BROWSERS.iter().flat_map(|b| b.processes).copied()
+}
+
 /// How long a browser's call is remembered after its microphone and sound stop.
 const FORGET_AFTER: Duration = Duration::from_secs(20);
 
@@ -254,7 +268,7 @@ fn app_name(id: &str, entry: &str) -> String {
 }
 
 /// Whether a browser window's title is that of a call page on `site`.
-fn shows_call(title: &str, site: &str) -> bool {
+pub fn shows_call(title: &str, site: &str) -> bool {
     // WhatsApp starts its title with an invisible direction mark; both count unread messages.
     let t = title.replace(['\u{200e}', '\u{200f}'], "").replace(['–', '—'], "-").to_lowercase();
     let mut t = t.trim();

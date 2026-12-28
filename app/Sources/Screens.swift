@@ -123,12 +123,7 @@ struct MeetingsView: View {
                     // In rows: one line of them would make a big call's page wider than the window.
                     Flow(spacing: 6) {
                         ForEach(allSpeakers ? c.meeting.speakers : Array(c.meeting.speakers.prefix(someSpeakers)), id: \.self) { s in
-                            HStack(spacing: 6) {
-                                NameChip(name: s).scaleEffect(0.8).frame(width: 20, height: 20)
-                                Text(s).font(Night.font(11)).foregroundStyle(Night.innerTitle).lineLimit(1)
-                            }
-                            .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
-                            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                            SpeakerChip(name: s, canName: !c.meeting.live && s != (m.setting("meeting", "my_name") as? String ?? "Me")) { nameSpeaker(c.meeting, s, $0) }
                         }
                         if c.meeting.speakers.count > someSpeakers {
                             Button(allSpeakers ? "Show fewer" : "\(c.meeting.speakers.count - someSpeakers) more") { allSpeakers.toggle() }
@@ -197,6 +192,17 @@ struct MeetingsView: View {
         }
     }
 
+    private func nameSpeaker(_ meet: MeetingInfo, _ from: String, _ to: String) {
+        m.engine.request("meeting_name_speaker", ["meeting": meet.id, "from": from, "to": to]) { r in
+            switch r {
+            case .success:
+                if m.selectedMeeting == meet.id { open(meet.id) }
+                m.refreshMeetings()
+            case .failure(let e): m.lastError = e.localizedDescription
+            }
+        }
+    }
+
     private func open(_ id: String) {
         if contents?.meeting.id != id { allSpeakers = false; newTitle = nil }
         m.selectedMeeting = id
@@ -217,6 +223,74 @@ struct MeetingsView: View {
                 hits = Array(Set(arr.compactMap { $0["id"] as? String }))
             }
         }
+    }
+}
+
+/// Someone in a meeting. A click names them, or confirms a name whisp isn't sure of ("Asha Verma?").
+struct SpeakerChip: View {
+    var name: String
+    var canName: Bool
+    var give: (String) -> Void
+    @State private var asking = false
+
+    private var unsure: Bool { name.count > 1 && name.hasSuffix("?") }
+    private var unnamed: Bool { name.hasPrefix("Speaker ") && Int(name.dropFirst(8)) != nil }
+
+    var body: some View {
+        Button { asking = true } label: {
+            HStack(spacing: 6) {
+                NameChip(name: name).scaleEffect(0.8).frame(width: 20, height: 20)
+                Text(name).font(Night.font(11)).foregroundStyle(unsure || unnamed ? Night.innerMeta : Night.innerTitle).lineLimit(1)
+            }
+            .padding(.leading, 3).padding(.trailing, 9).padding(.vertical, 3)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .allowsHitTesting(canName)
+        .help(unsure ? "whisp isn't sure of this name. Click to confirm or change it." : "Click to name this person")
+        .accessibilityLabel(unsure ? "\(name.dropLast()), not certain. Confirm or change the name" : "\(name). Change the name")
+        .popover(isPresented: $asking, arrowEdge: .bottom) {
+            NameBox(guess: unsure ? String(name.dropLast()) : nil, start: unsure ? String(name.dropLast()) : unnamed ? "" : name) { to in
+                asking = false
+                if !to.isEmpty, to != name { give(to) }
+            }
+        }
+    }
+}
+
+/// The box a click on a person opens. It holds what is typed itself: kept in the chip, the button
+/// would go on showing what the text was before the box opened.
+private struct NameBox: View {
+    var guess: String?
+    var done: (String) -> Void
+    @State private var typed: String
+    @FocusState private var typing: Bool
+
+    init(guess: String?, start: String, done: @escaping (String) -> Void) {
+        self.guess = guess
+        self.done = done
+        _typed = State(initialValue: start)
+    }
+
+    private var name: String { typed.trimmingCharacters(in: .whitespaces) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(guess.map { "Is this \($0)?" } ?? "Who is this?").font(Night.font(12)).foregroundStyle(Night.head)
+            TextField("Name", text: $typed)
+                .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.bubble))
+                .focused($typing).onAppear { typing = true }
+                .onSubmit { done(name) }
+            HStack {
+                Text("whisp uses it in later calls too.").font(Night.font(10)).foregroundStyle(Night.innerMeta)
+                Spacer()
+                Button(name == guess ? "Yes" : "Save") { done(name) }.buttonStyle(GhostButton())
+            }
+        }
+        .padding(14).frame(width: 300).background(Night.innerCard)
     }
 }
 

@@ -905,7 +905,7 @@ impl App {
         };
         let me = self.cfg.meeting.my_name.clone();
         let speakers = transcript::speakers_in(&self.preview);
-        let unnamed = speakers.iter().filter(|s| s.starts_with("Speaker ")).count();
+        let unnamed = speakers.iter().filter(|s| crate::voices::wants_a_name(s)).count();
         let block = if unnamed > 0 { panel_hot("", WARN) } else { panel("", ACCENT2) };
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -934,7 +934,7 @@ impl App {
                 }
                 let row = chips.last_mut().expect("starts with a row");
                 row.push_span(Span::styled("● ", Style::new().fg(theme::speaker(s, &me))));
-                row.push_span(Span::styled(s.clone(), if s.starts_with("Speaker ") { fg(MUTED) } else { fg(FG) }));
+                row.push_span(Span::styled(s.clone(), if crate::voices::wants_a_name(s) { fg(MUTED) } else { fg(FG) }));
                 row.push_span(Span::raw("   "));
                 used += w;
             }

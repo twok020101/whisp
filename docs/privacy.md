@@ -112,9 +112,14 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
 | The names of your apps and command-line tools, so whisp hears them right. They go to your organization's cleanup model with your dictionary, as spellings; `mac_words = false` stops that | `agent/app-map.json`, same folder |
 | What the agent was taught | `agent-memory.json`, same folder |
+| How each call app's window shows who is speaking (the name of a style in that app, nothing about people) | `call-marks.json`, same folder |
 | Usage counts and timings, and where in the code something went wrong (never text) | `stats.jsonl`, same folder |
 | The day of the last report and the size of your dictionary then, if you share numbers | `usage.json`, same folder |
 | Logs, which hold what you dictated | `logs/`, same folder; kept for 14 days |
+
+While a call is recorded, whisp reads the call's window as text through Accessibility: the names of
+the people on it, who is muted, and how their tiles look and how large they are. In a browser it reads the call's page only.
+It takes no picture. The names go into the transcript; the rest is forgotten when the call ends.
 
 The MCP server (`whisp mcp`) is a local process that a coding agent starts. It reads the notes
 folder, changes nothing and makes no network connection. The agent that reads your notes sends

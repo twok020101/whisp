@@ -12,9 +12,10 @@ your own Mac.
   your cursor is.
 - **Meeting notes with names:** when a call starts in Teams, Zoom, Google Meet, Slack or
   Webex, whisp records it, shows live captions and writes notes in Markdown when the call ends. No
-  bot joins the call and nothing connects to the app's servers. In Teams each line carries the
-  speaker's real name, worked out on your Mac; other apps get `Speaker 1`, `Speaker 2` and the
-  voices whisp already knows. Ctrl+Option+M starts and stops a recording by hand, in any call app.
+  bot joins the call and nothing connects to the app's servers. Each line carries the speaker's
+  name, worked out on your Mac from the call's own window and the voices; a name whisp isn't sure
+  of gets a question mark (`Asha Verma?`). Ctrl+Option+M starts and stops a recording by hand, in
+  any call app.
 - **Voice agent (preview, off by default):** hold Right Command, or say "wisp", and ask for
   something: "start Wakanda", "play some music", "draft an email to Priya about Friday". It answers
   out loud and does it: runs projects in the background, opens and drives apps by name, writes
@@ -37,8 +38,8 @@ whisp is built for workplaces that allow only their own AI accounts.
 - **Your speech stays on the Mac.** Whisper runs locally on the GPU. Voiceprints are numbers,
   never audio. [What leaves your Mac](docs/privacy.md) lists every host whisp
   contacts, so you can check it yourself.
-- **Who said what.** whisp reads who is in the call and who is muted from the Teams window, the
-  way a screen reader does, and learns each voice for the next call. See
+- **Who said what.** whisp reads who is in the call, who is muted and whose tile lights up from
+  the call's window, the way a screen reader does, and learns each voice for the next call. See
   [Names of the other people](#names-of-the-other-people).
 - **Small.** A Rust engine with a SwiftUI app: 56 MB on disk, and about 160 MB of memory in all
   while it waits for its wake word ([measured](bench/README.md#results)). The speech model (about
@@ -56,8 +57,9 @@ How it differs from tools you may know (December 2026; corrections are welcome):
 | Your company's Bedrock | free, with the AWS profile on the Mac | Enterprise plan, through an OpenWhispr sign-in | not listed | not listed |
 | Built with | Rust, SwiftUI | Electron | Tauri, Rust | Electron |
 
-Limits to know before you install: whisp needs macOS 14.4 or later, speaker names work on Teams
-only (other call apps get `Speaker 1`, `Speaker 2`), and cleanup and notes need a
+Limits to know before you install: whisp needs macOS 14.4 or later, speaker names need the
+people to be visible in the call's window (Teams, Zoom, Google Meet, Slack or Webex; other call apps
+get `Speaker 1`, `Speaker 2`), and cleanup and notes need a
 [text model](docs/models.md) (with `provider = "none"`, whisp pastes what it heard and saves
 transcripts only). whisp records on your own Mac and does not announce itself, so tell the people
 on the call; see [Questions people ask](docs/faq.md).
@@ -108,7 +110,7 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 |---|---|---|
 | Microphone | asked on first use | dictation and your side of meetings |
 | Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
-| Accessibility | Privacy & Security → Accessibility | pasting, reading the Teams window, and spotting Google Meet in a browser |
+| Accessibility | Privacy & Security → Accessibility | pasting, the names of the people on a call (read from its window), and spotting Google Meet in a browser |
 | System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in calls |
 
 Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
@@ -249,35 +251,43 @@ Let people know they are being recorded; many places require it.
 
 ### Names of the other people
 
-During a Teams call whisp reads the participant tiles every 3 seconds through Accessibility: who
-is in the call and who is muted (Teams writes both for VoiceOver). Nothing else is read, and
-nothing is stored but the names in your notes.
+While a call is recorded, whisp looks at the people in its window two to three times a second
+through Accessibility, the way a screen reader does: who is there, who is muted, and how each tile
+looks at that moment. In a browser it reads the call's page only, never your other tabs. No picture
+is taken, and nothing is stored but the names in your notes. This works in Teams, Zoom, Google
+Meet, Slack and Webex, as an app or in the browser where whisp records it there.
 
-- **You, muted:** while Teams shows you muted, your microphone is the office, not you on the call,
-  so those lines are left out.
+- **You, muted:** while Teams shows you muted, your microphone is the office, not you on the
+  call, so those lines are left out.
 - **One other person unmuted:** whatever the call says then is theirs, and the line gets their
   name as it is said. Teams shows names like `priya sharma (Product, ACME)`; whisp writes `Priya
   Sharma`.
-- **Two or more unmuted:** mute state alone can't tell them apart, so whisp doesn't guess from it.
-  When the call ends, the voice step splits the call audio by voice, and each voice gets a name
-  from (in this order) the names Teams' live captions gave its lines (at least 15 seconds, 80% of
-  them one person's); a voiceprint from an earlier call, unless Teams showed that person muted
-  while the voice spoke; fewer captioned lines (from 3 seconds); moments when that person was the
-  only one unmuted; sounding like a voice already named (the voice step sometimes counts one person
-  twice); or being the one person left once everyone else's voice is named. A voice with nothing to
-  go on stays `Speaker 1`, `Speaker 2`, and `whisp logs` says what was missing. Turning on Teams'
-  live captions gives whisp the most to go on. Where two people talk over each other, the line goes
-  to whoever spoke most of it.
+- **Several unmuted:** every call app lights up the tile of whoever speaks, or makes it the large one.
+  whisp isn't told which of a tile's many properties shows that. It finds out: when the call ends, the voice step splits
+  the sound by voice, and whisp looks for the property that came and went with the voices. That
+  names each voice, and single sentences too. What it found is kept (`call-marks.json`: the
+  property's name, nothing about people), so the next call has names while people speak, and an app
+  that changes its looks is learnt again by itself.
+- **Everything else that tells:** the names Teams' live captions gave the lines, voices known from
+  earlier calls, and moments when only one person was unmuted all count too. Where they disagree,
+  the stronger evidence wins.
+- **Not sure:** a name that is likely but not certain is written with a question mark, `Asha
+  Verma?`. Click it in the app, or press `s` in the terminal's Notes, to confirm or change it.
+  A voice with nothing to go on stays `Speaker 1`, `Speaker 2`, and can be named the same way.
+- **What it can't see:** people whose tile isn't on screen (a big call shows only some, and people
+  on one shared meeting-room microphone are one tile). Keep the call in front as you join; after
+  that it may be on another desktop. If macOS doesn't let whisp read the window at all, whisp says
+  so and what to change.
 - **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
-  named by the captions for at least 15, is remembered under that name (numbers only, in `voices.json`),
-  so the next call can name them even when several people are unmuted or captions are off. Each
-  call blends into what is known, so the voiceprint gets surer over time.
+  named by its tile or the captions for at least 15, is remembered under that name (numbers only, in
+  `voices.json`), so the next call can name them even when their tile is hidden. Each call blends
+  into what is known, so the voiceprint gets surer over time.
 - **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
   "QA", "S3") are counted in `people.json`. When they are on a later call, their name and the
   terms they used in at least two calls are given to Whisper as hints (40 at most), so they are
   spelled right. Only term counts are kept, never sentences, and only on your Mac. Forgetting a
   voice in Settings forgets their terms too.
-- If Teams can't be read for more than 10 seconds (minimised, busy), whisp assumes nothing about
+- If the window can't be read for more than 10 seconds (closed, busy), whisp assumes nothing about
   that stretch.
 
 To see what your Teams window exposes, run this during a call:

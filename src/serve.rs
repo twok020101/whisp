@@ -492,6 +492,13 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             meetings_changed();
             json!({"id": now.file_stem().unwrap_or_default().to_string_lossy()})
         }
+        // Gives one of a meeting's voices its name, there and for the next calls.
+        "meeting_name_speaker" => {
+            let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
+            let kept = crate::voices::name_speaker(&m.path, str_arg(req, "from")?, str_arg(req, "to")?)?;
+            meetings_changed();
+            json!({"voice_kept": kept})
+        }
         "search" => {
             let q = str_arg(req, "q")?;
             serde_json::to_value(notes::search(&cfg().meeting.notes_dir, q, &notes::Filter::default(), None, None, 60))?

@@ -113,6 +113,20 @@ pub fn teams_title() -> Option<String> {
     None
 }
 
+/// The people in a call's window. Another system fills a `callview::Tree` from its own way of
+/// reading windows; the rest is the same everywhere.
+pub struct CallTiles;
+
+impl CallTiles {
+    pub fn new(_app: crate::callview::App, _me: &str) -> Self {
+        Self
+    }
+
+    pub fn read(&mut self) -> crate::callview::Reading {
+        crate::callview::Reading::nothing(crate::callview::Sight::Shut)
+    }
+}
+
 /// No screen to act on outside macOS.
 pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
     Arc::new(crate::agent::tools::NoScreen)
