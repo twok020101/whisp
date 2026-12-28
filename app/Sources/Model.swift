@@ -124,12 +124,13 @@ struct AgentRequest: Codable, Identifiable, Hashable {
 struct MemoryEntry: Hashable { var key: String; var kind: String; var value: String; var uses: Int }
 
 enum Screen: String, CaseIterable, Identifiable {
-    case home = "Home", meetings = "Meetings", dictation = "Dictation", agent = "Agent", dictionary = "Dictionary", settings = "Settings"
+    case home = "Home", meetings = "Meetings", tasks = "Tasks", dictation = "Dictation", agent = "Agent", dictionary = "Dictionary", settings = "Settings"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .home: "house"
         case .meetings: "calendar"
+        case .tasks: "checkmark.circle"
         case .dictation: "mic"
         case .agent: "sparkle"
         case .dictionary: "book.closed"
@@ -161,6 +162,9 @@ final class AppModel: ObservableObject {
     @Published var history: [Dictation] = []
     @Published var stats: Stats?
     @Published var meetings: [MeetingInfo] = []
+    @Published var tasks: [MeetingTask] = []
+    /// The task whose words are shown.
+    @Published var openTask: String?
     @Published var permissions: [Permission] = []
     @Published var llmModels: [LLMModel] = []
     @Published var llmModelsError: String?
@@ -205,6 +209,7 @@ final class AppModel: ObservableObject {
             applyStatus(e)
         case "meetings":
             refreshMeetings()
+            refreshTasks()
             refreshStats()
         case "overlay":
             applyOverlay(OverlayState(e))
@@ -284,7 +289,7 @@ final class AppModel: ObservableObject {
     // MARK: requests
 
     func refreshAll() {
-        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice()
+        refreshHistory(); refreshStats(); refreshMeetings(); refreshTasks(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice()
     }
 
     func refreshHistory() {
@@ -295,6 +300,18 @@ final class AppModel: ObservableObject {
     }
     func refreshMeetings() {
         engine.call("meetings", as: [MeetingInfo].self) { if case .success(let m) = $0 { self.meetings = m } }
+    }
+    func refreshTasks() {
+        engine.call("tasks", as: [MeetingTask].self) { if case .success(let t) = $0 { self.tasks = t } }
+    }
+    func setTask(_ t: MeetingTask, done: Bool) { changeTask(t, ["done": done]) }
+    func setTask(_ t: MeetingTask, owner: String) { changeTask(t, ["owner": owner]) }
+    func dropTask(_ t: MeetingTask) { changeTask(t, ["drop": true]) }
+    private func changeTask(_ t: MeetingTask, _ change: [String: Any]) {
+        engine.request("task_set", change.merging(["task": t.id]) { a, _ in a }) { r in
+            self.report(r)
+            self.refreshTasks()
+        }
     }
     func refreshPermissions() {
         engine.call("permissions", as: [Permission].self) {

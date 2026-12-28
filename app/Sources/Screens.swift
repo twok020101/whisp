@@ -79,7 +79,7 @@ struct MeetingsView: View {
                                 Spacer()
                                 if meet.live { Badge(text: "Live", kind: .live) }
                             }
-                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people"]
+                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people", tasksIn(meet.id)]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(Night.font(10)).foregroundStyle(Night.innerMeta)
                         }
@@ -132,12 +132,19 @@ struct MeetingsView: View {
                     }
                 }
                 Seg(options: [(0, "Notes"), (1, "Transcript")], selection: $tab)
+                let tasks = m.tasks.filter { $0.meeting == c.meeting.id }
+                if tab == 0, !tasks.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        SectionHead(title: "Tasks and deadlines", link: "See all") { m.screen = .tasks }
+                        TaskList(tasks: tasks, showMeeting: false)
+                    }
+                }
                 CardBox {
                     if tab == 0 {
                         if c.notes.isEmpty {
                             Text(c.meeting.live ? "Still recording. Notes are written when the meeting ends." : "No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
                         } else {
-                            Markdown(text: c.notes)
+                            Markdown(text: tasks.isEmpty ? c.notes : withoutTasks(c.notes))
                         }
                     } else {
                         LazyVStack(alignment: .leading, spacing: 8) {
@@ -150,6 +157,20 @@ struct MeetingsView: View {
         } else {
             CardBox { Text(problem.map { "This meeting can't be opened: \($0)" } ?? "Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
         }
+    }
+
+    private func tasksIn(_ id: String) -> String? {
+        let n = m.tasks.filter { $0.meeting == id && !$0.done }.count
+        return n == 0 ? nil : n == 1 ? "1 task" : "\(n) tasks"
+    }
+
+    /// The notes without their "Action items", which have their own list above.
+    private func withoutTasks(_ notes: String) -> String {
+        var skipping = false
+        return notes.split(separator: "\n", omittingEmptySubsequences: false).filter { l in
+            if l.hasPrefix("#") { skipping = l.lowercased().contains("action items") }
+            return !skipping
+        }.joined(separator: "\n")
     }
 
     private func open(_ id: String) {

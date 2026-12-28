@@ -35,7 +35,7 @@ struct MainWindow: View {
         }
         .onDisappear { Dock.apply(windowOpen: false) }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            m.refreshStats(); m.refreshMeetings(); m.refreshPermissions()
+            m.refreshStats(); m.refreshMeetings(); m.refreshTasks(); m.refreshPermissions()
         }
     }
 
@@ -67,6 +67,7 @@ struct MainWindow: View {
         switch m.screen {
         case .home: HomeView()
         case .meetings: MeetingsView()
+        case .tasks: TasksView()
         case .dictation: DictationView()
         case .agent: AgentView()
         case .dictionary: DictionaryView()
@@ -116,7 +117,9 @@ struct NavItem: View {
     var screen: Screen
     var active: Bool
     var action: () -> Void
+    @EnvironmentObject var m: AppModel
     @State private var hover = false
+    private var pressing: Int { m.tasks.filter { $0.mine && !$0.done && ($0.daysLeft ?? 1) <= 0 }.count }
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
@@ -125,6 +128,10 @@ struct NavItem: View {
                 Text(screen.rawValue).font(Night.font(12))
                     .foregroundStyle(active || hover ? Night.activeTab : Night.winText)
                 Spacer()
+                if screen == .tasks, pressing > 0 {
+                    Text("\(pressing)").font(Night.font(10)).foregroundStyle(Night.innerTitle)
+                        .help("Yours, due today or overdue")
+                }
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
             .background(RoundedRectangle(cornerRadius: 8).fill(active ? Night.innerCard : .clear))
@@ -207,6 +214,13 @@ struct HomeView: View {
                 }
             }
 
+            if !dueSoon.isEmpty {
+                VStack(alignment: .leading, spacing: 0) {
+                    SectionHead(title: "Due soon", link: "See all") { m.screen = .tasks }
+                    TaskList(tasks: dueSoon)
+                }
+            }
+
             VStack(alignment: .leading, spacing: 0) {
                 SectionHead(title: "Recent dictations", link: m.history.isEmpty ? nil : "See all") { m.screen = .dictation }
                 VStack(spacing: 4) {
@@ -234,6 +248,12 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    /// The three nearest deadlines, overdue ones first.
+    private var dueSoon: [MeetingTask] {
+        Array(m.tasks.filter { !$0.done && ($0.daysLeft ?? 99) < 7 }
+            .sorted { ($0.due ?? "", $0.mine ? 0 : 1) < ($1.due ?? "", $1.mine ? 0 : 1) }.prefix(3))
     }
 
     private var greeting: String {
