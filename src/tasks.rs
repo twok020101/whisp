@@ -133,7 +133,9 @@ pub fn change(dir: &Path, id: &str, change: &Change) -> Result<Option<String>> {
     let new_head = format!("{}{new}{}", &head[..at], &head[after..]);
     // Beside it and then over it, so a full disk can't cost the note.
     let tmp = m.path.with_extension("md.tmp");
-    std::fs::write(&tmp, format!("{new_head}{transcript}")).and_then(|()| std::fs::rename(&tmp, &m.path)).with_context(|| format!("writing {}", m.path.display()))?;
+    // (A copy first: the note keeps the rights it has.)
+    let write = || std::fs::copy(&m.path, &tmp).and_then(|_| std::fs::write(&tmp, format!("{new_head}{transcript}"))).and_then(|()| std::fs::rename(&tmp, &m.path));
+    write().with_context(|| format!("writing {}", m.path.display()))?;
     let mut seen: Vec<u64> = Vec::new();
     let now = task_lines(&new_head).map(|(_, line)| id_of(meeting, line, &mut seen)).nth(nth);
     Ok(now.filter(|_| !change.drop))

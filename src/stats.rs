@@ -122,7 +122,7 @@ pub fn record(event: Event) {
     let p = path();
     let result = (|| -> std::io::Result<()> {
         if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir)?;
+            crate::folders::create(dir)?;
         }
         let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&p)?;
         writeln!(f, "{}", serde_json::to_string(&event).unwrap_or_default())

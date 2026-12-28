@@ -502,7 +502,7 @@ fn load_state() -> State {
 }
 
 fn save_state(s: &State) -> Result<()> {
-    std::fs::create_dir_all(config::user_dir())?;
+    crate::folders::create(&config::user_dir())?;
     std::fs::write(state_path(), serde_json::to_vec(s)?).context("keeping the day of the last report")
 }
 

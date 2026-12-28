@@ -39,6 +39,10 @@ bzip2 = "0.4"
 tar = "0.4"
 unicode-width = "0.2"
 
+# Who is at the other end of a socket (src/peer.rs).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 hound = "3"
 

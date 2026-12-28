@@ -21,8 +21,8 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 Audio is never sent anywhere. Speech is turned into text on the Mac. While a meeting is recorded,
 its audio is kept in a temporary file on the Mac (`~/Library/Application Support/whisp/tmp`) to tell
 the voices apart, and deleted once the note is saved. If whisp is cut off during a meeting, that
-happens the next time it starts. The last ten requests to the voice agent are kept as recordings in
-`agent/heard` beside it, to find out why a word was misheard.
+happens the next time it starts. With `[logs] words = true` (off unless you set it) the last ten requests to the voice agent are
+kept as recordings in `agent/heard` beside it, to find out why a word was misheard.
 
 "Your model" is whichever one `[llm] provider` and `[agent] brain` point to:
 
@@ -112,14 +112,29 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | Questions about your meetings and their answers | Nowhere: gone when the app quits |
 | What `whisp sync` last saw | `sync-state.json` in `~/Library/Application Support/whisp` |
 | Settings and your dictionary | `~/.config/whisp/config.toml` |
-| Voiceprints (numbers, never audio) | `voices.json`, and your own in `my-voice.json`, in `~/Library/Application Support/whisp` |
+| Voiceprints (numbers, never audio) | `voices.json`, your own in `my-voice.json`, and those of each meeting's speakers, so that you can name them later, in `meeting-voices/`, all in `~/Library/Application Support/whisp`. A meeting's are deleted a month after its note is gone |
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
 | The names of your apps and command-line tools, so whisp hears them right. They go to your organization's cleanup model with your dictionary, as spellings; `mac_words = false` stops that | `agent/app-map.json`, same folder |
 | What the agent was taught | `agent-memory.json`, same folder |
 | How each call app's window shows who is speaking (the name of a style in that app, nothing about people) | `call-marks.json`, same folder |
 | Usage counts and timings, and where in the code something went wrong (never text) | `stats.jsonl`, same folder |
 | The day of the last report and the size of your dictionary then, if you share numbers | `usage.json`, same folder |
-| Logs, which hold what you dictated | `logs/`, same folder; kept for 14 days |
+| What you asked the voice agent, each step it took with what came out, and its answers, so you can look back | `agent/activity.jsonl` and one older file, 4 MB each, same folder |
+| What commands the agent left running have printed | `agent/tasks/`, same folder |
+| Logs: what whisp did and when, how many words were said, never which | `logs/`, same folder; kept for 14 days. An error that is about a file names the file |
+
+Nothing of this is deleted by itself unless the table says so. `[keep] meetings_days` and
+`agent_days` (Settings → Meetings and Agent) delete meetings, and what you asked the agent, after as
+many days as you say. `[meeting] remember_voices = false` keeps no voices but your own, and deletes
+those learnt so far. A company can decide these for everyone: [whisp in a company](companies.md).
+
+whisp's folders open for your account only. So does the notes folder, if whisp made it; one you
+chose yourself keeps the rights you gave it.
+
+`[logs] words = true` adds what was said, asked and answered to the logs, for finding out why a
+word was misheard. Those go into files of their own (`whisp-<day>.log`), as do the logs of whisp
+2.9 and earlier, which all had the words. They are deleted after 14 days too, and `whisp logs
+--bundle` leaves them out.
 
 While a call is recorded, whisp reads the call's window as text through Accessibility: the names of
 the people on it, who is muted, and how their tiles look and how large they are. In a browser it reads the call's page only.

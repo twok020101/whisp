@@ -211,6 +211,22 @@ impl Log {
         out
     }
 
+    /// Deletes the entries from before `day` (`[keep] agent_days`).
+    pub fn forget_before(&self, day: chrono::NaiveDate) {
+        let _guard = self.write.lock().unwrap_or_else(|e| e.into_inner());
+        let old = |line: &str| serde_json::from_str::<Entry>(line).is_ok_and(|e| e.at.get(..10).and_then(|d| d.parse::<chrono::NaiveDate>().ok()).is_some_and(|d| d < day));
+        for file in [self.old_path(), self.path.clone()] {
+            let Ok(text) = std::fs::read_to_string(&file) else { continue };
+            if !text.lines().any(old) {
+                continue;
+            }
+            let kept: String = text.lines().filter(|l| !old(l)).flat_map(|l| [l, "\n"]).collect();
+            if let Err(e) = crate::voices::write_whole(&file, &kept) {
+                log::warn!("the agent's old activity not deleted: {e:#}");
+            }
+        }
+    }
+
     /// When the file last changed, to read it again only then.
     pub fn changed(&self) -> Option<std::time::SystemTime> {
         std::fs::metadata(&self.path).and_then(|m| m.modified()).ok()
@@ -297,6 +313,20 @@ mod tests {
         assert_eq!(all[1].steps(), 1);
         assert_eq!(all[1].answer(), Some("Wakanda is up on localhost:3000."));
         assert!(!all[1].failed());
+    }
+
+    #[test]
+    fn what_is_too_old_is_deleted_and_the_rest_stays() {
+        let log = Log::at(temp("forget"));
+        std::fs::create_dir_all(log.path().parent().unwrap()).unwrap();
+        let entry = |at: &str, text: &str| format!("{{\"at\":\"{at}T10:00:00+05:30\",\"request\":1,\"kind\":\"request\",\"text\":\"{text}\"}}\n");
+        std::fs::write(log.old_path(), entry("2026-10-01", "oldest")).unwrap();
+        std::fs::write(log.path(), entry("2026-11-30", "older") + &entry("2026-12-01", "newer")).unwrap();
+        log.forget_before("2026-12-01".parse().unwrap());
+        assert_eq!(log.load().iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["newer"]);
+        for f in [log.old_path(), log.path().to_owned()] {
+            assert!(!std::fs::read_to_string(f).unwrap().contains("old"), "nothing of it is left in the files");
+        }
     }
 
     #[test]

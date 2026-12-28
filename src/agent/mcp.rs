@@ -6,7 +6,8 @@
 //! same safety rules answer them as for the Bedrock brain. Claude Code's own shell and file
 //! tools are off, so nothing it does goes around those rules.
 //!
-//! The socket is in whisp's data folder and only this user can open it.
+//! The socket is in whisp's data folder and only this user can open it. Only a bridge that this
+//! whisp started, through its Claude Code, gets an answer.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -68,6 +69,10 @@ pub fn serve(tools: Arc<Toolbox>, path: &Path) -> Result<Server> {
                     break;
                 }
                 let Ok(conn) = conn else { continue };
+                if !crate::peer::started_by_us(&conn) {
+                    log::warn!("another program tried to use the agent's tools and was turned away");
+                    continue;
+                }
                 let (tools, serial) = (tools.clone(), serial.clone());
                 std::thread::spawn(move || {
                     if let Err(e) = answer(conn, &tools, &serial) {
@@ -117,7 +122,7 @@ fn result_for(tools: &Toolbox, serial: &Mutex<()>, method: &str, params: &Value)
             let started = std::time::Instant::now();
             let out = tools.call(name, input);
             log::info!("agent tool {name}: {} in {} ms", if out.error { "failed" } else { "ok" }, started.elapsed().as_millis());
-            log::debug!("agent tool {name} {input} -> {}", out.text);
+            log::debug!("agent tool {name} {} -> {}", crate::logfile::private(&input), crate::logfile::private(&out.text));
             let mut content = Vec::new();
             if !out.text.is_empty() || out.image.is_none() {
                 content.push(json!({ "type": "text", "text": if out.text.is_empty() { "done" } else { out.text.as_str() } }));

@@ -135,7 +135,7 @@ fn how_much_sooner() {
         let (mut finished, mut heard) = (false, None);
         while now() < 90.0 && !(finished && !s.core.tools.meanwhile.is_open()) {
             if let Some((_, text, paused)) = said.next_if(|(at, ..)| now() >= *at) {
-                log::info!("{:+.2} so far: {text}", now());
+                log::info!("{:+.2} so far: {}", now(), crate::logfile::private(&text));
                 s.so_far(100, &text, paused);
             }
             if !finished && now() >= FINISHED {

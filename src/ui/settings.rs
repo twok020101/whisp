@@ -716,7 +716,7 @@ impl App {
             }
             Act::NotesDir => {
                 let dir = self.cfg.meeting.notes_dir.clone();
-                let _ = std::fs::create_dir_all(&dir);
+                let _ = crate::folders::create(&dir);
                 let _ = std::process::Command::new("open").arg(&dir).spawn();
             }
             Act::Voice(_) | Act::MyVoice => self.notify("x forgets this voice"),
@@ -828,6 +828,7 @@ impl App {
     fn after_save(&mut self, saved: anyhow::Result<std::path::PathBuf>, what: &str, when: &str) {
         match saved {
             Ok(_) => self.notify_tone(format!("{what} (saved, {when})"), Tone::Good),
+            Err(e) if e.is::<crate::managed::Refused>() => self.notify_tone(format!("Not changed: {e}"), Tone::Warn),
             Err(e) => self.notify_tone(format!("{what} for now, but not saved: {e:#}"), Tone::Bad),
         }
     }
@@ -849,7 +850,7 @@ impl App {
         let mut profiles = crate::profiles::Profiles::load();
         if profiles.forget(name) {
             if let Err(e) = profiles.save() {
-                log::warn!("terms {name} used not forgotten: {e:#}");
+                log::warn!("terms {name} used not forgotten: {e:#}", name = crate::logfile::private(&name));
             }
         }
         match self.voices.save() {

@@ -52,9 +52,13 @@ you](hearing-you.md) says what colleagues' talk can and cannot do, and what does
 
 ## The agent misheard me. What can I send?
 
-`whisp logs --bundle --recordings` puts the last three days of logs, your settings and your last ten
-requests, as sound, into a zip on the Desktop. Your colleagues may be in those recordings, so listen
-before you attach it to a bug report. Without `--recordings` it holds no sound.
+`whisp logs --bundle` puts the last three days of logs and your settings into a zip on the Desktop.
+Nothing anyone said or wrote is in it, and no names: the log says that eleven words were heard and how
+long that took, not which. So it is safe to attach to a bug report.
+
+If the words matter, set `[logs] words = true`, restart whisp and say it again. `whisp logs --lines 50`
+then shows what was heard, and `whisp logs --bundle --recordings` adds your last ten requests as sound.
+Your colleagues may be in those recordings, so listen before you send them, and turn it off again.
 
 ## How much memory does it use?
 

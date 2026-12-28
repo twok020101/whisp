@@ -36,7 +36,7 @@ pub fn model_file() -> ModelFile {
         url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{MODEL}"),
         min_bytes: 50_000_000,
         archive: false,
-        sha256: None,
+        sha256: crate::models::known(MODEL),
     }
 }
 
@@ -313,7 +313,7 @@ fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<String> {
 fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Checked {
     let audio = audio::resample(sound, rate, WHISPER_RATE);
     let Some(text) = read(stt, &audio, true) else { return Checked::Unsure };
-    log::debug!("wake check: {text:?}");
+    log::debug!("wake check: \"{}\"", crate::logfile::private(&text));
     if SHOW_CHECKS.load(Ordering::Relaxed) {
         println!("    heard {}: \"{}\"", if in_talk { "in running talk" } else { "at a sentence start" }, text.trim());
     }
@@ -325,7 +325,7 @@ fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_tal
         // it, it writes what is there.
         let Some(plain) = read(stt, &audio, false) else { return Checked::Unsure };
         if !sounds_called(&plain) {
-            log::info!("wake word heard in running talk ({}), but a second look wrote \"{}\": ignored", text.trim(), plain.trim());
+            log::info!("wake word heard in running talk ({}), but a second look wrote \"{}\": ignored", crate::logfile::private(text.trim()), crate::logfile::private(plain.trim()));
             if SHOW_CHECKS.load(Ordering::Relaxed) {
                 println!("    ✗ a second look without the hint wrote \"{}\"", plain.trim());
             }
@@ -548,7 +548,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     let (from, to) = look.name(starts_with_name(&text, &phrases), &lately, rate);
                     let name = audio::resample(&ring().between(from, to), rate, WHISPER_RATE);
                     if let Some(score) = someone_else(&name) {
-                        log::info!("wake word heard ({}), but not in your voice (likeness {score:.2}): ignored", text.trim());
+                        log::info!("wake word heard ({}), but not in your voice (likeness {score:.2}): ignored", crate::logfile::private(text.trim()));
                         if SHOW_CHECKS.load(Ordering::Relaxed) {
                             println!("    ✗ the name, but not your voice (likeness {score:.2})");
                         }
@@ -561,7 +561,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                     let _ = a.said.send(said);
                 }
                 if let Some((text, from, to, name)) = called {
-                    log::info!("wake word heard ({})", text.trim());
+                    log::info!("wake word heard ({})", crate::logfile::private(text.trim()));
                     let buffer = SharedBuffer::new(rate);
                     // What was said after the name, also while the checks ran, is in the ring
                     // and in `raw` still: "Hey Wisp, open Slack" in one breath loses nothing.

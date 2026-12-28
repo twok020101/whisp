@@ -145,6 +145,9 @@ struct SettingsView: View {
                     NumberSetting(section: "meeting", key: "chunk_seconds", range: 5...60, step: 1, fallback: 15, unit: "s")
                 }
                 Row("Notes folder", "") { FolderSetting(section: "meeting", key: "notes_dir") }
+                Row("Delete meetings", "For good, with the transcript, counted from the day of the call") {
+                    DeleteAfterSetting(key: "meetings_days")
+                }
             }
             Group_ {
                 Row("Your name", "How you appear in notes, and the name alerts listen for") {
@@ -162,6 +165,9 @@ struct SettingsView: View {
                 Row("Tell speakers apart", "Names from the call's window, captions and voices whisp knows") {
                     FlagSetting(section: "meeting", key: "speakers", fallback: true)
                 }
+                Row("Remember colleagues' voices", "Names them in the next call. Kept on this Mac as numbers, never sound. Off forgets those learnt so far.") {
+                    FlagSetting(section: "meeting", key: "remember_voices", fallback: true)
+                }
                 Row("Live captions", "A small panel with what's being said") {
                     FlagSetting(section: "meeting", key: "captions", fallback: true)
                 }
@@ -173,13 +179,13 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             Group_ {
                 Row("Agent", "Acts on your Mac when you ask") {
-                    Toggle("", isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })).labelsHidden()
+                    Toggle("", isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })).labelsHidden().lockedByCompany("agent", "enabled")
                 }
                 Row("Brain", "Bedrock, or Claude Code when it's signed in") {
                     ChoiceSetting(section: "agent", key: "brain", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code")], agent: true)
                 }
                 Row("Model", m.llmModelsError ?? "What it thinks with") {
-                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }.lockedByCompany("agent", "model")
                 }
                 Row("Claude Code model", "When the brain is Claude Code: haiku, sonnet, opus or a full name") {
                     CommitField(section: "agent", key: "claude_code_model", width: 160, agent: true)
@@ -195,7 +201,7 @@ struct SettingsView: View {
                         // Puts Whisp in the Screen Recording list (and asks once), so the agent's screenshots work.
                         if on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
                         m.setAgentSetting("screenshots", on)
-                    })).labelsHidden()
+                    })).labelsHidden().lockedByCompany("agent", "screenshots")
                 }
             }
             Group_ {
@@ -264,6 +270,9 @@ struct SettingsView: View {
                 Row("May change files in", "The only folders it may delete or overwrite files in") {
                     FolderListSetting(section: "agent", key: "write_roots", empty: "None", agent: true)
                 }
+                Row("Delete history", "What you asked, what it did and what it answered") {
+                    DeleteAfterSetting(key: "agent_days")
+                }
             }
         }
     }
@@ -286,13 +295,13 @@ struct SettingsView: View {
                     }
                 }
                 Row("Dictation cleanup", "Also catch-ups when your name comes up: pick a fast one") {
-                    ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }
+                    ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }.lockedByCompany("llm", "cleanup_model")
                 }
                 Row("Meeting notes", "Writes the notes after a call") {
-                    ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }
+                    ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }.lockedByCompany("llm", "notes_model")
                 }
                 Row("Agent", "What the agent thinks with") {
-                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }.lockedByCompany("agent", "model")
                 }
                 Row("Fast cleanup", "Turns the model's thinking off for cleanup where it allows") {
                     FlagSetting(section: "llm", key: "fast_cleanup", fallback: true)
@@ -353,7 +362,7 @@ struct SettingsView: View {
             Row("Engine log", "What the engine wrote") {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
             }
-            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
+            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. Nothing anyone said or wrote is in it, and no names.") {
                 Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
             }
             if m.canShare {

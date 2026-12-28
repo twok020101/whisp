@@ -226,7 +226,7 @@ pub fn open_app(spoken: &str, tools: &Toolbox) -> Option<Done> {
     };
     let out = tools.call("open", &json!({ "target": target }));
     if out.error {
-        log::info!("agent: could not open {target} by rule ({}), so the model decides", out.text.lines().next().unwrap_or(""));
+        log::info!("agent: could not open {target} by rule ({}), so the model decides", crate::logfile::private(out.text.lines().next().unwrap_or("")));
         return None;
     }
     Some(Done { kept: true, ..done(out.text.lines().next().unwrap_or("").to_owned()) })
@@ -287,7 +287,7 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Ran> {
             let front = front_app(tools)?;
             let nodes = tools.screen.snapshot(&front, Scope::Menubar).ok()?;
             let Some(item) = menu_command(&nodes, words) else {
-                log::info!("agent: no menu command \"{}\" in {front} (looked for {} ms)", words.join(" "), started.elapsed().as_millis());
+                log::info!("agent: no menu command \"{}\" in {front} (looked for {} ms)", crate::logfile::private(words.join(" ")), started.elapsed().as_millis());
                 return None;
             };
             // Send, Delete, Empty Trash and the like are never done from here: the model's
@@ -299,7 +299,7 @@ pub fn run(text: &str, tools: &Toolbox) -> Option<Ran> {
             done(format!("chose the menu command \"{}\" in {front}", item.title))
         }
     };
-    log::info!("agent: {} by rule, without the model, in {} ms", ran.what, started.elapsed().as_millis());
+    log::info!("agent: {} by rule, without the model, in {} ms", crate::logfile::private(&ran.what), started.elapsed().as_millis());
     Some(Ran::Done(ran))
 }
 

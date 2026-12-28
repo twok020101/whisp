@@ -133,7 +133,7 @@ impl Toolbox {
             match self.add_recipient(&app, &name) {
                 Ok(person) => to.push(person),
                 Err(e) => {
-                    log::info!("agent: could not address the mail to {name}: {e:#}");
+                    log::info!("agent: could not address the mail to {}", crate::logfile::private(format!("{name}: {e:#}")));
                     left.push(format!("{name} ({e:#})"));
                 }
             }

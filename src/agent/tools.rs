@@ -233,7 +233,14 @@ impl Toolbox {
         let seen = &self.policy.seen;
         seen.made(&input.to_string());
         let mut kept = None;
-        let mut out = if name == "meetings" { self.meetings(input, &mut kept) } else { self.call_tool(name, input) };
+        let mut out = match self.not_refused_before(name, input) {
+            Ok(()) if name == "meetings" => self.meetings(input, &mut kept),
+            Ok(()) => self.call_tool(name, input),
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        };
+        if (out.error || name == "run") && seen.refused(input, &out.text) {
+            out.text.push_str(super::refusals::STOP);
+        }
         if from_outside(name, input, out.error) {
             seen.read(&out.text);
         }
@@ -259,6 +266,10 @@ impl Toolbox {
     /// may run while they are still saying what they want. Whatever isn't surely one waits until they have finished:
     /// scripts for one, because what an app's own words do ("sync", "reply") can't be told from the outside.
     fn looks(&self, name: &str, input: &Value) -> bool {
+        // (Into a place macOS refused, it asks first.)
+        if name != "memory" && self.policy.seen.refused_place(input).is_some() {
+            return false;
+        }
         let action = |are: &[&str]| opt(input, "action").is_some_and(|a| are.contains(&a.as_str()));
         match name {
             // (To read more rows it scrolls.)
@@ -275,6 +286,14 @@ impl Toolbox {
             }
             _ => false,
         }
+    }
+
+    /// Asks before a step into a place that macOS refused a moment ago.
+    fn not_refused_before(&self, name: &str, input: &Value) -> Result<()> {
+        let Some(place) = self.policy.seen.refused_place(input).filter(|_| name != "memory") else { return Ok(()) };
+        let answer = self.allow(self.policy.settle(Verdict::Ask(format!("try another way into {}, which macOS refused", place.said))));
+        self.policy.seen.settle_place(place, answer.is_ok());
+        answer
     }
 
     fn call_tool(&self, name: &str, input: &Value) -> ToolOutput {
@@ -879,7 +898,7 @@ impl Toolbox {
             bail!("screenshots need macOS");
         }
         self.front.acting("Looking at the screen");
-        let file = std::env::temp_dir().join(format!("whisp-screen-{}.jpg", std::process::id()));
+        let file = crate::folders::passing()?.join(format!("screen-{}.jpg", std::process::id()));
         let path = file.to_string_lossy().into_owned();
         let never = AtomicBool::new(false);
         let shot = shell::run_program("/usr/sbin/screencapture", &["-x", "-t", "jpg", &path], Duration::from_secs(10), &never)?;
@@ -1183,6 +1202,32 @@ mod tests {
         ] {
             assert!(!looks(name, input.clone()), "{name} {input}");
         }
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_place_macos_refused_is_not_tried_another_way() {
+        let b = bench("refused", false, Arc::new(NoScreen));
+        let asked = || b.front.asked.lock().unwrap().len();
+        let refused = b.tools.call("run", &json!({"command":"echo 'ls: /Users/asha/Desktop: Operation not permitted'; exit 1"}));
+        assert!(refused.error && refused.text.contains("do not look for another way in"), "{refused:?}");
+        for (tool, way) in [("applescript", json!({"script":"tell application \"Finder\" to get name of every item of desktop"})), ("open", json!({"target":"~/Desktop"})), ("run", json!({"command":"echo ~/Desktop"}))] {
+            let before = asked();
+            let out = b.tools.call(tool, &way);
+            assert!(out.error && out.text.contains("did not say yes to: try another way into your Desktop"), "{tool}: {out:?}");
+            assert_eq!(asked(), before + 1);
+        }
+        assert!(!b.tools.call("run", &json!({"command":"echo ~/Documents"})).error, "another folder");
+        assert!(!b.tools.looks("document", &json!({"path":"~/Desktop/a.pdf"})) && b.tools.looks("document", &json!({"path":"~/Documents/a.pdf"})), "it asks, so not while they speak");
+        *b.front.answer.lock().unwrap() = (Answer::Yes, "", Is::Them);
+        for _ in 0..2 {
+            assert!(!b.tools.call("run", &json!({"command":"echo ~/Desktop"})).error);
+        }
+        assert_eq!(asked(), 4, "one yes is enough");
+        // Said again by the user, who may have allowed it by now.
+        b.tools.call("run", &json!({"command":"echo 'ls: /Users/asha/Desktop: Operation not permitted'; exit 1"}));
+        b.tools.policy.seen.heard("try my desktop again");
+        assert!(!b.tools.call("run", &json!({"command":"echo ~/Desktop"})).error && asked() == 4);
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 

@@ -4,7 +4,7 @@ Dictation, meeting notes with real speaker names, and a voice agent for macOS. S
 transcribed on your Mac, and text goes only to the AI account you already have, or to a model on
 your own Mac.
 
-[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [Questions](docs/faq.md)
+[Website](https://whisp.thetwok.in) · [Install](#install) · [What leaves your Mac](docs/privacy.md) · [For companies](docs/companies.md) · [Questions](docs/faq.md)
 
 <!-- The demo video goes here. -->
 
@@ -112,6 +112,8 @@ macOS asks for these for the terminal app you run whisp in (Terminal, iTerm, …
 | Input Monitoring | Privacy & Security → Input Monitoring | the dictation and meeting shortcuts |
 | Accessibility | Privacy & Security → Accessibility | pasting, the names of the people on a call (read from its window), and spotting Google Meet in a browser |
 | System Audio Recording | Privacy & Security → Screen & System Audio Recording | the other people in calls |
+| Screen Recording | the same page, top list | the voice agent looking at the screen; asked for only while the agent and `screenshots` are on |
+| Full Disk Access | Privacy & Security → Full Disk Access | Whisp.app only: the voice agent opening your projects and files without a question per folder; asked for only while the agent is on, and it works without |
 
 Restart the terminal after allowing Input Monitoring or Accessibility. `whisp doctor` shows what
 is missing.
@@ -133,6 +135,7 @@ is missing.
 | `whisp stats [--days 30]` | Usage, accuracy proxies and model cost |
 | `whisp test-llm` | One short request to each configured model |
 | `whisp doctor` | Check models, permissions and settings |
+| `whisp managed [file]` | What your [company decided](docs/companies.md) for this computer, or what a file would decide |
 | `whisp update [--check]` | Update to the latest version (through npm for an npm install) |
 | `whisp sync [folder] [--people] [--off]` | Keep the same dictionary and settings on [several Macs](docs/several-macs.md) through a folder you choose |
 | `whisp export [file]` / `whisp import <file>` | Move them once, as a file |
@@ -307,7 +310,8 @@ Meet, Slack and Webex, as an app or in the browser where whisp records it there.
 - **Learning voices:** a voice heard for at least 10 seconds while only one person was unmuted, or
   named by its tile or the captions for at least 15, is remembered under that name (numbers only, in
   `voices.json`), so the next call can name them even when their tile is hidden. Each call blends
-  into what is known, so the voiceprint gets surer over time.
+  into what is known, so the voiceprint gets surer over time. `remember_voices = false` keeps no
+  voices but yours.
 - **Learning words:** the names, projects and acronyms each named colleague says ("Wakanda",
   "QA", "S3") are counted in `people.json`. When they are on a later call, their name and the
   terms they used in at least two calls are given to Whisper as hints (40 at most), so they are
@@ -450,7 +454,8 @@ one. While others talk, in a call, or in a voice whisp can't tell, it takes the 
 question says which (`Say "send it", or no.`); in a voice it can't tell, twice. The question waits up to
 ten minutes; without an answer nothing is done. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or
 the keychain, never types into password fields, and never changes whisp's own settings or permissions. Files are
-only written under `write_roots` (your projects by default) without asking.
+only written under `write_roots` (your projects by default) without asking. When macOS refuses it a folder,
+it stops and says so; it doesn't try to get there another way.
 
 The rules read the command or script itself, also when one command starts another. One they can't see
 through (code on the command line, a name put together as it runs) is asked about, and so is running a file
@@ -550,6 +555,7 @@ chunk_seconds = 15
 end_after_seconds = 20
 notes_dir = "/Users/you/Notes/whisp"
 captions = true              # live captions in a floating panel during calls
+remember_voices = true       # name colleagues by their voice in the next call; false forgets them
 
 [models]
 whisper = "ggml-large-v3-turbo-whisp-q5_0.bin"   # whisp's own: docs/speech-model.md
@@ -607,6 +613,14 @@ check_hours = 24
 [sync]                       # `whisp sync <folder>` sets these (docs/several-macs.md)
 folder = ""
 people = false               # carry voiceprints too
+
+[keep]                       # days until something is deleted for good; 0 keeps it
+meetings_days = 0            # meetings, counted from the day of the call
+agent_days = 0               # what you asked the agent, and what it did
+
+[logs]
+words = false                # write what was said into the log, and keep the last ten requests to the agent as
+                             # sound, to find out why a word was misheard
 
 [prices]                     # USD per million tokens, matched by part of the model ID
 "haiku-5-5" = { input = 0.10, output = 0.50 }

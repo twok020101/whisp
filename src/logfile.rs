@@ -1,14 +1,20 @@
 //! whisp's log on disk: every run (the UI, `whisp run`, `whisp start`, the agent) writes what it
-//! does to one file a day in whisp's data folder (`logs/whisp-2026-12-17.log`), so a problem can
-//! be traced afterwards and usage seen over time. Files older than two weeks are deleted.
+//! does to one file a day in whisp's data folder (`logs/2026-12-17.log`), so a problem can be
+//! traced afterwards and usage seen over time. Files older than two weeks are deleted.
 //! `whisp logs` prints where they are; `whisp logs --bundle` zips the last few days for sharing.
 //!
-//! The files stay on this Mac. They hold what whisp heard and did (dictated words, agent
-//! requests), so look one over before sending it to anyone.
+//! A file says that eleven words were said, never which: calls are other people's words too, and
+//! a log outlives them and gets passed on. So a log line hands anything said, written, or the name
+//! of a person or meeting to [`private`]. Where you watch whisp work (the terminal, the app) the
+//! words are there. With `[logs] words = true` they are also written down, into files of their own
+//! (`whisp-2026-12-17.log`, the name older versions used for all), which `--bundle` leaves out.
 
+use std::cell::Cell;
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
@@ -27,16 +33,61 @@ const MAX_DAY_BYTES: u64 = 50_000_000;
 /// Days of logs `--bundle` takes.
 const BUNDLE_DAYS: i64 = 3;
 
+/// `[logs] words`.
+static KEEP_WORDS: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Whether the line being put together is for eyes that may see the words.
+    static SHOWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Writes what is said into the log files from now on, or stops doing so.
+pub fn keep_words(on: bool) {
+    KEEP_WORDS.store(on, Ordering::Relaxed);
+}
+
+pub fn keeps_words() -> bool {
+    KEEP_WORDS.load(Ordering::Relaxed)
+}
+
+/// Runs `f` with [`private`] text shown or only counted.
+pub fn with_words<T>(shown: bool, f: impl FnOnce() -> T) -> T {
+    let before = SHOWN.replace(shown);
+    let out = f();
+    SHOWN.set(before);
+    out
+}
+
+/// Something said, written, or somebody's name, for a log line. In a file it reads "[11 words]".
+pub fn private<T: fmt::Display>(text: T) -> Private<T> {
+    Private(text)
+}
+
+pub struct Private<T>(T);
+
+impl<T: fmt::Display> fmt::Display for Private<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if SHOWN.get() {
+            return self.0.fmt(f);
+        }
+        match self.0.to_string().split_whitespace().count() {
+            1 => f.write_str("[1 word]"),
+            n => write!(f, "[{n} words]"),
+        }
+    }
+}
+
 pub fn dir() -> PathBuf {
     config::data_dir().join("logs")
 }
 
-fn day_file(dir: &Path, day: NaiveDate) -> PathBuf {
-    dir.join(format!("whisp-{}.log", day.format("%Y-%m-%d")))
+fn day_file(dir: &Path, day: NaiveDate, words: bool) -> PathBuf {
+    dir.join(format!("{}{}.log", if words { "whisp-" } else { "" }, day.format("%Y-%m-%d")))
 }
 
 struct Open {
     day: NaiveDate,
+    words: bool,
     file: File,
     written: u64,
     full: bool,
@@ -45,6 +96,8 @@ struct Open {
 /// Sends each record to the terminal or UI logger it wraps, and to today's file.
 pub struct Tee {
     inner: Box<dyn log::Log>,
+    /// Whether someone watches what it writes, rather than a file.
+    watched: bool,
     level: log::LevelFilter,
     /// Which whisp wrote the line: "ui", "run", "agent"…
     who: &'static str,
@@ -53,17 +106,17 @@ pub struct Tee {
 }
 
 impl Tee {
-    pub fn new(inner: Box<dyn log::Log>, level: log::LevelFilter, who: &'static str) -> Self {
+    pub fn new(inner: Box<dyn log::Log>, watched: bool, level: log::LevelFilter, who: &'static str) -> Self {
         let dir = dir();
         prune(&dir, Local::now().date_naive());
-        Tee { inner, level, who, dir, open: Mutex::new(None) }
+        Tee { inner, watched, level, who, dir, open: Mutex::new(None) }
     }
 
-    fn write_line(&self, line: &str) {
+    fn write_line(&self, line: &str, words: bool) {
         let Ok(mut open) = self.open.lock() else { return };
         let today = Local::now().date_naive();
-        if open.as_ref().is_none_or(|o| o.day != today) {
-            *open = open_day(&self.dir, today);
+        if open.as_ref().is_none_or(|o| o.day != today || o.words != words) {
+            *open = open_day(&self.dir, today, words);
         }
         let Some(o) = open.as_mut() else { return };
         if o.full {
@@ -81,12 +134,12 @@ impl Tee {
     }
 }
 
-fn open_day(dir: &Path, day: NaiveDate) -> Option<Open> {
+fn open_day(dir: &Path, day: NaiveDate, words: bool) -> Option<Open> {
     std::fs::create_dir_all(dir).ok()?;
-    let path = day_file(dir, day);
+    let path = day_file(dir, day, words);
     let file = OpenOptions::new().create(true).append(true).open(&path).ok()?;
     let written = file.metadata().map(|m| m.len()).unwrap_or(0);
-    Some(Open { day, file, written, full: written >= MAX_DAY_BYTES })
+    Some(Open { day, words, file, written, full: written >= MAX_DAY_BYTES })
 }
 
 impl log::Log for Tee {
@@ -95,11 +148,13 @@ impl log::Log for Tee {
     }
 
     fn log(&self, r: &log::Record) {
+        let words = keeps_words();
         if self.inner.enabled(r.metadata()) {
-            self.inner.log(r);
+            with_words(self.watched || words, || self.inner.log(r));
         }
         if r.level() <= self.level && r.target().starts_with("whisp") {
-            self.write_line(&format_line(Local::now(), r.level(), self.who, &r.args().to_string()));
+            let text = with_words(words, || r.args().to_string());
+            self.write_line(&format_line(Local::now(), r.level(), self.who, &text), words);
             // Counted by where it was logged, without what it said. A crash is counted below.
             if r.level() <= log::Level::Warn && r.target() != CRASH {
                 let level = if r.level() == log::Level::Error { Level::Error } else { Level::Warning };
@@ -133,8 +188,8 @@ fn prune(dir: &Path, today: NaiveDate) {
 }
 
 fn file_day(name: &str) -> Option<NaiveDate> {
-    let day = name.strip_prefix("whisp-")?.strip_suffix(".log")?;
-    NaiveDate::parse_from_str(day, "%Y-%m-%d").ok()
+    let day = name.strip_suffix(".log")?;
+    NaiveDate::parse_from_str(day.strip_prefix("whisp-").unwrap_or(day), "%Y-%m-%d").ok()
 }
 
 /// A crash goes in the log too, not only to a terminal nobody may be looking at.
@@ -155,16 +210,14 @@ pub fn command(bundle: bool, lines: usize, recordings: bool) -> Result<()> {
     if bundle {
         let zip = make_bundle(&dir, recordings)?;
         println!("{}", zip.display());
+        println!("Holds the last {BUNDLE_DAYS} days of logs and your settings, without anything said or written, and without names.");
         if recordings {
-            println!("Holds the last {BUNDLE_DAYS} days of logs, your settings and the last few things you said to the agent, as audio.");
-        } else {
-            println!("Holds the last {BUNDLE_DAYS} days of logs and your settings (no recordings, no voices).");
+            println!("It also holds the last few things you said to the agent, as audio: listen to them before sending it.");
         }
-        println!("It includes what you dictated and asked the agent: look it over before sending it.");
         return Ok(());
     }
     println!("logs: {}", dir.display());
-    let today = day_file(&dir, Local::now().date_naive());
+    let today = day_file(&dir, Local::now().date_naive(), keeps_words());
     if lines > 0 {
         if let Ok(text) = std::fs::read_to_string(&today) {
             let all: Vec<&str> = text.lines().collect();
@@ -185,13 +238,13 @@ pub fn bundle() -> Result<PathBuf> {
 fn make_bundle(dir: &Path, recordings: bool) -> Result<PathBuf> {
     let stamp = Local::now().format("%Y-%m-%d-%H%M");
     let name = format!("whisp-logs-{stamp}");
-    let staging = std::env::temp_dir().join(&name);
+    let staging = crate::folders::passing()?.join(&name);
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let today = Local::now().date_naive();
     for back in 0..BUNDLE_DAYS {
         let day = today - chrono::Duration::days(back);
-        let f = day_file(dir, day);
+        let f = day_file(dir, day, false);
         if f.exists() {
             std::fs::copy(&f, staging.join(f.file_name().unwrap_or_default()))?;
         }
@@ -208,9 +261,8 @@ fn make_bundle(dir: &Path, recordings: bool) -> Result<PathBuf> {
             }
         }
     }
-    let cfg = config::config_path();
-    if cfg.exists() {
-        std::fs::copy(&cfg, staging.join("config.toml"))?;
+    if let Ok(cfg) = std::fs::read_to_string(config::config_path()) {
+        std::fs::write(staging.join("config.toml"), settings_to_share(&cfg))?;
     }
     std::fs::write(staging.join("version.txt"), format!("whisp {}\n{}\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH))?;
     let out_dir = dirs::desktop_dir().filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
@@ -218,12 +270,43 @@ fn make_bundle(dir: &Path, recordings: bool) -> Result<PathBuf> {
     let status = if cfg!(target_os = "macos") {
         std::process::Command::new("ditto").arg("-c").arg("-k").arg("--keepParent").arg(&staging).arg(&zip).status()
     } else {
-        std::process::Command::new("zip").arg("-qr").arg(&zip).arg(&name).current_dir(std::env::temp_dir()).status()
+        std::process::Command::new("zip").arg("-qr").arg(&zip).arg(&name).current_dir(crate::folders::passing()?).status()
     }
     .context("making the zip")?;
     let _ = std::fs::remove_dir_all(&staging);
     anyhow::ensure!(status.success(), "making the zip failed ({status})");
     Ok(zip)
+}
+
+/// Settings whose text says how whisp is set up, not who you are.
+const PLAIN_SETTINGS: &[&str] = &[
+    "auto", "auto_stop_seconds", "aws_region", "brain", "claude_code_model", "cleanup_model", "confirm", "hindi", "hotkey", "language", "model",
+    "notes_model", "provider", "segmentation", "speaker_embedding", "vad", "voice", "voice_engine", "whisper",
+];
+
+/// The settings as they go into a bundle: switches and numbers, and text only where it can't be
+/// yours. Your name, your words, folders, addresses and commands are left out.
+fn settings_to_share(text: &str) -> String {
+    let Ok(all) = text.parse::<toml::Table>() else { return "# the settings file does not read\n".into() };
+    let mut out = String::new();
+    for (section, value) in all {
+        let Some(table) = value.as_table() else { continue };
+        out.push_str(&format!("[{section}]\n"));
+        // Its keys are model names of your own.
+        let settings = table.iter().filter(|_| section != "prices");
+        for (key, value) in settings {
+            let shown = match value {
+                toml::Value::Boolean(_) | toml::Value::Integer(_) | toml::Value::Float(_) => value.to_string(),
+                toml::Value::String(_) if PLAIN_SETTINGS.contains(&key.as_str()) => value.to_string(),
+                toml::Value::String(s) if s.is_empty() => value.to_string(),
+                toml::Value::Array(a) => format!("\"({} left out)\"", a.len()),
+                toml::Value::Table(t) => format!("\"({} left out)\"", t.len()),
+                _ => "\"(left out)\"".into(),
+            };
+            out.push_str(&format!("{key} = {shown}\n"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -245,14 +328,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let today = NaiveDate::from_ymd_opt(2026, 12, 17).unwrap();
-        let old = day_file(&dir, today - chrono::Duration::days(20));
-        let recent = day_file(&dir, today - chrono::Duration::days(3));
+        let old = day_file(&dir, today - chrono::Duration::days(20), false);
+        let old_words = day_file(&dir, today - chrono::Duration::days(20), true);
+        let recent = day_file(&dir, today - chrono::Duration::days(3), true);
         let other = dir.join("notes.txt");
-        for f in [&old, &recent, &other] {
+        for f in [&old, &old_words, &recent, &other] {
             std::fs::write(f, "x").unwrap();
         }
         prune(&dir, today);
-        assert!(!old.exists());
+        assert!(!old.exists() && !old_words.exists());
         assert!(recent.exists());
         assert!(other.exists(), "only whisp's day files are touched");
         let _ = std::fs::remove_dir_all(&dir);
@@ -262,18 +346,96 @@ mod tests {
     fn a_full_day_stops_growing() {
         let dir = std::env::temp_dir().join(format!("whisp-logs-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let tee = Tee { inner: Box::new(Quiet), level: log::LevelFilter::Info, who: "test", dir: dir.clone(), open: Mutex::new(None) };
-        tee.write_line("first\n");
+        let tee = tee(Box::new(Quiet), true, &dir);
+        tee.write_line("first\n", false);
         if let Some(o) = tee.open.lock().unwrap().as_mut() {
             o.written = MAX_DAY_BYTES;
         }
-        tee.write_line("dropped\n");
-        tee.write_line("dropped too\n");
-        let text = std::fs::read_to_string(day_file(&dir, Local::now().date_naive())).unwrap();
+        tee.write_line("dropped\n", false);
+        tee.write_line("dropped too\n", false);
+        let text = std::fs::read_to_string(day_file(&dir, Local::now().date_naive(), false)).unwrap();
         assert!(text.starts_with("first\n"));
         assert!(text.contains("log full"));
         assert!(!text.contains("dropped"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tee(inner: Box<dyn log::Log>, watched: bool, dir: &Path) -> Tee {
+        Tee { inner, watched, level: log::LevelFilter::Info, who: "test", dir: dir.to_path_buf(), open: Mutex::new(None) }
+    }
+
+    #[test]
+    fn a_file_counts_the_words_that_the_screen_shows() {
+        /// A terminal that remembers what it showed.
+        struct Screen(std::sync::Arc<Mutex<String>>);
+        impl log::Log for Screen {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                self.0.lock().unwrap().push_str(&r.args().to_string());
+            }
+            fn flush(&self) {}
+        }
+        for watched in [true, false] {
+            let dir = std::env::temp_dir().join(format!("whisp-logs-words-{watched}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let screen = std::sync::Arc::new(Mutex::new(String::new()));
+            let tee = tee(Box::new(Screen(screen.clone())), watched, &dir);
+            let (said, name) = ("we let Priya go on Friday", "Rahul");
+            log::Log::log(
+                &tee,
+                &log::Record::builder().level(log::Level::Info).target("whisp").args(format_args!("{}: \"{}\" in 40 ms", private(name), private(said))).build(),
+            );
+            let file = std::fs::read_to_string(day_file(&dir, Local::now().date_naive(), false)).unwrap();
+            assert!(file.ends_with("[1 word]: \"[6 words]\" in 40 ms\n"), "{file}");
+            assert_eq!(screen.lock().unwrap().contains("Priya"), watched, "a screen shows it, a file it is sent to doesn't");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn shared_settings_say_how_whisp_is_set_up_not_who_you_are() {
+        let mine = "[dictation]\nhotkey = \"fn\"\nwords = [\"Zerodha\", \"Priya\"]\ncleanup = true\nteam_file = \"/Users/me/acme.toml\"\n\
+                    [dictation.replacements]\n\"cube\" = \"kube\"\n[meeting]\nmy_name = \"Rahul\"\nname_heard_as = [\"Rahool\"]\nend_after_seconds = 20\n\
+                    [llm]\nprovider = \"openai\"\nbase_url = \"https://llm.acme.example\"\napi_key_command = \"echo sk-123\"\n[prices.\"acme-model\"]\ninput = 1.0\noutput = 2.0\n";
+        let shared = settings_to_share(mine);
+        for text in ["Zerodha", "Priya", "acme", "kube", "Rah", "sk-123", "/Users"] {
+            assert!(!shared.contains(text), "{text} in:\n{shared}");
+        }
+        for text in ["hotkey = \"fn\"", "words = \"(2 left out)\"", "cleanup = true", "end_after_seconds = 20", "provider = \"openai\""] {
+            assert!(shared.contains(text), "{text} not in:\n{shared}");
+        }
+        assert!(shared.parse::<toml::Table>().is_ok());
+    }
+
+    /// The names whisp's code gives to what people say. A log line with one of them has to say
+    /// that it is private.
+    #[test]
+    fn no_log_line_writes_down_what_was_said() {
+        fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+            for p in std::fs::read_dir(dir).unwrap().flatten().map(|e| e.path()) {
+                if p.is_dir() {
+                    files(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut all);
+        let mut seen = 0;
+        for file in all.iter().filter(|f| !f.ends_with("logfile.rs")) {
+            let code = std::fs::read_to_string(file).unwrap();
+            for (at, _) in code.match_indices("log::").filter(|(i, _)| code[i + 5..].starts_with(['i', 'd', 'w', 'e', 't'])) {
+                let call = code[at..].split(");\n").next().unwrap_or_default();
+                let holds = ["{text", "{said", "{what}", "{asked", "{title", "{input", "{question", "{answer}", "{reply", ".text", ".title", "transcript}"];
+                let Some(word) = holds.iter().find(|w| call.contains(**w)) else { continue };
+                seen += 1;
+                assert!(call.contains("private("), "{}: a log line with {word} goes through logfile::private:\n{call}", file.display());
+            }
+        }
+        assert!(seen > 20, "only {seen} lines looked at");
     }
 
     struct Quiet;

@@ -19,6 +19,8 @@ pub struct Config {
     pub agent: Agent,
     pub sync: Sync,
     pub usage: Usage,
+    pub logs: Logs,
+    pub keep: Keep,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates. Models
     /// without an entry here are priced from LiteLLM's list, the way `ccusage` does.
     pub prices: BTreeMap<String, Price>,
@@ -59,6 +61,26 @@ pub struct Sync {
     /// Carry voiceprints and the words colleagues use too. Off by default: the folder then holds
     /// numbers that can recognise people by voice.
     pub people: bool,
+}
+
+/// What whisp writes into its own log (`whisp logs`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logs {
+    /// Writes down what was said, asked and answered, word for word, and keeps the last ten
+    /// requests to the agent as sound, to find out why a word was misheard. Off, the log says how
+    /// many words there were, not which, and no sound is kept.
+    pub words: bool,
+}
+
+/// How long whisp keeps what it wrote down. 0, the default, keeps it until you delete it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keep {
+    /// Days until a meeting is deleted for good: its note with the transcript, and its voices.
+    pub meetings_days: u32,
+    /// Days until what you asked the agent, and what it did, is deleted.
+    pub agent_days: u32,
 }
 
 /// The voice agent: talk to whisp and it answers aloud and does things on the Mac.
@@ -250,6 +272,9 @@ pub struct Meeting {
     /// Tell the remote voices apart after the call (Speaker 1, Speaker 2, or the names you gave
     /// them) instead of labelling them all "Others". Runs on the Mac.
     pub speakers: bool,
+    /// Remember a colleague's voice (as numbers, on this Mac) once whisp knows their name, to name
+    /// them in the next call. Off also forgets the voices learnt so far; your own is kept.
+    pub remember_voices: bool,
     /// Other ways your name is heard or spelled (nicknames, how Whisper writes it).
     pub name_heard_as: Vec<String>,
     /// When someone says your name during a call, show a catch-up of the last minutes.
@@ -345,8 +370,9 @@ impl Default for Meeting {
             language: "auto".into(),
             chunk_seconds: 15,
             end_after_seconds: 20,
-            notes_dir: home().join("Notes").join("whisp"),
+            notes_dir: default_notes_dir(),
             speakers: true,
+            remember_voices: true,
             name_heard_as: Vec::new(),
             alert_on_name: true,
             catch_up_minutes: 5,
@@ -428,9 +454,10 @@ pub fn live_or(fallback: &std::sync::Arc<Config>) -> std::sync::Arc<Config> {
 
 /// Changes the live settings with `f`, starting from `base` when none are set yet.
 pub fn update_live(base: &std::sync::Arc<Config>, f: impl FnOnce(&mut Config)) -> std::sync::Arc<Config> {
-    let mut c = (*live_or(base)).clone();
+    let before = live_or(base);
+    let mut c = (*before).clone();
     f(&mut c);
-    let c = std::sync::Arc::new(c);
+    let c = crate::managed::now().apply(c).map_or(before, std::sync::Arc::new);
     set_live(c.clone());
     c
 }
@@ -441,9 +468,15 @@ pub fn live() -> Option<std::sync::Arc<Config>> {
 }
 
 pub fn set_live(cfg: std::sync::Arc<Config>) {
+    crate::logfile::keep_words(cfg.logs.words);
     if let Ok(mut g) = LIVE.write() {
         *g = Some(cfg);
     }
+}
+
+/// Where meetings are saved unless `[meeting] notes_dir` says otherwise.
+pub fn default_notes_dir() -> PathBuf {
+    home().join("Notes").join("whisp")
 }
 
 pub fn data_dir() -> PathBuf {
@@ -462,7 +495,15 @@ pub fn config_path() -> PathBuf {
 }
 
 impl Config {
+    /// Your settings, with your company's in place of yours where it has any (`managed.rs`).
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        let managed = crate::managed::refresh()?;
+        let mut cfg = managed.apply(Self::load_own(path)?)?;
+        cfg.dictation.team = crate::dictionary::Team::load(&cfg.dictation.team_file);
+        Ok(cfg)
+    }
+
+    fn load_own(path: Option<&Path>) -> Result<Self> {
         let own = path.is_none_or(|p| p == config_path());
         let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
         if !path.exists() {
@@ -480,7 +521,6 @@ impl Config {
             more_call_apps_once(&path, &mut cfg, &data_dir().join("call-apps-default"));
             speech_model_once(&path, &mut cfg.models, &speech_model_marker());
         }
-        cfg.dictation.team = crate::dictionary::Team::load(&cfg.dictation.team_file);
         Ok(cfg)
     }
 
@@ -511,7 +551,7 @@ fn screenshots_on_once(path: &Path, cfg: &mut Config) {
         return;
     }
     if !cfg.agent.screenshots {
-        match save_setting_item(Some(path), "agent", "screenshots", toml_edit::value(true)) {
+        match write_setting(path, "agent", "screenshots", toml_edit::value(true)) {
             Ok(_) => cfg.agent.screenshots = true,
             Err(e) => {
                 log::warn!("could not switch screenshots on: {e:#}");
@@ -533,7 +573,7 @@ fn more_call_apps_once(path: &Path, cfg: &mut Config, marker: &Path) {
     }
     if cfg.meeting.apps == ["com.microsoft.teams"] {
         let apps: toml_edit::Array = crate::calls::DEFAULT_APPS.iter().copied().collect();
-        if let Err(e) = save_setting_item(Some(path), "meeting", "apps", toml_edit::value(apps)) {
+        if let Err(e) = write_setting(path, "meeting", "apps", toml_edit::value(apps)) {
             log::warn!("could not add the other calling apps: {e:#}");
             return;
         }
@@ -567,7 +607,7 @@ fn speech_model_once(path: &Path, models: &mut Models, marker: &Path) {
             return;
         }
         if named.as_deref() == Some(OLD_SPEECH_MODEL) {
-            if let Err(e) = save_setting(Some(path), "models", "whisper", SPEECH_MODEL) {
+            if let Err(e) = write_setting(path, "models", "whisper", toml_edit::value(SPEECH_MODEL)) {
                 log::warn!("could not change the speech model: {e:#}");
                 return;
             }
@@ -592,8 +632,14 @@ pub fn save_setting(path: Option<&Path>, section: &str, key: &str, value: &str) 
 
 /// Saves any TOML value (a list, a flag) as one setting of a section.
 pub fn save_setting_item(path: Option<&Path>, section: &str, key: &str, value: toml_edit::Item) -> Result<PathBuf> {
+    crate::managed::may_change(section, key)?;
     let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    write_setting(&path, section, key, value)?;
+    Ok(path)
+}
+
+fn write_setting(path: &Path, section: &str, key: &str, value: toml_edit::Item) -> Result<()> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;
     if !doc.contains_key(section) {
         doc[section] = toml_edit::table();
@@ -602,12 +648,13 @@ pub fn save_setting_item(path: Option<&Path>, section: &str, key: &str, value: t
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    std::fs::write(&path, doc.to_string())?;
-    Ok(path)
+    std::fs::write(path, doc.to_string())?;
+    Ok(())
 }
 
 /// Removes one setting of a section from the config file, keeping everything else as written.
 pub fn remove_setting(path: Option<&Path>, section: &str, key: &str) -> Result<PathBuf> {
+    crate::managed::may_change(section, key)?;
     let path = path.map(Path::to_path_buf).unwrap_or_else(config_path);
     let text = std::fs::read_to_string(&path).unwrap_or_default();
     let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| format!("parsing {}", path.display()))?;

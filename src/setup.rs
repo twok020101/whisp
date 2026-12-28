@@ -389,10 +389,14 @@ fn expand(folder: &str) -> PathBuf {
 
 /// `whisp sync [folder] [--people | --no-people] [--off]`.
 pub fn sync_command(cfg: &Config, config_file: Option<&Path>, folder: Option<PathBuf>, people: Option<bool>, off: bool) -> Result<()> {
+    crate::managed::may_change("sync", "folder")?;
     if off {
         config::save_setting(config_file, "sync", "folder", "")?;
         println!("Sync is off. The folder keeps its files; delete them there if you want them gone.");
         return Ok(());
+    }
+    if people.is_some_and(|p| p != cfg.sync.people) {
+        crate::managed::may_change("sync", "people")?;
     }
     let people = people.unwrap_or(cfg.sync.people);
     let folder = match folder {
@@ -402,7 +406,9 @@ pub fn sync_command(cfg: &Config, config_file: Option<&Path>, folder: Option<Pat
     };
     let changed = sync_in(&Places::here(config_file), &folder, people, now())?;
     config::save_setting(config_file, "sync", "folder", &folder.to_string_lossy())?;
-    config::save_setting_item(config_file, "sync", "people", toml_edit::value(people))?;
+    if people != cfg.sync.people {
+        config::save_setting_item(config_file, "sync", "people", toml_edit::value(people))?;
+    }
     println!("synced with {}: {changed}", folder.display());
     if !people {
         println!("Voices and people stay on this Mac (add --people to carry them; the folder then holds voiceprints).");
@@ -615,6 +621,8 @@ mod tests {
             "agent.enabled", "agent.brain", "agent.model", "agent.claude_code_model", "agent.claude_code_user_settings", "agent.confirm", "agent.screenshots", // what the agent may do
             "agent.wake_mic", "update.auto", "update.check_hours", "sync.folder", "sync.people",
             "usage.share", // a yes is given on each Mac
+            "meeting.remember_voices", "keep.meetings_days", "keep.agent_days", // another Mac must not start deleting
+            "logs.words", // another Mac must not start writing down what is said there
         ];
         let v = serde_json::to_value(Config::default()).unwrap();
         for (section, keys) in v.as_object().unwrap() {

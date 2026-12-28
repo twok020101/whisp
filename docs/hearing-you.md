@@ -333,13 +333,14 @@ tell, stops, replaces or confirms anything by itself. One in ten makes it pause 
 
 ## If it mishears
 
-    whisp logs --bundle --recordings
+    whisp logs --bundle
 
-makes a zip on the Desktop with the last three days of logs, your settings and the last ten
-requests to the agent as audio, exactly as the microphone heard them, colleagues included. It
-holds what you dictated and asked: look it over, then attach it to a bug report. The log has a
-line per request, such as `agent heard (2.4 s of it, Them, 640 ms): …`, and `agent: read at a
-pause: "…"` for each reading. `whisp agent wake-test` listens for 25 seconds and prints, for each
+makes a zip on the Desktop with the last three days of logs and your settings. The log has a line
+per request, such as `agent heard (2.4 s of it, Them, 640 ms): [5 words]`, and `agent: read at a
+pause: "[4 words]"` for each reading: how it went, not what was said, so it can go into a bug
+report. To see the words yourself, set `[logs] words = true` and restart whisp. It then also keeps
+the last ten requests as audio, exactly as the microphone heard them, colleagues included, and
+`--recordings` adds those to the zip: listen to them before you send it. `whisp agent wake-test` listens for 25 seconds and prints, for each
 call, when it finished and how much of the sound it took for yours.
 
 ## If you go on after a pause

@@ -67,7 +67,7 @@ impl Session {
             return;
         }
         let id = self.next_id();
-        log::info!("agent: begins on \"{text}\" while you speak");
+        log::info!("agent: begins on \"{}\" while you speak", crate::logfile::private(&text));
         self.current.store(id, Ordering::SeqCst);
         self.core.tools.meanwhile.begin_early(id, text);
         let work = self.worker(id);

@@ -109,7 +109,8 @@ fn state_event(name: &str, state: &overlay::State) -> Value {
     v
 }
 
-/// Log lines go to the app (and stderr, which the app keeps in its log file).
+/// Log lines go to the app. Warnings also go to stderr, which the app keeps in a file beside what
+/// a crash leaves there; the day's log has the rest.
 pub struct Logger {
     pub level: log::LevelFilter,
 }
@@ -126,9 +127,10 @@ impl log::Log for Logger {
                 log::Level::Warn => "WARN ",
                 _ => "",
             };
-            let line = format!("{t} {lvl}{}", r.args());
-            eprintln!("{line}");
-            status::push_log(line);
+            if r.level() <= log::Level::Warn {
+                crate::logfile::with_words(crate::logfile::keeps_words(), || eprintln!("{t} {lvl}{}", r.args()));
+            }
+            status::push_log(format!("{t} {lvl}{}", r.args()));
             LOG_SEQ.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -154,6 +156,7 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             crate::voice::Progress::Failed(e) => json!({"event": "voice_progress", "error": e}),
         })
     });
+    crate::signer::remember_ours();
     let start: Arc<dyn Fn() -> Result<Engine> + Send + Sync> = Arc::new(start);
     if config::live().is_some_and(|c| c.models.whisper_path().exists()) {
         bring_up(&start);
@@ -164,6 +167,11 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             let Ok(stream) = stream else { continue };
             let Ok(out) = stream.try_clone() else { continue };
             let client = Arc::new(Client { out: Mutex::new(out), alive: AtomicBool::new(true) });
+            if !crate::peer::may_command(&stream) {
+                log::warn!("another program tried to give whisp orders and was turned away");
+                client.send(&json!({"event": "refused"}));
+                continue;
+            }
             client.send(&json!({
                 "event": "hello",
                 "version": env!("CARGO_PKG_VERSION"),
@@ -308,6 +316,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         }
         "agent" => {
             let on = req.get("on").and_then(Value::as_bool).ok_or_else(|| anyhow!("\"on\" missing"))?;
+            crate::managed::may_change("agent", "enabled")?;
             let e = engine()?;
             let problem = if on {
                 let c = config::update_live(&cfg(), |c| c.agent.enabled = true);
@@ -539,7 +548,7 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
         // Gives one of a meeting's voices its name, there and for the next calls.
         "meeting_name_speaker" => {
             let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
-            let kept = crate::voices::name_speaker(&m.path, str_arg(req, "from")?, str_arg(req, "to")?)?;
+            let kept = crate::voices::name_speaker(&m.path, str_arg(req, "from")?, str_arg(req, "to")?, cfg().meeting.remember_voices)?;
             meetings_changed();
             json!({"voice_kept": kept})
         }
@@ -557,7 +566,12 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             std::thread::spawn(permissions::ask_on_start);
             json!(true)
         }
-        "config" => serde_json::to_value(&*cfg())?,
+        // With the names of the settings that are the company's, shown as locked.
+        "config" => {
+            let mut v = serde_json::to_value(&*cfg())?;
+            v["managed"] = json!(crate::managed::now().names());
+            v
+        }
         "set" => {
             let section = str_arg(req, "section")?;
             let key = str_arg(req, "key")?;
