@@ -1,5 +1,5 @@
-# whisp's two changes to whisper.cpp 1.8.3, made to cargo's copy of it just before it is compiled
-# (.cargo/config.toml says how this file gets to run). Both serve the short window in src/stt.rs:
+# whisp's changes to whisper.cpp 1.8.3, made to cargo's copy of it just before it is compiled
+# (.cargo/config.toml says how this file gets to run). These two serve the short window in src/stt.rs:
 #
 # 1. A short audio_ctx squeezes the encoder's position table to fit, instead of cutting it off.
 #    A model trained on short windows was trained that way; cut off, it repeats itself.
@@ -8,6 +8,13 @@
 #
 # whisp calls whisp_set_lang_audio_ctx, so a build that skipped this file does not link. After
 # changing this file, or moving to another whisper.cpp: cargo clean -p whisper-rs-sys
+
+# On Windows the build that cargo starts leaves out the compiler's optimizing flags, and speech
+# would take several times as long.
+if(CMAKE_HOST_WIN32)
+    set(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE} /O2 /Ob2 /DNDEBUG")
+    set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} /O2 /Ob2 /DNDEBUG")
+endif()
 
 set(whisp_source "${CMAKE_SOURCE_DIR}/src/whisper.cpp")
 if(NOT EXISTS "${whisp_source}")

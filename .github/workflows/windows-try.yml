@@ -16,5 +16,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
+          prefix-key: static-crt
       - run: cargo test --locked --no-run
+      - if: always()
+        shell: bash
+        run: |
+          for f in target/debug/build/whisper-rs-sys-*/output; do grep -o "CL.exe .*whisper.cpp\|cl.exe .*whisper.cpp" "$f" | head -3; grep -i "MSVC_RUNTIME\|warning D\|AVX" "$f" | head -20; done
       - run: cargo test --locked
