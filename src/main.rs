@@ -62,14 +62,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::stt::{Options, Transcriber};
 
 #[derive(Parser)]
-#[command(name = "whisp", version, about = "Local dictation and meeting notes for macOS")]
+#[command(name = "whisp", version, about = "Local dictation and meeting notes")]
 struct Cli {
     /// Config file (default ~/.config/whisp/config.toml).
     #[arg(long, global = true)]
@@ -609,6 +609,7 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Export { file, people } => setup::export(cli.config.as_deref(), &file, people),
         Command::Import { file, people } => setup::import(cli.config.as_deref(), &file, people),
+        Command::Ask { .. } | Command::Agent { .. } if !agent::AVAILABLE => bail!(agent::NOT_HERE),
         Command::Ask { text, say } => agent::ask(cfg.clone(), &text.join(" "), say, runtime()),
         Command::Agent { what } => agent::command(&cfg, cli.config.as_deref(), &what),
         Command::ProbeApps => {
@@ -801,7 +802,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     let shortcuts = Arc::new(shortcuts);
     // The agent can be switched on and off later from whisp's window.
     let agent = agent::Switch::new(stt.clone(), runtime(), shortcuts.clone());
-    if cfg.agent.enabled {
+    if cfg.agent.enabled && agent::AVAILABLE {
         match agent.start(cfg.clone()) {
             Ok(Some(problem)) => log::warn!("{problem}"),
             Ok(None) => {}
@@ -925,8 +926,13 @@ fn leave(code: i32) -> ! {
         // SAFETY: _exit only ends the process; output was flushed above.
         unsafe { _exit(code) }
     }
-    #[cfg(not(unix))]
-    std::process::exit(code)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: ends this process only, as `_exit` does; output was flushed above.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        std::process::exit(code)
+    }
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
@@ -1106,7 +1112,9 @@ fn doctor(cfg: &Config) -> Result<()> {
         Ok(l) => println!("  text model: {} (run `whisp test-llm` to check access)", l.describe()),
         Err(e) => println!("✗ text model: {e:#}"),
     }
-    if cfg.agent.enabled {
+    if !agent::AVAILABLE {
+        println!("  no agent here: {}", agent::NOT_HERE);
+    } else if cfg.agent.enabled {
         let brain = match cfg.agent.brain.as_str() {
             "bedrock" => "Bedrock".to_owned(),
             _ => match agent::claude_code::find_exe() {

@@ -1227,6 +1227,11 @@ pub struct Switch {
     handle: Mutex<Option<Handle>>,
 }
 
+/// What the agent does it does with the Mac's own tools (AppleScript, `open`, `say`), so far.
+pub const AVAILABLE: bool = cfg!(any(target_os = "macos", test));
+
+pub const NOT_HERE: &str = "the agent works on the Mac only, for now";
+
 impl Switch {
     pub fn new(stt: Arc<Transcriber>, rt: &'static Runtime, shortcuts: Arc<Shortcuts>) -> Arc<Self> {
         Arc::new(Self { stt, rt, shortcuts, handle: Mutex::new(None) })
@@ -1243,6 +1248,9 @@ impl Switch {
     /// Starts the agent with these settings, and its shortcut. A shortcut that cannot be used
     /// comes back as a problem; the agent runs anyway (the wake word and whisp's window reach it).
     pub fn start(&self, cfg: Arc<Config>) -> Result<Option<String>> {
+        if !AVAILABLE {
+            bail!(NOT_HERE);
+        }
         let mut handle = self.handle();
         if handle.is_some() {
             return Ok(None);

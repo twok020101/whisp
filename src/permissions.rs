@@ -33,8 +33,13 @@ pub fn host_app() -> &'static str {
     }
 }
 
-/// Every permission whisp uses, as macOS reports it now.
+/// Every permission whisp uses, as macOS reports it now. Windows has one switch that matters, the
+/// microphone's, and Linux none.
 pub fn current() -> Vec<Permission> {
+    if !cfg!(target_os = "macos") {
+        let microphone = |allowed| Permission { name: "Microphone", why: "dictation and meetings", pane: "", allowed: Some(allowed) };
+        return platform::mic_allowed().map(microphone).into_iter().collect();
+    }
     let mut list = vec![
         Permission { name: "Microphone", why: "dictation", pane: "Privacy_Microphone", allowed: platform::mic_allowed() },
         Permission {
@@ -102,6 +107,13 @@ pub fn missing_help() -> Option<String> {
     if missing.is_empty() {
         return None;
     }
+    if !cfg!(target_os = "macos") {
+        return Some(
+            "Windows keeps the microphone from desktop apps, so whisp hears nothing. Turn on \"Let desktop apps access your microphone\" \
+             under Settings → Privacy & security → Microphone"
+                .into(),
+        );
+    }
     let list = missing.iter().map(|p| format!("{} ({})", p.name, p.why)).collect::<Vec<_>>().join(", ");
     let audio = match (
         missing.iter().any(|p| p.name == "System Audio Recording"),
@@ -137,6 +149,7 @@ const REOPEN_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 36
 /// it. Runs on its own thread.
 pub fn ask_on_start() {
     if !cfg!(target_os = "macos") {
+        say_what_is_missing(false);
         return;
     }
     let first = !marker().exists();
@@ -185,11 +198,16 @@ pub fn ask_on_start() {
     while !missing().is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
     }
+    say_what_is_missing(first);
+}
+
+/// Says how to allow what was refused, and opens its Settings page once a day at most.
+fn say_what_is_missing(first: bool) {
     let refused: Vec<Permission> = current().into_iter().filter(|p| p.allowed == Some(false)).collect();
     match missing_help() {
         Some(help) => {
             log::warn!("{help}");
-            crate::status::push_alert("macOS permissions missing".to_owned(), help);
+            crate::status::push_alert(if cfg!(target_os = "macos") { "macOS permissions missing" } else { "The microphone is turned off" }.to_owned(), help);
         }
         None if first => log::info!("macOS permissions are all set"),
         None => {}

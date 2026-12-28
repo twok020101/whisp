@@ -60,7 +60,7 @@ fn opened(ready: &mpsc::Receiver<Result<SharedBuffer>>, within: std::time::Durat
         Ok(buffer) => buffer,
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("microphone thread ended")),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
-            "the microphone did not open in {} seconds. If macOS is asking something on the screen, answer it and try again",
+            "the microphone did not open in {} seconds. If a question is on the screen, answer it and try again",
             within.as_secs()
         )),
     }
@@ -208,7 +208,12 @@ fn named_input(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
 /// The name of the microphone `open_input` would open.
 pub fn input_name(wanted: Option<&str>) -> Option<String> {
     let host = cpal::default_host();
-    wanted.and_then(|w| named_input(&host, w)).or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
+    let named = wanted.and_then(|w| named_input(&host, w));
+    #[cfg(target_os = "linux")]
+    if let Some(name) = crate::platform::microphone_name().filter(|_| named.is_none()) {
+        return Some(name);
+    }
+    named.or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
 }
 
 /// Opens a microphone: the one named, or the system's default input when it is `None` or not

@@ -4,8 +4,6 @@
 //! A shortcut is either a right-hand modifier held on its own (`right_option`), or a key with
 //! modifiers (`ctrl+option+m`, `f5`). Key codes are macOS virtual key codes (ANSI layout).
 
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))] // the key listener using these is macOS-only
-
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, RwLock};
@@ -97,6 +95,14 @@ pub(crate) fn key_code(name: &str) -> Option<u16> {
     KEYS.iter().find(|(n, _)| *n == name).map(|(_, c)| *c)
 }
 
+/// Every key a shortcut can end in, in order.
+#[cfg(test)]
+pub(crate) fn key_codes() -> Vec<u16> {
+    let mut codes: Vec<u16> = KEYS.iter().map(|(_, c)| *c).collect();
+    codes.sort_unstable();
+    codes
+}
+
 fn key_name(code: u16) -> Option<&'static str> {
     KEYS.iter().find(|(_, c)| *c == code).map(|(n, _)| *n)
 }
@@ -159,44 +165,38 @@ impl Shortcut {
         matches!(self, Shortcut::Hold(_))
     }
 
-    /// `⌃⌥M`, `Right ⌥`, `F5`: a shortcut the way macOS writes it.
+    /// `⌃⌥M`, `Right ⌥`, `F5` on a Mac; `Ctrl+Alt+M`, `Right Ctrl` elsewhere: a shortcut the way
+    /// this system writes it.
     pub fn label(&self) -> String {
+        self.label_on(cfg!(target_os = "macos"))
+    }
+
+    fn label_on(&self, mac: bool) -> String {
+        let names: [(&str, &str); 4] = if mac {
+            [("control", "⌃"), ("option", "⌥"), ("shift", "⇧"), ("command", "⌘")]
+        } else {
+            [("control", "Ctrl"), ("option", "Alt"), ("shift", "Shift"), ("command", if cfg!(windows) { "Win" } else { "Super" })]
+        };
         match self {
-            Shortcut::Hold(m) => match m.name() {
-                "right_option" => "Right ⌥".into(),
-                "right_command" => "Right ⌘".into(),
-                "right_control" => "Right ⌃".into(),
-                "right_shift" => "Right ⇧".into(),
-                "fn" => "fn".into(),
-                other => other.into(),
-            },
-            Shortcut::Combo { .. } => {
-                let text = self.to_string();
+            Shortcut::Hold(Modifier::Fn) => "fn".into(),
+            Shortcut::Hold(m) => {
+                let own = m.name().trim_start_matches("right_");
+                format!("Right {}", names.iter().find(|(n, _)| *n == own).map_or(own, |(_, l)| l))
+            }
+            Shortcut::Combo { mods, key } => {
+                let bits = [mods::CONTROL, mods::OPTION, mods::SHIFT, mods::COMMAND];
                 let mut out = String::new();
-                let parts: Vec<&str> = text.split('+').collect();
-                for (i, p) in parts.iter().enumerate() {
-                    if i + 1 == parts.len() {
-                        let mut c = p.chars();
-                        match (c.next(), c.next()) {
-                            (Some(ch), None) => out.push(ch.to_ascii_uppercase()),
-                            _ => {
-                                let mut k = p.to_string();
-                                if let Some(first) = k.get_mut(0..1) {
-                                    first.make_ascii_uppercase();
-                                }
-                                out.push_str(&k);
-                            }
+                for (bit, (_, name)) in bits.iter().zip(names) {
+                    if mods & bit != 0 {
+                        out.push_str(name);
+                        if !mac {
+                            out.push('+');
                         }
-                    } else {
-                        out.push_str(match *p {
-                            "ctrl" => "⌃",
-                            "option" => "⌥",
-                            "shift" => "⇧",
-                            "cmd" => "⌘",
-                            other => other,
-                        });
                     }
                 }
+                let mut key = key_name(*key).unwrap_or("?").chars();
+                out.extend(key.next().map(|c| c.to_ascii_uppercase()));
+                out.push_str(key.as_str());
                 out
             }
         }
@@ -205,7 +205,9 @@ impl Shortcut {
     /// How the user presses it, for the UI: "hold right option", "press ctrl+option+m".
     pub fn describe(&self) -> String {
         match self {
-            Shortcut::Hold(m) => format!("right-hand {}", m.name().trim_start_matches("right_").replace('_', " ")),
+            Shortcut::Hold(Modifier::Fn) => "fn".into(),
+            Shortcut::Hold(m) if cfg!(target_os = "macos") => format!("right-hand {}", m.name().trim_start_matches("right_")),
+            Shortcut::Hold(_) => self.label().replace("Right ", "right-hand "),
             Shortcut::Combo { .. } => self.to_string(),
         }
     }
@@ -272,8 +274,19 @@ pub struct Shortcuts {
     keyboard_blocked: AtomicBool,
 }
 
-/// What to do when macOS gives whisp no key presses.
+/// What to do when whisp is given no key presses.
 pub fn keyboard_blocked_help() -> String {
+    if cfg!(target_os = "linux") {
+        return "whisp can't see the keyboard here (on Wayland no program can), so its shortcuts do nothing. In your desktop's \
+                keyboard settings, give the command `whisp dictate` a shortcut: once starts dictating, again finishes. \
+                `whisp record` does the same for a meeting"
+            .into();
+    }
+    if cfg!(windows) {
+        return "whisp can't see the keyboard, so shortcuts do nothing. Another program, often a security tool, keeps it from that; \
+                `whisp dictate` and `whisp record` still work"
+            .into();
+    }
     let app = crate::permissions::host_app();
     format!(
         "whisp can't see the keyboard, so shortcuts do nothing. Turn on {app} under System Settings → \
@@ -384,6 +397,14 @@ mod tests {
         assert_eq!(Shortcut::parse("option+cmd+1").unwrap().to_string(), "option+cmd+1");
         assert_eq!(Shortcut::parse("Cmd + Ctrl + M").unwrap().to_string(), "ctrl+cmd+m");
         assert_eq!(Shortcut::parse("right_alt").unwrap(), Shortcut::Hold(Modifier::RightOption));
+    }
+
+    #[test]
+    fn each_system_has_its_own_way_to_write_a_shortcut() {
+        for (text, mac, pc) in [("ctrl+option+m", "⌃⌥M", "Ctrl+Alt+M"), ("right_control", "Right ⌃", "Right Ctrl"), ("shift+f5", "⇧F5", "Shift+F5"), ("ctrl+space", "⌃Space", "Ctrl+Space"), ("fn", "fn", "fn")] {
+            let s = Shortcut::parse(text).unwrap();
+            assert_eq!((s.label_on(true).as_str(), s.label_on(false).as_str()), (mac, pc));
+        }
     }
 
     #[test]

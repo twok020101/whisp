@@ -101,9 +101,14 @@ struct Tracks {
 /// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
 /// Without a calling app (a meeting in the room), only the microphone is recorded.
 /// What to do when whisp gets no sound from the call.
-const NO_CALL_SOUND: &str = "whisp hears no sound from the call, so everyone the microphone picks up is \
+const NO_CALL_SOUND: &str = if cfg!(target_os = "macos") {
+    "whisp hears no sound from the call, so everyone the microphone picks up is \
     labelled as you. Allow your terminal app under System Settings → Privacy & Security → Screen & \
-    System Audio Recording, in \"System Audio Recording Only\", quit the terminal (⌘Q) and start whisp again.";
+    System Audio Recording, in \"System Audio Recording Only\", quit the terminal (⌘Q) and start whisp again."
+} else {
+    "whisp hears no sound from the call, so everyone the microphone picks up is labelled as you. Check that \
+    the call is not muted and plays on this computer."
+};
 
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
@@ -120,9 +125,14 @@ fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
 }
 
 /// What to do when a room meeting can't hear what the laptop plays.
-const ROOM_ONLY: &str = "whisp hears the people in the room, but not a call or anything else this Mac \
+const ROOM_ONLY: &str = if cfg!(target_os = "macos") {
+    "whisp hears the people in the room, but not a call or anything else this Mac \
     plays. Allow whisp (or your terminal app) under System Settings → Privacy & Security → Screen & \
-    System Audio Recording, in \"System Audio Recording Only\", then start the recording again.";
+    System Audio Recording, in \"System Audio Recording Only\", then start the recording again."
+} else {
+    "whisp hears the people in the room, but not a call or anything else this computer plays. Check that a \
+    speaker or headphones are connected, then start the recording again."
+};
 
 /// What the Mac plays during a room meeting, whether or not whisp sees a call: people may be on
 /// one in an app it doesn't know, or join later.
@@ -134,7 +144,7 @@ fn open_room_tap() -> Option<AppAudioTap> {
         AppAudioTap::start_all()
     };
     tap.map_err(|e| {
-        log::warn!("recording the room only; the Mac's sound is unavailable: {e:#}");
+        log::warn!("recording the room only; the computer's sound is unavailable: {e:#}");
         status::push_alert("Only the room is being recorded".to_owned(), ROOM_ONLY.to_owned());
     })
     .ok()
@@ -144,7 +154,7 @@ fn open_room_mic() -> Result<MicRecorder> {
     let default = crate::audio::input_name(None);
     let wanted = room::microphone(default.as_deref());
     if wanted.is_some() {
-        log::info!("using the Mac's microphone for the room: {} hears only you", default.unwrap_or_default());
+        log::info!("using the computer's own microphone for the room: {} hears only you", default.unwrap_or_default());
     }
     MicRecorder::start_named(wanted)
 }
@@ -185,7 +195,7 @@ fn record(
     let mut live = recover::create_live(&live_path)?;
     log::info!("● recording \"{title}\" (live transcript: {})", live_path.display());
     if room_from_ms.is_some() {
-        log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the Mac plays" } else { "" });
+        log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the computer plays" } else { "" });
     } else if tracks.app.is_none() {
         log::info!("microphone only: every line will be labelled {}", cfg.meeting.my_name);
     }

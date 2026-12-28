@@ -141,6 +141,26 @@ pub fn quiet(program: &str) -> Command {
     c
 }
 
+/// A text of the UI, which is written for the Mac, as this system would say it.
+pub fn here(text: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(target_os = "macos") {
+        return text.into();
+    }
+    elsewhere(text)
+}
+
+fn elsewhere(text: &str) -> std::borrow::Cow<'_, str> {
+    const WORDS: [(&str, &str); 6] = [
+        ("this Mac", "this computer"),
+        ("the Mac", "the computer"),
+        ("a Mac", "a computer"),
+        ("for macOS", "for your computer"),
+        ("macOS", "the system"),
+        ("Finder", "the file manager"),
+    ];
+    WORDS.iter().filter(|(mac, _)| text.contains(mac)).fold(text.into(), |t, (mac, here)| t.replace(mac, here).into())
+}
+
 /// Opens a file or folder in the app the user has for it.
 pub fn open(path: &Path) {
     start(if cfg!(target_os = "macos") {

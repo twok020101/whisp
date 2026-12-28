@@ -71,6 +71,10 @@ impl App {
         if self.agent_starting {
             return;
         }
+        if !crate::agent::AVAILABLE {
+            self.notify_tone(format!("Not here yet: {}", crate::agent::NOT_HERE), Tone::Info);
+            return;
+        }
         let on = !self.agent_on();
         let saved = crate::config::save_setting_item(self.cfg_path.as_deref(), "agent", "enabled", toml_edit::value(on));
         self.cfg = crate::config::update_live(&self.cfg, |c| c.agent.enabled = on);
@@ -237,7 +241,11 @@ impl App {
             .or_else(|| Shortcut::parse(&self.cfg.agent.hotkey).ok())
             .map(|s| key_label(&s));
         let mut how = Vec::new();
-        if on {
+        if !crate::agent::AVAILABLE {
+            how.push(label("Not here yet: "));
+            how.push(label(crate::agent::NOT_HERE));
+            how.push(label("."));
+        } else if on {
             how.push(keycap("space"));
             how.push(label(" talk to it here   "));
             if let Some(k) = &key {

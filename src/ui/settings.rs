@@ -2,6 +2,8 @@
 //! value, and changes with Enter. Changes apply at once where whisp can, and are saved in the
 //! config file, keeping the rest of the file as written.
 
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::text::Span;
 
@@ -9,6 +11,7 @@ use super::{move_sel, short_model, App, Input, Msg, Tone};
 use crate::config::Config;
 use crate::diarize::Diarizer;
 use crate::llm::{ModelInfo, Role};
+use crate::os::here;
 use crate::samples::State;
 use crate::shortcut::{Action, Shortcut};
 use crate::status;
@@ -44,15 +47,15 @@ impl Section {
     }
 
     /// One line under the section's name.
-    pub fn blurb(self) -> &'static str {
-        match self {
+    pub fn blurb(self) -> Cow<'static, str> {
+        here(match self {
             Section::General => "Your shortcuts, and what happens to what you dictate.",
             Section::Models => "The organization's models that tidy dictation, write meeting notes and think for the agent. Text only: audio never leaves this Mac.",
             Section::You => "Your name, how it sounds, and the voices whisp has learned.",
             Section::Dictionary => "Names and terms Whisper should expect, and fixes for what it keeps getting wrong.",
             Section::Meetings => "Calls: recording, telling voices apart, language, and where the notes go.",
             Section::About => "This version, its files, and what stays on this Mac.",
-        }
+        })
     }
 }
 
@@ -128,7 +131,8 @@ pub(crate) struct Row {
 
 impl Row {
     fn new(label: impl Into<String>, value: Vec<Span<'static>>, help: impl Into<String>, act: Act) -> Self {
-        Self { group: None, label: label.into(), value, help: help.into(), act }
+        let (label, help) = (label.into(), help.into());
+        Self { group: None, label: here(&label).into_owned(), value, help: here(&help).into_owned(), act }
     }
 
     fn group(mut self, g: &'static str) -> Self {
@@ -475,7 +479,7 @@ impl App {
                         "Whisper, running on this Mac. whisp models pull downloads it.",
                         Act::Info,
                     )
-                    .group("On this Mac"),
+                    .group(if cfg!(target_os = "macos") { "On this Mac" } else { "On this computer" }),
                     Row::new(
                         "Model for Hindi",
                         match self.cfg.models.hindi_path() {
@@ -844,7 +848,7 @@ impl App {
     /// Uses a new shortcut at once and saves it in the config file.
     pub(super) fn set_shortcut(&mut self, action: Action, shortcut: Option<Shortcut>) {
         if action == Action::Meeting && shortcut.is_some_and(|s| s.is_hold()) {
-            self.notify_tone("A modifier on its own only works for dictation: add a key, like ⌃⌥M", Tone::Warn);
+            self.notify_tone("A modifier on its own only works for dictation: add a key, like ctrl+option+m", Tone::Warn);
             return;
         }
         if let Err(e) = self.shortcuts.set(action, shortcut) {
@@ -1080,7 +1084,7 @@ impl App {
     pub(super) fn model_kind(m: &ModelInfo) -> (&'static str, theme::C) {
         match m.kind {
             "profile" => ("profile", ACCENT2),
-            "local" => ("this Mac", ACCENT2),
+            "local" => (if cfg!(target_os = "macos") { "this Mac" } else { "local" }, ACCENT2),
             "openai" => ("server", DIM),
             "claude-code" => ("Claude Code", DIM),
             "custom" => ("typed in", WARN),
@@ -1103,11 +1107,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shortcuts_read_like_macos() {
-        assert_eq!(key_label(&Shortcut::parse("ctrl+option+m").unwrap()), "⌃⌥M");
-        assert_eq!(key_label(&Shortcut::parse("right_option").unwrap()), "Right ⌥");
-        assert_eq!(key_label(&Shortcut::parse("f5").unwrap()), "F5");
-        assert_eq!(key_label(&Shortcut::parse("cmd+shift+space").unwrap()), "⇧⌘Space");
+    fn the_texts_name_the_system_they_are_read_on() {
+        let row = Row::new("Names on this Mac", vec![], "Enter opens the folder in Finder.", Act::Info);
+        let (label, help) = if cfg!(target_os = "macos") {
+            ("Names on this Mac", "Enter opens the folder in Finder.")
+        } else {
+            ("Names on this computer", "Enter opens the folder in the file manager.")
+        };
+        assert_eq!((row.label.as_str(), row.help.as_str()), (label, help));
     }
 
     #[test]

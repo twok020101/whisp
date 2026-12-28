@@ -302,7 +302,8 @@ pub struct Llm {
 impl Default for Dictation {
     fn default() -> Self {
         Self {
-            hotkey: "right_option".into(),
+            // Alt on its own opens the menus of many apps outside the Mac.
+            hotkey: if cfg!(target_os = "macos") { "right_option" } else { "right_control" }.into(),
             language: "en".into(),
             cleanup: true,
             words: Vec::new(),
@@ -611,7 +612,7 @@ mod tests {
     fn empty_file_gives_defaults() {
         let c: Config = toml::from_str("").unwrap();
         assert!(c.agent.screenshots);
-        assert_eq!(c.dictation.hotkey, "right_option");
+        assert_eq!(c.dictation.hotkey, if cfg!(target_os = "macos") { "right_option" } else { "right_control" });
         assert_eq!(c.llm.aws_profile, "claude-code");
     }
 
