@@ -19,6 +19,22 @@ use whisper_rs::{
 use crate::audio::WHISPER_RATE;
 use crate::focus::Joined;
 
+/// The downloads for Linux and Windows are made for processors with these (Intel since 2013, AMD
+/// since 2015). On an older one whisper.cpp would end whisp on the spot, without a word.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+fn processor_will_do() -> Result<()> {
+    use std::is_x86_feature_detected as has;
+    if has!("avx2") && has!("fma") && has!("f16c") && has!("bmi2") {
+        return Ok(());
+    }
+    bail!("this computer's processor is too old to turn speech into text: whisp needs one with AVX2 (Intel since 2013, AMD since 2015)")
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_os = "macos"))))]
+fn processor_will_do() -> Result<()> {
+    Ok(())
+}
+
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -205,6 +221,7 @@ impl Transcriber {
                     model.display()
                 );
             }
+            processor_will_do()?;
             let started = Instant::now();
             let path = model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
             let mut params = WhisperContextParameters::default();

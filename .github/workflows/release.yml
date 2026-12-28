@@ -2,12 +2,14 @@ name: CI and release
 
 # One workflow, so every commit is built and tested once.
 #  - Push to main: Linux tests + clippy only.
-#  - Pull request or manual run: also an Apple Silicon test + build.
+#  - Pull request or manual run: also an Apple Silicon test + build, a Windows test + build, and
+#    the Linux build that is downloaded.
 #  - Release: Actions → "CI and release" → Run workflow on main with a version (0.3.0) or
 #    patch/minor/major. It bumps Cargo.toml, commits and tags vX.Y.Z on main, then does the
 #    same as a pushed tag.
 #  - Push a tag like v0.1.0 (must match Cargo.toml): the same, plus an Intel build, then
-#    a GitHub release and the npm packages (whisp-cli, whisp-cli-darwin-arm64/-x64).
+#    a GitHub release and the npm packages (whisp-cli, whisp-cli-darwin-arm64/-x64,
+#    whisp-cli-linux-x64, whisp-cli-win32-x64).
 #    Installed copies of whisp pick the new version up by themselves (see src/update.rs).
 # npm trusts this file by name (release.yml), so don't rename it.
 on:
@@ -187,15 +189,84 @@ jobs:
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"
-          npm/make-platform-package.sh "$v" "${{ matrix.arch }}" target/release/whisp "dist/npm-${{ matrix.arch }}" target/app/Whisp.app
+          npm/make-platform-package.sh "$v" "darwin-${{ matrix.arch }}" target/release/whisp "dist/npm-darwin-${{ matrix.arch }}" target/app/Whisp.app
           tar -czf "dist/whisp-$v-darwin-${{ matrix.arch }}.tar.gz" -C target/release whisp
       - uses: actions/upload-artifact@v7
         with:
           name: whisp-${{ matrix.arch }}
           path: dist/
 
+  windows:
+    needs: prepare
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      # Without this whisper.cpp is made for the very processor of the runner. This way it needs
+      # AVX2, which src/stt.rs checks before it loads a model.
+      GGML_NATIVE: "OFF"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo build --release --locked
+      - name: Package
+        run: |
+          v="${VERSION:-0.0.0-dev}"
+          npm/make-platform-package.sh "$v" win32-x64 target/release/whisp.exe dist/npm-win32-x64
+          # Windows' own tar writes the zip. Git's, which comes first here, can't.
+          "$SYSTEMROOT/System32/tar.exe" -a -cf "dist/whisp-$v-windows-x64.zip" -C target/release whisp.exe
+      - name: Installs through npm and starts
+        run: npm/try-install.sh dist/npm-win32-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisp-windows
+          path: dist/
+
+  # The tests run in `linux`. This is the build people download, made on Ubuntu 22.04 so that it
+  # starts there and on anything newer.
+  linux-build:
+    needs: prepare
+    if: github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GGML_NATIVE: "OFF"   # as in `windows`
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Package
+        run: |
+          v="${VERSION:-0.0.0-dev}"
+          npm/make-platform-package.sh "$v" linux-x64 target/release/whisp dist/npm-linux-x64
+          tar -czf "dist/whisp-$v-linux-x64.tar.gz" -C target/release whisp
+      - name: Installs through npm and starts
+        run: npm/try-install.sh dist/npm-linux-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisp-linux
+          path: dist/
+
   publish:
-    needs: [prepare, linux, macos]
+    needs: [prepare, linux, macos, windows, linux-build]
     if: needs.prepare.outputs.version
     runs-on: ubuntu-latest
     environment: release
@@ -216,7 +287,7 @@ jobs:
       - name: Restore the executable bit
         # Artifacts don't keep file modes, so the binaries arrive as 644. npm then packs them
         # that way, and the launcher's spawn fails with EACCES (whisp-cli 0.3.1).
-        run: chmod 755 dist/npm-*/bin/whisp
+        run: chmod 755 dist/npm-*/bin/*
       - uses: actions/setup-node@v7
         with:
           node-version: 24
@@ -226,7 +297,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
-          gh release upload "$TAG" dist/*.tar.gz dist/*.metallib.bz2 --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.metallib.bz2 --clobber
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |
@@ -240,14 +311,28 @@ jobs:
               npm publish --access public --provenance
             fi
           }
-          for arch in arm64 x64; do
-            test -x "dist/npm-$arch/bin/whisp" || { echo "::error::dist/npm-$arch/bin/whisp is not executable"; exit 1; }
-            test -s "dist/npm-$arch/app/Whisp.app.tar.gz" || { echo "::error::dist/npm-$arch has no Whisp.app"; exit 1; }
-            (cd "dist/npm-$arch" && publish)
+          args=(); systems=()
+          for platform in darwin-arm64 darwin-x64 linux-x64 win32-x64; do
+            dir="dist/npm-$platform"
+            system="${platform%-*}"
+            # npm trusts this workflow only with packages that exist, so the first version of a new
+            # one is published by hand (README, "Releasing"). Until then the release goes out
+            # without it.
+            code="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/whisp-cli-$platform")"
+            if [ "$system" != darwin ] && [ "$code" = 404 ]; then
+              echo "::warning::whisp-cli-$platform is not on npm yet: npm install won't work there with this release"
+              args+=("optionalDependencies.whisp-cli-$platform")
+              continue
+            fi
+            ls "$dir"/bin/whisp* >/dev/null
+            [ -z "$(find "$dir/bin" -type f ! -perm -u+x)" ] || { echo "::error::$dir/bin holds a program that is not executable"; exit 1; }
+            [ "$system" != darwin ] || test -s "$dir/app/Whisp.app.tar.gz" || { echo "::error::$dir has no Whisp.app"; exit 1; }
+            (cd "$dir" && publish)
+            [[ " ${systems[*]} " == *" \"$system\" "* ]] || systems+=("\"$system\"")
           done
           cd npm/whisp-cli
           cp ../../README.md ../../LICENSE .
-          npm pkg set version="$v" \
-            "optionalDependencies.whisp-cli-darwin-arm64=$v" \
-            "optionalDependencies.whisp-cli-darwin-x64=$v"
+          [ ${#args[@]} = 0 ] || npm pkg delete "${args[@]}"
+          npm pkg set --json os="[$(IFS=,; echo "${systems[*]}")]"
+          npm pkg set version="$v" $(node -p "Object.keys(require('./package.json').optionalDependencies).map((n) => 'optionalDependencies.' + n + '=$v').join(' ')")
           publish
