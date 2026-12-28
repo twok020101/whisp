@@ -15,11 +15,15 @@
 //! small wake word model, if that is on).
 
 pub mod activity;
+mod addresses;
 mod after;
+mod applescript;
 pub mod appmap;
 pub mod brain;
 pub mod called;
 pub mod claude_code;
+mod commandline;
+mod commands;
 pub mod docs;
 pub mod everyday;
 mod floor;
@@ -33,11 +37,13 @@ pub mod meanwhile;
 pub mod memory;
 pub mod overhear;
 pub mod owner;
+mod paths;
 mod pill;
 pub mod policy;
 pub mod projects;
 pub mod question;
 pub mod screen_names;
+pub mod seen;
 pub mod shell;
 pub mod speech;
 pub mod tasks;
@@ -1105,6 +1111,7 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
             }
         }
     };
+    core.tools.policy.seen.heard(text);
     activity::log().begin("typed", text);
     let mut ready = String::new();
     if core.cfg.agent.instant && instant::by_rule(text) {
@@ -2461,6 +2468,7 @@ impl Session {
         }
         // "No, make it Thursday": the task hears the rest too.
         if answer == Answer::No && text.split_whitespace().count() > 2 {
+            self.core.tools.policy.seen.heard(text);
             self.core.tools.meanwhile.add(text, true);
         }
         if answer != Answer::Unclear {
@@ -2517,6 +2525,7 @@ impl Session {
         }
         activity::log().add(activity::Kind::Step, &format!("Heard \"{text}\""), "handed to the task with its next step", false);
         if sure {
+            self.core.tools.policy.seen.heard(&text);
             // What it was saying is about the way it was going.
             self.speaker.stop();
         }
@@ -2832,6 +2841,7 @@ impl Session {
                 let system = core.fresh_system();
                 if let Ok(mut b) = core.brain.lock() {
                     b.reset(system);
+                    core.tools.policy.seen.forget();
                 }
                 log::info!("agent: idle, conversation forgotten");
             });
@@ -3025,6 +3035,10 @@ impl Worker {
         // A plain command ("open Chrome", "next tab", "play Tum Hi Ho") is done by rule, with no
         // wait for the model. Not in a meeting, not when it was said over an answer or may not be
         // for whisp, and not when it goes on with something: those need thought.
+        // Before the rules below: what they run is judged by it too.
+        if let Input::Heard(Request { text, doubt: None, .. }) = &input {
+            self.core.tools.policy.seen.heard(text);
+        }
         let mut begun = false;
         let mut ready = String::new();
         if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on, .. }) = &input {
@@ -3078,6 +3092,8 @@ impl Worker {
                 format!("{}{call}{over}{resumes}{goes_on}{ready}<heard>{text}</heard>", self.core.context())
             }
             Input::Note(note) => {
+                // What a task printed, or an answer from a project's files.
+                self.core.tools.policy.seen.read(&note.text);
                 activity::log().begin("background", &note.text);
                 let how = if note.answer { ANSWER_NOTE } else { STATUS_NOTE };
                 format!("{}<background>{}</background>\n{how}", self.core.context(), note.text)

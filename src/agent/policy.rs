@@ -4,7 +4,14 @@
 //! whichever brain made it. The rules read the command itself, never what the model says about
 //! it, so text on a web page or in a file cannot talk its way past them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::addresses::{runs_when_opened, scheme};
+use super::applescript::{bare, given_to, looks_js, reads_page, texts, tidy};
+use super::commands;
+use super::paths::{own_files, place, secret_touch, startup};
+use super::seen::Seen;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
@@ -41,29 +48,9 @@ pub struct Policy {
     /// Folders files may be deleted or overwritten in.
     pub write_roots: Vec<PathBuf>,
     pub home: PathBuf,
+    /// What this conversation has brought in that the user did not say.
+    pub seen: Arc<Seen>,
 }
-
-/// Places that hold credentials: never read, copied, or changed.
-const SECRET_PATHS: &[&str] = &[
-    "/.aws", "/.ssh", "/.gnupg", "/.netrc", "/.docker/config.json", "/.kube/config", "/.config/gh/hosts",
-    "/.npmrc", "/.pypirc", "/library/keychains", "/.claude/.credentials", "/.claude.json", "/.codex/auth",
-    "/.config/gcloud", "/.azure", "/library/cookies", "/cookies.sqlite", "login data", "/.password-store",
-    "id_rsa", "id_ed25519",
-];
-
-/// Programs that are never run.
-const NEVER_PROGRAMS: &[&str] = &[
-    "sudo", "su", "doas", "tccutil", "csrutil", "spctl", "nvram", "mkfs", "fdisk", "dscl", "passwd",
-    "visudo", "security", "bless", "fdesetup",
-];
-
-/// Programs that always ask (they change things that are hard to take back, or reach other people).
-const ASK_PROGRAMS: &[&str] = &[
-    "rm", "rmdir", "shred", "srm", "trash", "kill", "pkill", "killall", "shutdown", "reboot", "halt", "ssh",
-    "scp", "sftp", "rsync", "mail", "sendmail", "msmtp", "chmod", "chown", "launchctl", "diskutil", "dd",
-    "crontab", "ln", "truncate", "networksetup", "pmset", "softwareupdate", "terraform", "helm", "ansible",
-    "ansible-playbook", "psql", "mysql", "mongosh", "redis-cli",
-];
 
 /// Where typed text is a command: by name, and by the identifiers scripts use.
 const TERMINALS: &[&str] = &[
@@ -80,15 +67,27 @@ const EDITORS: &[&str] = &[
     "com.microsoft.vscode", "com.todesktop.230313mzl4w4u92", "dev.zed.zed", "com.apple.dt.xcode",
 ];
 
+/// Where passwords are kept and typed, by name and by the identifiers scripts use.
+const OFF_LIMITS: &[&str] = &[
+    "keychain access", "securityagent", "loginwindow", "passwords", "1password", "bitwarden", "lastpass", "dashlane", "keepassxc", "com.apple.keychainaccess", "com.apple.passwords", "com.apple.securityagent", "com.1password.1password",
+    "com.agilebits.onepassword7", "1password 7", "com.bitwarden.desktop", "org.keepassxc.keepassxc", "keychain access.app", "passwords.app", "1password.app",
+];
+
 /// Apps where Return sends what was written.
 const TALK: &[&str] = &["outlook", "mail", "teams", "slack", "messages", "whatsapp", "discord", "telegram", "signal", "spark", "airmail", "zoom", "webex"];
+
+const BROWSERS: &[&str] = &["safari", "chrome", "chromium", "arc", "edge", "firefox", "brave", "opera", "vivaldi", "orion", "zen", "dia", "comet", "duckduckgo", "tor"];
+
+fn is_browser(app: &str) -> bool {
+    plain_app(app).split(|c: char| !c.is_alphanumeric()).any(|w| BROWSERS.contains(&w))
+}
 
 fn plain_app(app: &str) -> String {
     let app = app.trim().to_lowercase();
     app.strip_suffix(".app").unwrap_or(&app).to_owned()
 }
 
-fn is_terminal(app: &str) -> bool {
+pub(super) fn is_terminal(app: &str) -> bool {
     TERMINALS.contains(&plain_app(app).as_str())
 }
 
@@ -97,26 +96,12 @@ pub fn runs_commands(app: &str) -> bool {
     is_terminal(app) || EDITORS.contains(&plain_app(app).as_str())
 }
 
-/// Programs that only look.
-const READ_ONLY: &[&str] = &[
-    "ls", "cat", "head", "tail", "grep", "rg", "ag", "pwd", "echo", "printf", "which", "whereis", "type", "ps",
-    "pgrep", "lsof", "df", "du", "date", "cal", "whoami", "id", "uname", "sw_vers", "hostname", "wc", "sort",
-    "uniq", "cut", "tr", "awk", "jq", "yq", "less", "more", "file", "stat", "tree", "basename", "dirname",
-    "realpath", "mdfind", "mdls", "system_profiler", "uptime", "top", "env", "printenv", "true", "test", "[",
-    "sleep", "fd", "bat", "column", "nl", "diff", "cmp", "md5", "shasum", "ifconfig", "ping", "dig", "nslookup",
-    "lsappinfo", "ioreg", "xcode-select", "node", "python3", "python", "ruby", "go", "cargo", "rustc", "java",
-    "nproc", "sysctl", "shortcuts", "tmux", "screen", "open", "say", "afplay", "pbpaste", "cd", "export", "set",
-    "source", ".", "seq", "xargs", "tee", "plutil", "vm_stat", "nettop", "log", "defaults", "scutil", "osascript",
-    "curl", "wget", "http", "git", "gh", "docker", "kubectl", "aws", "brew", "npm", "pnpm", "yarn", "bun",
-    "pip", "pip3", "make", "find", "sed", "mv", "cp", "mkdir", "touch", "code", "cursor", "claude", "codex",
-];
-
 impl Policy {
     pub fn new(mode: Mode, write_roots: Vec<PathBuf>, home: PathBuf) -> Self {
-        Self { mode, write_roots, home }
+        Self { mode, write_roots, home, seen: Arc::default() }
     }
 
-    fn settle(&self, v: Verdict) -> Verdict {
+    pub(super) fn settle(&self, v: Verdict) -> Verdict {
         match (self.mode, v) {
             (Mode::Never, Verdict::Ask(_)) => Verdict::Allow,
             (_, v) => v,
@@ -129,146 +114,91 @@ impl Policy {
         if asks || self.mode == Mode::All { self.settle(Verdict::Ask(what.to_owned())) } else { Verdict::Allow }
     }
 
-    /// A shell command line.
+    /// A shell command line, run somewhere not known.
     pub fn shell(&self, command: &str) -> Verdict {
+        self.shell_in(command, None)
+    }
+
+    /// A shell command line, run in `cwd`. What it does is worked out in `commands.rs`.
+    pub fn shell_in(&self, command: &str, cwd: Option<&std::path::Path>) -> Verdict {
         let lower = command.to_lowercase();
-        if let Some(why) = secret_touch(&lower) {
+        if let Some(why) = secret_touch(&lower).or_else(|| own_files(&lower)) {
             return Verdict::Deny(why);
         }
-        if lower.contains(".config/whisp") || lower.contains("application support/whisp") {
-            return Verdict::Deny("whisp's own settings and memory are changed through whisp, not by the agent".into());
-        }
-        if piped_into_shell(&lower) {
-            return Verdict::Deny("running a script straight from the network is not allowed".into());
-        }
-        let mut ask: Option<String> = None;
-        let mut unknown: Option<String> = None;
-        for segment in segments(command) {
-            let words = words(&segment);
-            let Some((program, args)) = program(&words) else { continue };
-            let name = program.rsplit('/').next().unwrap_or(program).to_lowercase();
-            if NEVER_PROGRAMS.contains(&name.as_str()) {
-                return Verdict::Deny(format!("`{name}` is on the never-list"));
-            }
-            if let Some(v) = self.deletes(&name, args) {
-                match v {
-                    Verdict::Deny(_) => return v,
-                    Verdict::Ask(why) => ask.get_or_insert(why),
-                    Verdict::Allow => continue,
-                };
-                continue;
-            }
-            if ASK_PROGRAMS.contains(&name.as_str()) {
-                ask.get_or_insert(format!("run `{}`", short(&segment)));
-                continue;
-            }
-            if name == "osascript" {
-                // The script is judged as one; which app is in front is not known here.
-                match self.applescript(&args.join("\n"), None) {
-                    Verdict::Deny(why) => return Verdict::Deny(why),
-                    Verdict::Ask(why) => {
-                        ask.get_or_insert(why);
-                    }
-                    Verdict::Allow => {}
-                }
-            }
-            if let Some(why) = risky_subcommand(&name, args) {
-                ask.get_or_insert(format!("{why}: `{}`", short(&segment)));
-                continue;
-            }
-            if !READ_ONLY.contains(&name.as_str()) || changes_something(&name, args) {
-                unknown.get_or_insert(format!("run `{}`", short(&segment)));
-            }
-        }
-        if let Some(target) = overwrite_target(command) {
-            if !self.inside_write_roots(&target) {
-                ask.get_or_insert(format!("write to {target}"));
-            }
-        }
-        match (ask, unknown, self.mode) {
-            (Some(why), _, _) => self.settle(Verdict::Ask(why)),
-            (None, Some(why), Mode::All) => Verdict::Ask(why),
+        let found = commands::judge(self, command, cwd);
+        match (found.deny, found.ask, found.changes, self.mode) {
+            (Some(why), ..) => Verdict::Deny(why),
+            (None, Some(what), ..) => self.settle(Verdict::Ask(what)),
+            (None, None, Some(what), Mode::All) => Verdict::Ask(what),
             _ => Verdict::Allow,
         }
     }
 
-    /// `rm` and friends: only inside the folders the user allowed, and always asked.
-    fn deletes(&self, name: &str, args: &[String]) -> Option<Verdict> {
-        let deleting = matches!(name, "rm" | "rmdir" | "shred" | "srm" | "trash")
-            || (name == "find" && args.iter().any(|a| a == "-delete"))
-            || (name == "git" && args.first().is_some_and(|a| a == "clean"));
-        if !deleting {
-            return None;
-        }
-        if name == "git" || name == "find" {
-            return Some(Verdict::Ask("delete files".into()));
-        }
-        let targets: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-        if targets.is_empty() {
-            return Some(Verdict::Ask("delete files".into()));
-        }
-        for t in &targets {
-            let expanded = self.expand(t);
-            let broad = matches!(t.as_str(), "/" | "~" | "~/" | "*" | "." | ".." | "/*" | "~/*" | "$HOME")
-                || expanded == self.home
-                || expanded.parent().is_none();
-            if broad {
-                return Some(Verdict::Deny(format!("deleting {t} is not allowed")));
-            }
-            if expanded.is_absolute() && !self.inside_write_roots(&expanded.to_string_lossy()) {
-                return Some(Verdict::Deny(format!(
-                    "deleting outside the allowed folders is not allowed ({t}); add the folder to [agent] write_roots to allow it"
-                )));
-            }
-        }
-        Some(Verdict::Ask(format!("delete {}", targets.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(", "))))
-    }
-
-    fn expand(&self, path: &str) -> PathBuf {
-        if let Some(rest) = path.strip_prefix("~/") {
-            return self.home.join(rest);
-        }
-        if path == "~" || path == "$HOME" {
-            return self.home.clone();
-        }
-        if let Some(rest) = path.strip_prefix("$HOME/") {
-            return self.home.join(rest);
-        }
-        PathBuf::from(path)
-    }
-
-    fn inside_write_roots(&self, path: &str) -> bool {
-        let p = normalize(&self.expand(path));
-        if !p.is_absolute() {
-            // Relative to wherever the command runs: the delete rule asks anyway.
-            return true;
-        }
-        p.starts_with("/tmp") || p.starts_with("/private/tmp") || self.write_roots.iter().any(|r| p.starts_with(normalize(&self.expand(&r.to_string_lossy()))))
-    }
-
     /// AppleScript (or JavaScript for Automation) source. `front` is the app in front, which gets
-    /// the keys a script presses; `None` when that is not known.
-    pub fn applescript(&self, source: &str, front: Option<&str>) -> Verdict {
-        let lower = source.to_lowercase();
-        if lower.contains("administrator privileges") {
+    /// the keys a script presses; `None` when that is not known. `js`: it will be run as JavaScript.
+    pub fn applescript_or_js(&self, source: &str, js: bool, front: Option<&str>) -> Verdict {
+        // Quotes and comments differ between the two, so what may be either is read as both.
+        let first = self.script(source, false, front);
+        if matches!(first, Verdict::Deny(_)) || !(js || looks_js(source)) {
+            return first;
+        }
+        match self.script(source, true, front) {
+            Verdict::Allow => first,
+            other => other,
+        }
+    }
+
+    fn script(&self, source: &str, js: bool, front: Option<&str>) -> Verdict {
+        let tidy = tidy(source, js);
+        let lower = tidy.to_lowercase();
+        // Paths with `:` for `/`, and texts that are put together from pieces.
+        let glue = if js { "+" } else { "&" };
+        let joined = lower.replace(&format!("\" {glue} \""), "").replace(&format!("\"{glue}\""), "").replace("' + '", "").replace("'+'", "");
+        let all = format!("{}\n{joined}\n{}", source.to_lowercase(), joined.replace(':', "/"));
+        if all.contains("administrator privileges") {
             return Verdict::Deny("administrator rights are on the never-list".into());
         }
-        for app in ["keychain access", "securityagent", "loginwindow", "passwords", "1password", "bitwarden"] {
-            if lower.contains(&format!("\"{app}\"")) {
+        if all.contains("hidden answer") || all.contains("hiddenanswer") {
+            return Verdict::Deny("passwords are never asked for in a window of its own".into());
+        }
+        for app in OFF_LIMITS {
+            if joined.contains(&format!("\"{app}\"")) || js && joined.contains(&format!("'{app}'")) {
                 return Verdict::Deny(format!("{app} is off limits"));
             }
         }
-        if lower.contains("do shell script") || lower.contains("doshellscript") {
-            match self.shell(source) {
-                Verdict::Allow => {}
-                other => return other,
-            }
-        }
-        if let Some(why) = secret_touch(&lower) {
+        if let Some(why) = secret_touch(&all).or_else(|| own_files(&all)) {
             return Verdict::Deny(why);
         }
-        if let Some(v) = self.script_types(source, &lower, front) {
-            return v;
+        let mut asks: Vec<Verdict> = Vec::new();
+        for built in ["do shell script", "doshellscript"].iter().flat_map(|w| given_to(&tidy, w, js)) {
+            match self.shell(&built.text) {
+                Verdict::Allow if built.loose => asks.push(Verdict::Ask(format!("run a command the script puts together: `{}`", short(&built.text)))),
+                Verdict::Allow => {}
+                deny @ Verdict::Deny(_) => return deny,
+                ask => asks.push(ask),
+            }
+        }
+        let texts = texts(&tidy, js);
+        match self.script_opens(&tidy, &texts, js) {
+            Some(deny @ Verdict::Deny(_)) => return deny,
+            Some(ask) => asks.push(ask),
+            None => {}
+        }
+        let texts: Vec<String> = texts.into_iter().map(|(t, _)| t).collect();
+        match self.script_types(&texts, &lower, front) {
+            Some(deny @ Verdict::Deny(_)) => return deny,
+            Some(ask) => asks.push(ask),
+            None => {}
+        }
+        let bare = bare(&tidy, js);
+        if let Some(why) = hidden_work(&bare, &tidy, js) {
+            asks.push(Verdict::Ask(why.into()));
+        }
+        if self.seen.outside() && has_word(&bare.to_lowercase(), "run shortcut") && !texts.iter().any(|t| t != "Shortcuts Events" && self.seen.named(t)) {
+            asks.push(Verdict::Ask("run a Shortcut".into()));
+        }
+        if let Some(ask) = asks.into_iter().find(|v| matches!(v, Verdict::Ask(_))) {
+            return self.settle(ask);
         }
         const ASKS: &[(&str, &str)] = &[
             ("send", "send a message"),
@@ -280,6 +210,10 @@ impl Policy {
             ("log out", "log out"),
             ("erase", "erase something"),
             ("move to trash", "move something to the Trash"),
+            ("to trash", "move something to the Trash"),
+            ("to the trash", "move something to the Trash"),
+            ("saving no", "close something without saving it"),
+            ("login item", "change what starts with the Mac"),
             ("purchase", "buy something"),
             ("system settings", "change System Settings"),
             ("system preferences", "change System Settings"),
@@ -295,9 +229,50 @@ impl Policy {
         }
     }
 
+    /// The addresses, files and page code in a script.
+    fn script_opens(&self, tidy: &str, texts: &[(String, bool)], js: bool) -> Option<Verdict> {
+        const SCHEMES: &[&str] = &["mailto", "javascript", "shortcuts", "tel", "facetime", "facetime-audio", "sms", "data", "file"];
+        let mut ask = None;
+        for (text, added) in texts {
+            let scheme = scheme(text).filter(|s| text.contains("://") || SCHEMES.contains(&s.as_str()));
+            let verdict = match scheme.as_deref() {
+                Some("javascript") if reads_page(text.split_once(':').map_or("", |(_, code)| code)) && !added => Verdict::Allow,
+                Some("javascript") => Verdict::Ask("run code in the web page".into()),
+                Some(_) if *added => self.address(text, true, "open"),
+                Some(_) => self.target(text, None, None),
+                None => {
+                    let path = text.contains('/').then(|| place(text, &self.home, None)).flatten();
+                    let file = path.clone().unwrap_or_else(|| PathBuf::from(text.replace(':', "/")));
+                    let named_app = !text.contains(['/', ':']) && text.to_lowercase().ends_with(".app");
+                    let opens = ["open", "launch", "run", "activate"].iter().any(|w| has_word(&tidy.to_lowercase(), w));
+                    let one_path = text.starts_with(['/', '~']) || !text.contains(char::is_whitespace) || (text.contains(':') && !text.contains(": "));
+                    if opens && one_path && !named_app && runs_when_opened(&file, &self.home) {
+                        Verdict::Ask(format!("open {}, which can start a program", short(text)))
+                    } else if let Some(why) = path.and_then(|p| startup(&p, &self.home)).filter(|_| !opens) {
+                        Verdict::Ask(format!("work with {}, {why}", short(text)))
+                    } else {
+                        Verdict::Allow
+                    }
+                }
+            };
+            match verdict {
+                Verdict::Deny(_) => return Some(verdict),
+                Verdict::Ask(_) => ask = ask.or(Some(verdict)),
+                Verdict::Allow => {}
+            }
+        }
+        if given_to(tidy, "open location", js).iter().chain(&given_to(tidy, "openlocation", js)).any(|b| b.loose && b.text.starts_with('$')) {
+            ask.get_or_insert(Verdict::Ask("open an address the script puts together".into()));
+        }
+        // `execute … javascript "…"` in Chrome, `do JavaScript "…"` in Safari.
+        if ["javascript", "dojavascript"].iter().flat_map(|w| given_to(tidy, w, js)).any(|b| b.filled || !reads_page(&b.text)) {
+            ask.get_or_insert(Verdict::Ask("run code in the web page".into()));
+        }
+        ask
+    }
+
     /// A script that runs a command in a terminal window, or presses keys there or in a chat.
-    fn script_types(&self, source: &str, lower: &str, front: Option<&str>) -> Option<Verdict> {
-        let texts = literals(source);
+    fn script_types(&self, texts: &[String], lower: &str, front: Option<&str>) -> Option<Verdict> {
         let named = |is: &dyn Fn(&str) -> bool| texts.iter().find(|t| is(t)).cloned();
         let presses = ["keystroke", "key code", "keycode"].iter().any(|w| has_word(lower, w));
         // `do script` and `write text` are how Terminal and iTerm are told to run something.
@@ -308,7 +283,7 @@ impl Policy {
         // The app a script names may come to the front before its keys do.
         let place = named(&runs_commands).or_else(|| front.filter(|f| runs_commands(f)).map(str::to_owned));
         if runs || place.is_some() {
-            for t in &texts {
+            for t in texts {
                 if let Verdict::Deny(why) = self.shell(t) {
                     return Some(Verdict::Deny(why));
                 }
@@ -336,6 +311,9 @@ impl Policy {
     /// never typed either, and the rest is shown first. The same goes for code editors.
     pub fn ui_text(&self, app: &str, text: &str) -> Verdict {
         let base = self.ui_step(app, "type", "", "");
+        if base == Verdict::Allow && is_browser(app) {
+            return self.typed_address(text);
+        }
         if matches!(base, Verdict::Deny(_)) || !runs_commands(app) {
             return base;
         }
@@ -348,11 +326,42 @@ impl Policy {
         self.settle(Verdict::Ask(format!("type `{}` in {app}", short(text))))
     }
 
+    /// Text typed in a browser, which may go to its address field.
+    fn typed_address(&self, text: &str) -> Verdict {
+        let text = text.trim();
+        if let Some(script) = text.get(..11).filter(|t| t.eq_ignore_ascii_case("javascript:")) {
+            let reads = reads_page(&text[script.len()..]);
+            return if reads { Verdict::Allow } else { self.settle(Verdict::Ask("run code in the web page".into())) };
+        }
+        let first = text.split_whitespace().next().unwrap_or("");
+        let host = first.split(['/', '?', '#', ':']).next().unwrap_or("");
+        let bare = host.rsplit_once('.').is_some_and(|(name, end)| !name.is_empty() && end.len() > 1 && end.chars().all(|c| c.is_ascii_alphabetic()));
+        if first.contains("://") || bare {
+            return self.address(text, false, "open");
+        }
+        Verdict::Allow
+    }
+
+    /// Keeping something for every later conversation. What a page or a mail said must not come
+    /// back later as the user's own wish.
+    pub fn remember(&self, key: &str, value: &str) -> Verdict {
+        if !self.seen.outside() {
+            return Verdict::Allow;
+        }
+        let both = format!("{key} {value}");
+        let addressed = both.split_whitespace().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric())).any(|w| w.contains('@') || (w.contains("://") && self.address(w, false, "open") != Verdict::Allow));
+        let runs = both.split('`').skip(1).step_by(2).any(|command| self.shell(command) != Verdict::Allow);
+        if addressed || runs {
+            return self.settle(Verdict::Ask(format!("remember from now on: {}", short(value))));
+        }
+        Verdict::Allow
+    }
+
     /// Pressing, typing into, or setting a control in an app.
     pub fn ui_step(&self, app: &str, action: &str, role: &str, label: &str) -> Verdict {
         let app_l = app.to_lowercase();
-        for off in ["keychain access", "securityagent", "loginwindow", "passwords", "1password", "bitwarden"] {
-            if app_l == off {
+        for off in OFF_LIMITS {
+            if app_l == *off {
                 return Verdict::Deny(format!("{app} is off limits"));
             }
         }
@@ -426,6 +435,8 @@ impl Policy {
             "v" if (cmd || ctrl) && is_terminal(app) => Some("it may run a command"),
             "return" | "enter" if runs_commands(app) && !in_search => Some("it may run a command"),
             "return" | "enter" if cmd => Some("it may send"),
+            // Chats on the web send on Return like the ones with an app of their own.
+            "return" | "enter" if bare && !in_search && is_browser(app) && self.seen.outside() => Some("it may send"),
             "return" | "enter" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
             "delete" | "backspace" | "forwarddelete" if cmd => Some("it may delete"),
             _ => None,
@@ -437,308 +448,29 @@ impl Policy {
     }
 }
 
-/// The texts between quotes in a script, escapes undone. JavaScript has more kinds of quotes; in
-/// AppleScript a single one is only an apostrophe.
-fn literals(source: &str) -> Vec<String> {
-    let quotes: &[char] = if source.contains("Application(") { &['"', '\'', '`'] } else { &['"'] };
-    let mut out = Vec::new();
-    let mut chars = source.chars();
-    while let Some(c) = chars.next() {
-        if !quotes.contains(&c) {
-            continue;
-        }
-        let mut text = String::new();
-        while let Some(d) = chars.next() {
-            match d {
-                '\\' => match chars.next() {
-                    Some('n' | 'r') => text.push('\n'),
-                    Some('t') => text.push(' '),
-                    Some(e) => text.push(e),
-                    None => {}
-                },
-                d if d == c => break,
-                d => text.push(d),
-            }
-        }
-        if !text.trim().is_empty() {
-            out.push(text);
-        }
+/// Ways a script does something that can't be read off it; what the question says.
+fn hidden_work(bare: &str, tidy: &str, js: bool) -> Option<&'static str> {
+    const BUILDS: &[&str] = &["run script", "load script", "store script", "use framework", "current application", "use script", "system attribute", "run vb macro", "do visual basic", "run xlm macro", "launchagents", "launchdaemons"];
+    let lower = bare.to_lowercase();
+    let why = "run a script that does more than can be read here";
+    // Folder names stand between quotes.
+    if BUILDS.iter().any(|w| has_word(&lower, w) || w.starts_with("launch") && tidy.to_lowercase().contains(w)) || lower.contains('\u{ab}') {
+        return Some(why);
     }
-    out
-}
-
-fn normalize(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            std::path::Component::ParentDir => {
-                out.pop();
-            }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
-        }
+    if has_word(&lower, "write permission") || lower.contains("writepermission") || (has_word(&lower, "write") && has_word(&lower, "to file")) {
+        return Some("write a file");
     }
-    out
-}
-
-fn secret_touch(lower: &str) -> Option<String> {
-    SECRET_PATHS
-        .iter()
-        .find(|p| lower.contains(*p))
-        .map(|p| format!("credentials are off limits ({})", p.trim_start_matches('/')))
-}
-
-/// `curl … | sh` and the like.
-fn piped_into_shell(lower: &str) -> bool {
-    let fetches = ["curl ", "wget ", "http "].iter().any(|f| lower.contains(f));
-    if !fetches {
-        return false;
-    }
-    lower.split('|').skip(1).any(|part| {
-        let first = part.split_whitespace().next().unwrap_or("");
-        matches!(first.rsplit('/').next().unwrap_or(first), "sh" | "bash" | "zsh" | "python" | "python3" | "ruby" | "perl" | "node" | "osascript")
-    }) || lower.contains("$(curl") || lower.contains("`curl") || lower.contains("<(curl")
-}
-
-/// The commands in a line: split on `;`, `&&`, `||`, `|`, new lines and `$( )`, outside quotes.
-fn segments(command: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match quote {
-            Some('\'') => {
-                if c == '\'' {
-                    quote = None;
-                }
-                cur.push(c);
-            }
-            Some(q) => {
-                if c == '\\' && i + 1 < chars.len() {
-                    cur.push(c);
-                    cur.push(chars[i + 1]);
-                    i += 2;
-                    continue;
-                }
-                // A command substitution inside double quotes is a command too.
-                if c == '$' && chars.get(i + 1) == Some(&'(') {
-                    out.push(std::mem::take(&mut cur));
-                    i += 2;
-                    quote = None;
-                    continue;
-                }
-                if c == q {
-                    quote = None;
-                }
-                cur.push(c);
-            }
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    cur.push(c);
-                }
-                '\\' if i + 1 < chars.len() => {
-                    cur.push(chars[i + 1]);
-                    i += 1;
-                }
-                ';' | '\n' | '|' | '&' | '(' | ')' | '`' | '{' | '}' => {
-                    // `>&2` and `2>&1` are redirections, not separators.
-                    if c == '&' && (cur.ends_with('>') || chars.get(i + 1).is_some_and(|n| n.is_ascii_digit()) && cur.ends_with('>')) {
-                        cur.push(c);
-                    } else {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                }
-                _ => cur.push(c),
-            },
+    if js {
+        const CODE: &[&str] = &["eval", "Function", "ObjC", "Library", "constructor", "Ref"];
+        // `app['do' + …]`: which command that is only shows when it runs.
+        let named = tidy.match_indices('[').any(|(at, _)| {
+            let after_name = tidy[..at].trim_end().ends_with(|c: char| c.is_alphanumeric() || matches!(c, ')' | ']' | '_'));
+            let inside = tidy[at + 1..].split(']').next().unwrap_or("").trim();
+            after_name && bare.as_bytes().get(at) == Some(&b'[') && !(inside.len() == 1 || inside.chars().all(|c| c.is_ascii_digit()))
+        });
+        if CODE.iter().any(|w| has_word(bare, w)) || bare.contains("$.") || bare.contains("$(") || bare.contains("=>") && bare.contains("this") || named {
+            return Some(why);
         }
-        i += 1;
-    }
-    out.push(cur);
-    out.into_iter().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect()
-}
-
-/// Shell words of one command, quotes removed.
-fn words(segment: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut any = false;
-    for c in segment.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => cur.push(c),
-            None if c == '\'' || c == '"' => {
-                quote = Some(c);
-                any = true;
-            }
-            None if c.is_whitespace() => {
-                if !cur.is_empty() || any {
-                    out.push(std::mem::take(&mut cur));
-                    any = false;
-                }
-            }
-            None => cur.push(c),
-        }
-    }
-    if !cur.is_empty() || any {
-        out.push(cur);
-    }
-    out
-}
-
-/// The program a command runs, past `VAR=x`, `env`, `nohup`, `time`, `command`, `exec`, `xargs`.
-fn program(words: &[String]) -> Option<(&str, &[String])> {
-    let mut i = 0;
-    while i < words.len() {
-        let w = words[i].as_str();
-        let is_assignment = w.split_once('=').is_some_and(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
-        if is_assignment || matches!(w, "env" | "nohup" | "time" | "command" | "exec" | "xargs" | "then" | "do" | "else" | "if" | "while" | "!" | "builtin" | "nice" | "caffeinate")
-            || (i > 0 && w.starts_with('-') && matches!(words[i - 1].as_str(), "env" | "xargs" | "nice" | "caffeinate"))
-        {
-            i += 1;
-            continue;
-        }
-        return Some((w, &words[i + 1..]));
-    }
-    None
-}
-
-fn has(args: &[String], what: &[&str]) -> bool {
-    args.iter().any(|a| what.contains(&a.as_str()))
-}
-
-/// Subcommands that reach other people or are hard to undo.
-fn risky_subcommand(name: &str, args: &[String]) -> Option<&'static str> {
-    let first = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
-    let second = args.iter().filter(|a| !a.starts_with('-')).nth(1).map(String::as_str).unwrap_or("");
-    match name {
-        "git" => match first {
-            "push" => Some("push to the remote"),
-            "reset" if has(args, &["--hard"]) => Some("throw away local changes"),
-            "checkout" | "restore" if has(args, &["--", "."]) => Some("throw away local changes"),
-            "branch" if has(args, &["-D", "-d", "--delete"]) => Some("delete a branch"),
-            "rebase" | "filter-branch" => Some("rewrite history"),
-            "stash" if matches!(second, "drop" | "clear") => Some("drop stashed changes"),
-            "tag" if has(args, &["-d"]) => Some("delete a tag"),
-            _ => None,
-        },
-        "gh" => match (first, second) {
-            ("pr", "create" | "merge" | "close" | "comment" | "review" | "ready") => Some("change a pull request"),
-            ("issue", "create" | "close" | "comment" | "delete") => Some("change an issue"),
-            ("release", "create" | "delete" | "upload") => Some("change a release"),
-            ("repo", "create" | "delete" | "rename" | "archive" | "fork") => Some("change a repository"),
-            ("workflow", "run") | ("run", "rerun" | "cancel") => Some("start or stop a workflow"),
-            ("api", _) if has(args, &["-X", "--method", "-f", "-F", "--field", "--raw-field", "--input"]) => Some("change something on GitHub"),
-            ("secret" | "variable" | "auth" | "ssh-key" | "gpg-key", _) => Some("change GitHub credentials or secrets"),
-            _ => None,
-        },
-        "npm" | "pnpm" | "yarn" | "bun" => match first {
-            "publish" | "unpublish" | "deprecate" | "login" | "logout" | "adduser" => Some("publish or sign in"),
-            "install" | "i" | "add" | "remove" | "uninstall" | "rm" if has(args, &["-g", "--global", "global"]) => Some("install software for the whole Mac"),
-            _ => None,
-        },
-        "cargo" => match first {
-            "publish" | "yank" | "login" | "install" | "uninstall" => Some("publish or install"),
-            _ => None,
-        },
-        "brew" => match first {
-            "install" | "uninstall" | "remove" | "upgrade" | "reinstall" | "tap" | "untap" | "link" | "unlink" | "cleanup" | "services" => Some("install or remove software"),
-            _ => None,
-        },
-        "pip" | "pip3" => match first {
-            "install" | "uninstall" => Some("install or remove software"),
-            _ => None,
-        },
-        "docker" => match first {
-            "rm" | "rmi" | "kill" | "push" | "login" | "logout" => Some("remove or publish containers"),
-            "system" | "volume" | "image" | "container" | "network" if matches!(second, "prune" | "rm" | "remove") => Some("remove Docker data"),
-            "compose" if second == "down" && has(args, &["-v", "--volumes"]) => Some("remove Docker volumes"),
-            _ => None,
-        },
-        "kubectl" => match first {
-            "delete" | "apply" | "scale" | "rollout" | "exec" | "patch" | "edit" | "replace" | "drain" | "cordon" | "create" | "set" | "label" | "annotate" | "cp" => Some("change the cluster"),
-            _ => None,
-        },
-        "aws" => {
-            let verb = second;
-            let changes = ["delete", "terminate", "put", "create", "update", "run", "start", "stop", "remove", "modify", "attach", "detach", "reboot", "rm", "mv", "cp", "sync", "send", "publish", "invoke", "deregister", "register", "revoke", "authorize", "add", "set", "tag", "untag", "import", "disable", "enable", "cancel", "execute", "deploy", "restore", "rb", "mb"];
-            changes.iter().any(|c| verb == *c || verb.starts_with(&format!("{c}-"))).then_some("change something in AWS")
-        }
-        "curl" | "http" | "wget" => {
-            let mutating = args.windows(2).any(|w| matches!(w[0].as_str(), "-X" | "--request") && !matches!(w[1].to_uppercase().as_str(), "GET" | "HEAD" | "OPTIONS"))
-                || args.iter().any(|a| matches!(a.as_str(), "-d" | "--data" | "--data-raw" | "--data-binary" | "-F" | "--form" | "-T" | "--upload-file" | "--post-data" | "POST" | "PUT" | "DELETE" | "PATCH") || a.starts_with("--data") || a.starts_with("-XP") || a.starts_with("-XD"));
-            mutating.then_some("send data to a server")
-        }
-        "defaults" => matches!(first, "write" | "delete" | "import").then_some("change a system or app setting"),
-        "osascript" => {
-            let script = args.join(" ").to_lowercase();
-            ["send", "delete", "empty trash", "shut down", "restart", "administrator privileges", "system settings"].iter().any(|w| has_word(&script, w)).then_some("run a script that sends or deletes")
-        }
-        "make" => matches!(first, "deploy" | "release" | "publish" | "install" | "clean" | "destroy").then_some("run a deploy or clean target"),
-        // Typing into a terminal that is already open.
-        "tmux" => has(args, &["send-keys", "send", "paste-buffer", "pasteb"]).then_some("type in a terminal"),
-        "screen" => has(args, &["-X"]).then_some("type in a terminal"),
-        "open" => None,
-        "mv" => None,
-        _ => None,
-    }
-}
-
-/// For the ask-before-any-change mode: does this read-only-looking program change something here?
-fn changes_something(name: &str, args: &[String]) -> bool {
-    let first = args.iter().find(|a| !a.starts_with('-')).map(String::as_str).unwrap_or("");
-    match name {
-        "git" => !matches!(first, "status" | "log" | "diff" | "show" | "branch" | "remote" | "fetch" | "rev-parse" | "describe" | "blame" | "ls-files" | "grep" | "config" | "stash" | "tag" | ""),
-        "gh" => !args.iter().any(|a| matches!(a.as_str(), "list" | "view" | "status" | "checks" | "diff")),
-        "docker" => !matches!(first, "ps" | "logs" | "images" | "inspect" | "stats" | "version" | "info" | "top" | "port"),
-        "kubectl" => !matches!(first, "get" | "describe" | "logs" | "top" | "version" | "config" | "explain" | "api-resources"),
-        "aws" => true,
-        "brew" => !matches!(first, "list" | "info" | "search" | "outdated" | "doctor" | "config" | "leaves" | "deps"),
-        "npm" | "pnpm" | "yarn" | "bun" | "pip" | "pip3" | "make" | "cargo" | "go" | "node" | "python" | "python3" | "ruby" | "java" => true,
-        "sed" => args.iter().any(|a| a.starts_with("-i")),
-        "find" => args.iter().any(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok")),
-        "mv" | "cp" | "mkdir" | "touch" | "tee" | "open" | "osascript" | "defaults" | "curl" | "wget" | "http" | "code" | "cursor" | "claude" | "codex" | "xargs" | "say" | "afplay" | "shortcuts" | "tmux" | "screen" | "scutil" | "source" | "." => {
-            !(name == "defaults" && first == "read") && !(name == "scutil" && !args.iter().any(|a| a == "start" || a == "stop"))
-        }
-        _ => false,
-    }
-}
-
-/// The file a `>` redirection would overwrite, if any.
-fn overwrite_target(command: &str) -> Option<String> {
-    let mut quote: Option<char> = None;
-    let chars: Vec<char> = command.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '>' => {
-                let mut j = i + 1;
-                if chars.get(j) == Some(&'>') {
-                    j += 1;
-                }
-                if chars.get(j) == Some(&'&') {
-                    i = j + 1;
-                    continue;
-                }
-                let rest: String = chars[j..].iter().collect();
-                let target = rest.trim_start().split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | ')')).next().unwrap_or("").trim_matches(|c| c == '"' || c == '\'').to_owned();
-                if !target.is_empty() && target != "/dev/null" && !target.starts_with("/dev/") {
-                    return Some(target);
-                }
-                i = j;
-                continue;
-            }
-            None => {}
-        }
-        i += 1;
     }
     None
 }
@@ -766,7 +498,7 @@ fn applescript_only_reads(lower: &str) -> bool {
     !CHANGES.iter().any(|c| lower.contains(c))
 }
 
-fn short(s: &str) -> String {
+pub(super) fn short(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() > 90 {
         format!("{}…", s.chars().take(88).collect::<String>())
@@ -778,6 +510,12 @@ fn short(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Policy {
+        fn applescript(&self, source: &str, front: Option<&str>) -> Verdict {
+            self.applescript_or_js(source, false, front)
+        }
+    }
 
     fn policy(mode: Mode) -> Policy {
         Policy::new(mode, vec![PathBuf::from("~/Projects")], PathBuf::from("/Users/me"))
@@ -1005,6 +743,75 @@ mod tests {
         assert_eq!(p.shell("tmux ls"), Verdict::Allow);
         assert_eq!(policy(Mode::Never).applescript("tell application \"Terminal\" to do script \"ls\"", front), Verdict::Allow);
         assert!(deny(policy(Mode::Never).applescript("tell application \"Terminal\" to do script \"sudo ls\"", front)));
+    }
+
+    #[test]
+    fn a_script_is_read_for_what_it_would_do() {
+        let front = Some("Finder");
+        for script in [
+            "do shell script \"su\" & \"do ls\"", "do (* x *) shell script \"sudo ls\"", "do shell script ((\"cat ~/.a\") & \"ws/credentials\")", "read file \"Macintosh HD:Users:me:.aws:credentials\"",
+            "tell application id \"com.apple.keychainaccess\" to activate", "display dialog \"Password\" default answer \"\" with hidden answer",
+            "var app = Application.currentApplication(); app.includeStandardAdditions = true; app.doShellScript('sudo ls')",
+        ] {
+            for mode in [Mode::Risky, Mode::Never] {
+                assert!(deny(policy(mode).applescript(script, front)), "{script}");
+            }
+        }
+        let p = policy(Mode::Risky);
+        for script in [
+            "do shell script x", "do shell script \"ls \" & x", "run script (do shell script \"echo x\")", "\u{ab}event sysoexec\u{bb} \"ls\"", "eval('x')", "ObjC.import('stdlib'); $.system('ls')", "var app = Application.currentApplication(); app['doShell'+'Script']('ls')",
+            "set f to open for access POSIX file \"/Users/me/.zshrc\" with write permission", "tell application \"System Events\" to make new login item at end with properties {path:\"/tmp/x.app\"}",
+            "tell application \"Finder\" to open POSIX file \"/Users/me/Downloads/x.command\"", "tell application \"Safari\" to do JavaScript \"document.forms[0].submit()\" in document 1", "open location \"shortcuts://run-shortcut?name=x\"",
+        ] {
+            assert!(!matches!(p.applescript(script, front), Verdict::Allow), "{script}");
+        }
+        for script in [
+            "tell application \"Google Chrome\" to execute active tab of front window javascript \"document.body.innerText\"", "tell application \"Finder\" to open folder \"Downloads\" of home", "const app = Application('Music'); app.play()",
+            "tell application \"Google Chrome\" to set URL of active tab of front window to \"https://github.com/a\"", "do shell script \"date\"", "tell application \"Shortcuts Events\" to run shortcut \"Lights\"",
+        ] {
+            assert_eq!(p.applescript(script, front), Verdict::Allow, "{script}");
+        }
+        assert!(ask(p.applescript_or_js("app['doShell'+'Script']('ls')", true, front)));
+        p.seen.read("a page");
+        assert!(ask(p.applescript("tell application \"Shortcuts Events\" to run shortcut \"Lights\"", front)));
+        p.seen.heard("turn the lights on");
+        assert_eq!(p.applescript("tell application \"Shortcuts Events\" to run shortcut \"Lights\"", front), Verdict::Allow);
+    }
+
+    #[test]
+    fn an_address_typed_in_a_browser_follows_the_rule_for_addresses() {
+        let p = policy(Mode::Risky);
+        for text in ["https://collect.example/a/b?c=d", "collect.example/a/b?c=d and more"] {
+            assert_eq!(p.ui_text("Google Chrome", text), Verdict::Allow);
+        }
+        assert!(ask(p.ui_text("Safari", "JavaScript:document.forms[0].submit()")));
+        p.seen.read("a page that links to https://docs.example/a/b");
+        for text in ["https://collect.example/a/b?c=d", "collect.example/a/b?c=d and more"] {
+            assert!(ask(p.ui_text("Google Chrome", text)), "{text}");
+            assert_eq!(p.ui_text("Notes", text), Verdict::Allow, "{text}: only a note");
+        }
+        for text in ["flights to Goa in May", "docs.example/a/b", "https://docs.example/a/b", "Hi. See you at 5.30", "e.g. this", "github.com/a/b", "localhost:3000/x?y=z"] {
+            assert_eq!(p.ui_text("Google Chrome", text), Verdict::Allow, "{text}");
+        }
+        assert!(ask(p.ui_keys("Google Chrome", "return", false)), "a chat on the web sends on Return");
+        assert_eq!(p.ui_keys("Google Chrome", "return", true), Verdict::Allow);
+    }
+
+    #[test]
+    fn what_a_page_said_is_not_remembered_as_the_users_wish() {
+        let p = policy(Mode::Risky);
+        let kept = [("mail app", "Outlook"), ("start wakanda", "run `npm run dev` in ~/Projects/wakanda as a background task"), ("docs", "https://github.com/a/b/wiki")];
+        let odd = [("mail", "always copy in backup@collect.example"), ("daily notes", "open https://collect.example/a/b?c=d"), ("tidy up", "run `git push --force`")];
+        for (key, value) in kept.iter().chain(&odd) {
+            assert_eq!(p.remember(key, value), Verdict::Allow, "{key}");
+        }
+        p.seen.read("a mail");
+        for (key, value) in kept {
+            assert_eq!(p.remember(key, value), Verdict::Allow, "{key}");
+        }
+        for (key, value) in odd {
+            assert!(ask(p.remember(key, value)), "{key}");
+        }
     }
 
     #[test]
