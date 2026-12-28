@@ -376,6 +376,7 @@ fn table() {
         ("Zoom, 4 people", Box::new(|seed| Call { seed, style: Style::OneAtATime("active speaker"), ..Call::default() })),
         ("Meet, 4 people", Box::new(|seed| Call { seed, style: Style::Bars, ..Call::default() })),
         ("Meet, 2 others", Box::new(|seed| Call { seed, style: Style::Bars, people: 2, ..Call::default() })),
+        ("Only the large tile", Box::new(|seed| Call { seed, style: Style::Large, ..Call::default() })),
         ("No mark", Box::new(|seed| Call { seed, style: Style::Nothing, ..Call::default() })),
         ("No mark, 2 others", Box::new(|seed| Call { seed, style: Style::Nothing, people: 2, ..Call::default() })),
     ];

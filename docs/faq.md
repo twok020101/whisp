@@ -31,8 +31,8 @@ and nothing in the call shows it. Tell the people on the call, and follow your c
 
 When one other person is unmuted, the line is theirs, with certainty. When several are unmuted,
 whisp goes by whose tile lights up in the call's window, Teams' live captions and the voices it
-knows. In simulated calls with several people unmuted, 91 to 97% of
-what the others said got the right name and 2 to 4% a wrong one. A name whisp isn't sure of gets a question
+knows. In simulated calls with several people unmuted, 93 to 97% of
+what the others said got the right name and 3 to 5% a wrong one. A name whisp isn't sure of gets a question
 mark (`Asha Verma?`), and one it can't tell stays `Speaker 1`. [Names of the other people](../README.md#names-of-the-other-people) explains each step.
 
 ## Does it work with Zoom, Google Meet, WhatsApp or Slack?
