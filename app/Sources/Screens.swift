@@ -316,9 +316,10 @@ struct Markdown: View {
             }
         }
         .textSelection(.enabled)
-        // Only sources open. Nothing said in a meeting becomes a link to somewhere.
+        // In an answer only sources open: nothing said in a meeting becomes a link to somewhere.
         .environment(\.openURL, OpenURLAction { url in
-            if url.scheme == "whisp-source", let n = Int(url.lastPathComponent) { source?(n) }
+            guard let source else { return .systemAction }
+            if url.scheme == "whisp-source", let n = Int(url.lastPathComponent) { source(n) }
             return .handled
         })
     }
