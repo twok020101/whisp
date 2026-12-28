@@ -41,7 +41,7 @@ QUESTIONS = [
  ("What is the budget for this quarter?", ["बारह लाख"], [["12", "twelve", "Twelve"]], []),
  ("Why did we have an outage on Sunday?", ["expired certificate"], [["certificate"]], []),
  ("What happened in the design review?", ["Dark mode first", "sidebar should collapse"], [["ark mode"]], []),
- ("Compare what the three vendors wanted per year: Acme, Bluebird and Corvid", ["eighteen thousand", "eleven thousand", "fifteen thousand"], [["18"], ["11"], ["15"]], []),
+ ("Compare what the three vendors wanted per year: Acme, Bluebird and Corvid", ["eighteen thousand", "eleven thousand", "fifteen thousand"], [["18", "ighteen"], ["11", "leven"], ["15", "ifteen"]], []),
  ("Are we moving to Kafka or not?", ["drop the Kafka migration", "move the queues to Kafka"], [["ebruary"], ["Postgres"], ["robably"]], []),
  ("What did I promise Northwind?", ["revised SLA by Friday"], [["SLA"]], []),
  ("What did Rohit say about invoices?", ["invoice abhi tak nahi mila"], [["nvoice"]], []),

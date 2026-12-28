@@ -86,7 +86,7 @@ fn find(dir: &Path, my_name: &str, input: &Value) -> Result<Read> {
         text.push_str(&format!("Nothing found in {} meetings. Try other words for it, or fewer limits, once; then tell the user it isn't in their meetings.", found.looked_at));
     } else {
         text.push_str(&format!(
-            "{SAID_BY_PEOPLE}\nIn a transcript a plain name is certain, \"Asha?\" is a guess (say \"probably Asha\"), and Speaker 2, Others or Room are people whose names are not known (say \"someone on the call\").\n\n{}",
+            "{SAID_BY_PEOPLE}\nIn a transcript a plain name is certain, \"Asha?\" is a guess (say \"probably Asha\"), and Speaker 2, Others or Room are people whose names are not known (say \"someone on the call\", unless the user asks about that label).\n\n{}",
             recall::render(&found)
         ));
     }
