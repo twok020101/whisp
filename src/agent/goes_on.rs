@@ -281,6 +281,7 @@ impl Session {
         if let Some(waits) = self.queue.iter_mut().rev().find(|(_, waits, _)| *waits == half) {
             waits.1 = text;
         } else if on_it && self.core.tools.meanwhile.add_whole(&text) {
+            self.core.tools.policy.seen.heard(&text);
             // What it was going to say was about the half.
             self.speaker.stop();
             activity::log().add(activity::Kind::Request, &text, "", false);
