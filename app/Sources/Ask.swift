@@ -76,7 +76,8 @@ struct AskMeetings: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: "text.magnifyingglass").font(.system(size: 13)).foregroundStyle(Night.innerMeta)
-                TextField(m.questions.isEmpty ? "Ask about your meetings" : "Ask a follow-up, or something else", text: $text)
+                TextField("Ask about your meetings", text: $text,
+                          prompt: Text(m.questions.isEmpty ? "Ask about your meetings" : "Ask a follow-up, or something else").foregroundStyle(Night.innerMeta))
                     .textFieldStyle(.plain).font(Night.font(13)).foregroundStyle(Night.innerTitle)
                     .onSubmit(send)
                 if !m.questions.isEmpty {
@@ -180,7 +181,7 @@ struct SourceRow: View {
                 .frame(minWidth: 18, minHeight: 18)
                 .background(RoundedRectangle(cornerRadius: 5).fill(Night.nameChip))
             VStack(alignment: .leading, spacing: 3) {
-                Text([source.title, shortDate(source.date), source.at ?? source.section.map { $0.isEmpty ? "Notes" : $0 }].compactMap { $0 }.joined(separator: " · "))
+                Text([source.title, shortDate(source.date), source.at.map { "at \($0)" } ?? source.section.map { $0.isEmpty ? "Notes" : $0 }].compactMap { $0 }.joined(separator: " · "))
                     .font(Night.font(10)).foregroundStyle(Night.innerMeta).lineLimit(1)
                 (Text(who).foregroundStyle(Night.innerTitle) + Text(source.quote).foregroundStyle(Night.bubbleText))
                     .font(Night.font(11)).lineSpacing(2).lineLimit(2).multilineTextAlignment(.leading)
