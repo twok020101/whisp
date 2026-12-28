@@ -218,15 +218,20 @@ fn replace_word(text: &str, from: &str, to: &str) -> String {
     out
 }
 
-/// A file name safe on macOS: no slashes or colons, at most 80 characters.
+/// A file name safe on macOS: no slashes or colons, at most 80 characters and, for scripts that
+/// take three bytes a letter, 200 bytes (a name may have 255, with its date and ending).
 pub fn safe_file_name(title: &str) -> String {
     let cleaned: String = title
         .chars()
         .map(|c| if matches!(c, '/' | ':' | '\\' | '\0') || c.is_control() { ' ' } else { c })
         .collect();
     let trimmed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    let short: String = trimmed.chars().take(80).collect();
-    if short.is_empty() { "Meeting".into() } else { short }
+    let mut short: String = trimmed.chars().take(80).collect();
+    while short.len() > 200 {
+        short.pop();
+    }
+    let short = short.trim_end();
+    if short.is_empty() { "Meeting".into() } else { short.to_owned() }
 }
 
 #[cfg(test)]

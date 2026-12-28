@@ -109,6 +109,10 @@ pub fn teams_tiles() -> Option<Vec<String>> {
     None
 }
 
+pub fn teams_title() -> Option<String> {
+    None
+}
+
 /// No screen to act on outside macOS.
 pub fn screen() -> Arc<dyn crate::agent::uiplan::Screen> {
     Arc::new(crate::agent::tools::NoScreen)

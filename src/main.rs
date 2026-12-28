@@ -46,6 +46,7 @@ mod stats;
 mod status;
 mod stt;
 mod theme;
+mod title;
 mod transcript;
 mod update;
 mod ui;
@@ -353,6 +354,13 @@ enum NotesAction {
         /// Only lines up to this point (mm:ss).
         #[arg(long)]
         to: Option<String>,
+    },
+    /// Give a meeting another title.
+    Rename {
+        /// Its id, words of its title or date, or "latest".
+        meeting: String,
+        #[arg(required = true)]
+        title: Vec<String>,
     },
     /// Lines of titles, notes and transcripts holding every word.
     Search {
@@ -952,6 +960,12 @@ fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
             print!("{}", notes::render(&m, &c, part, &f));
             Ok(())
         }
+        NotesAction::Rename { meeting, title } => {
+            let m = notes::find(dir, &meeting)?;
+            let now = title::set(&m.path, &title.join(" "))?;
+            println!("{}", now.display());
+            Ok(())
+        }
         NotesAction::Search { query, speaker, since, until, limit, json } => {
             let q = query.join(" ");
             if q.trim().is_empty() {
@@ -1049,7 +1063,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     print!("{rendered}");
     if notes {
         let title = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        println!("\n{}", llm.notes(&rendered, &title, &cfg.meeting.my_name)?);
+        println!("\n{}", llm.notes(&rendered, &title, &cfg.meeting.my_name)?.text);
     }
     Ok(())
 }
