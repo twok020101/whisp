@@ -70,8 +70,11 @@ final class Engine {
             NSLog("whisp: no engine program found")
             return
         }
-        try? FileManager.default.createDirectory(at: Engine.dataDir, withIntermediateDirectories: true)
-        if !FileManager.default.fileExists(atPath: Engine.logURL.path) {
+        // For this account only; whisp's engine sees to the folders that are there already.
+        try? FileManager.default.createDirectory(at: Engine.dataDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Warnings, and what a crash leaves behind. Each start of the app begins it anew: until 2.9
+        // every line of every meeting was added to it, and nothing was ever taken out.
+        if restarts.isEmpty || !FileManager.default.fileExists(atPath: Engine.logURL.path) {
             FileManager.default.createFile(atPath: Engine.logURL.path, contents: nil)
         }
         let log = try? FileHandle(forWritingTo: Engine.logURL)

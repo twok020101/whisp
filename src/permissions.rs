@@ -45,7 +45,7 @@ pub fn current() -> Vec<Permission> {
         },
         Permission {
             name: "Accessibility",
-            why: "pasting, and the agent pressing buttons",
+            why: "pasting, names of the people on a call, and the agent pressing buttons",
             pane: "Privacy_Accessibility",
             allowed: Some(platform::accessibility_trusted(false)),
         },
@@ -57,13 +57,9 @@ pub fn current() -> Vec<Permission> {
             allowed: platform::system_audio_allowed(),
         },
     ];
+    let agent = crate::config::live().map(|c| c.agent.clone()).or_else(|| crate::config::Config::load(None).ok().map(|c| c.agent)).unwrap_or_default();
     // The agent looks at the screen when reading it as text is not enough.
-    let looks = |c: &crate::config::Config| c.agent.enabled && c.agent.screenshots;
-    let screenshots = match crate::config::live() {
-        Some(c) => looks(&c),
-        None => crate::config::Config::load(None).is_ok_and(|c| looks(&c)),
-    };
-    if screenshots {
+    if agent.enabled && agent.screenshots {
         list.push(Permission {
             name: "Screen Recording",
             why: "the agent looking at the screen",
@@ -74,8 +70,9 @@ pub fn current() -> Vec<Permission> {
     }
     // In Whisp.app the agent opens projects and files anywhere in the home folder, and macOS
     // would otherwise ask once per folder (Desktop, Documents, Downloads…). One Full Disk Access
-    // covers them all. macOS has no prompt for it, so it is always "open Settings".
-    if std::env::var_os("WHISP_APP").is_some() {
+    // covers them all. macOS has no prompt for it, so it is always "open Settings". It is a lot to
+    // hand over, so whisp doesn't ask for it while the agent is off.
+    if agent.enabled && std::env::var_os("WHISP_APP").is_some() {
         list.push(Permission {
             name: "Full Disk Access",
             why: "opening your projects and files without a prompt per folder",

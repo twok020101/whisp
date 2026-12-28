@@ -19,7 +19,7 @@ use crate::overlay;
 use crate::focus::{self, Focus};
 use crate::myvoice::{self, Checked};
 use crate::samples::How;
-use crate::{dictionary, stats, status};
+use crate::{dictionary, stats, status, usage};
 
 /// A press shorter than this is a tap (hands-free on/off), not a hold.
 pub(crate) const TAP: Duration = Duration::from_millis(300);
@@ -330,6 +330,9 @@ fn finish(cfg: &Config, stt: &Transcriber, llm: &dyn Provider, audio: &[f32], mi
     let pasted = platform::paste_text(&text);
     let phase = if pasted.is_ok() { overlay::Phase::Done } else { overlay::Phase::Copied };
     overlay_result(cfg, phase, &text);
+    if pasted.is_ok() && usage::sharing() {
+        usage::watch_fixes(text);
+    }
     pasted
 }
 

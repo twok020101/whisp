@@ -2,6 +2,7 @@
 //! from the microphone are you and lines from the app are the other people. Transcribed in
 //! chunks while the call runs; notes are written when it ends.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,11 @@ use crate::voices::{self, Voices};
 use crate::profiles::Profiles;
 use crate::calls::{Source, TEAMS};
 use crate::watch::{Action, Watches};
-use crate::roster::{self, Basis, Clues, Timeline, TEAMS_SURE_MS};
+use crate::callview::{self, App, Learnt};
+use crate::naming::Call;
+use crate::ringing::Ringing;
+use crate::roster;
+use crate::speaking::watch::{how_to_open, Seen, Watch};
 use crate::room::{self, ROOM};
 use crate::{mention, recover, stats, status, title};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
@@ -34,7 +39,7 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     retap: Arc<Mutex<Option<Vec<u32>>>>,
     room: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<PathBuf>>>,
+    thread: Option<JoinHandle<Result<Option<PathBuf>>>>,
 }
 
 impl Session {
@@ -77,8 +82,9 @@ impl Session {
         }
     }
 
-    /// Ends the recording, writes the note and returns its path.
-    pub fn stop(mut self) -> Result<PathBuf> {
+    /// Ends the recording, writes the note and returns its path: `None` for a call nobody answered,
+    /// which leaves nothing.
+    pub fn stop(mut self) -> Result<Option<PathBuf>> {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().expect("joined once").join().map_err(|_| anyhow::anyhow!("meeting thread panicked"))?
     }
@@ -160,7 +166,7 @@ fn record(
     retap: Arc<Mutex<Option<Vec<u32>>>>,
     room: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<()>>,
-) -> Result<PathBuf> {
+) -> Result<Option<PathBuf>> {
     // When the recording became one of a room, on its own clock. It stays one.
     let mut room_from_ms = room.load(Ordering::Relaxed).then_some(0u64);
     let mic = match if room_from_ms.is_some() { open_room_mic() } else { MicRecorder::start() } {
@@ -177,17 +183,17 @@ fn record(
 
     let started_wall = chrono::Local::now();
     let started = Instant::now();
-    std::fs::create_dir_all(&cfg.meeting.notes_dir)
+    crate::folders::create(&cfg.meeting.notes_dir)
         .with_context(|| format!("creating {}", cfg.meeting.notes_dir.display()))?;
     let base = format!("{} {}", started_wall.format("%Y-%m-%d %H%M"), safe_file_name(&title));
     let base = recover::free_name(&cfg.meeting.notes_dir, &base);
     let live_path = cfg.meeting.notes_dir.join(format!("{base}{}", recover::LIVE));
     let mut live = recover::create_live(&live_path)?;
-    log::info!("● recording \"{title}\" (live transcript: {})", live_path.display());
+    log::info!("● recording \"{}\" (live transcript: {})", crate::logfile::private(&title), crate::logfile::private(live_path.display()));
     if room_from_ms.is_some() {
         log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the Mac plays" } else { "" });
     } else if tracks.app.is_none() {
-        log::info!("microphone only: every line will be labelled {}", cfg.meeting.my_name);
+        log::info!("microphone only: every line will be labelled {}", crate::logfile::private(&cfg.meeting.my_name));
     }
 
     // Voices: the raw tracks go to temporary files so they can be told apart when the call ends.
@@ -216,7 +222,8 @@ fn record(
     let mut tracks_on_disk = tracks_on_disk.map(|(a, m)| (a.expect("checked"), m.expect("checked")));
     let names = mention::names(&cfg.meeting.my_name, &cfg.meeting.name_heard_as);
     let mut throttle = mention::Throttle::default();
-    let known_voices = Voices::load();
+    // None: colleagues' voices are neither recognised nor learnt.
+    let known_voices = cfg.meeting.remember_voices.then(Voices::load);
     // Your own name stays out of Whisper's hints: over a quiet call it reads them back as if
     // someone spoke, and a name it invents would raise an alert.
     let mut words = crate::dictionary::vocabulary(&crate::dictionary::words(&cfg.dictation), &crate::dictionary::replacements(&cfg.dictation));
@@ -237,6 +244,7 @@ fn record(
     let mut app_heard_anything = false;
     let mut call_spoke = false;
     let mut warned_silent = false;
+    let mut told_shut_out = false;
     // Audio not yet transcribed, at 16 kHz.
     let mut pending_mic: Vec<f32> = Vec::new();
     let mut pending_app: Vec<f32> = Vec::new();
@@ -246,8 +254,11 @@ fn record(
         status::set_meeting_room();
     }
     let mut captions = Captions::new(&title, cfg.meeting.captions);
-    // Who is in the call and who is muted, from the Teams window.
-    let people = PeopleWatch::start(started);
+    // Who is on the call, who is muted and who is marked as speaking, from the call's window.
+    let window = source.window();
+    let teams = TeamsWatch::start(started, source.may_ring);
+    let people = Watch::start(started, window, &cfg.meeting.my_name);
+    let mut lit: BTreeMap<u64, String> = BTreeMap::new();
     let mut dropped_muted = 0usize;
 
     loop {
@@ -258,12 +269,15 @@ fn record(
             if room_from_ms.is_none() && room.load(Ordering::Relaxed) {
                 break; // from here on it is a room: finish what was recorded before
             }
-            people.on_call(source.teams && tracks.app.is_some());
+            teams.on_call(source.teams && tracks.app.is_some());
+            people.on_call(tracks.app.is_some());
             if !captions.on {
                 continue;
             }
             captions.level(&tracks);
-            if Instant::now() >= next_preview {
+            if room_from_ms.is_none() && teams.unanswered(started) {
+                captions.partial = Some(RINGING.to_owned());
+            } else if Instant::now() >= next_preview {
                 let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: false };
                 captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, room_from_ms.is_some(), &preview_opts);
                 next_preview = Instant::now() + PREVIEW_EVERY;
@@ -291,6 +305,35 @@ fn record(
         }
         pending_mic.resize(len, 0.0);
 
+        // Ringing: what is heard waits for the answer.
+        if !in_room && !becomes_room && teams.unanswered(started) {
+            if stopping {
+                drop(tracks);
+                drop(captions);
+                drop(teams);
+                people.finish();
+                drop(tracks_on_disk);
+                recover::discard(&live_path, &tmp, &base);
+                drop(live);
+                log::info!("■ nobody answered: \"{}\" is not saved", crate::logfile::private(&title));
+                return Ok(None);
+            }
+            continue;
+        }
+        if let Some(until) = teams.take_rang_until().filter(|_| !in_room && !becomes_room) {
+            // The call begins with the answer. The tracks keep their clock.
+            let rang = ms_index(until.saturating_sub(chunk_start_ms)).min(len);
+            pending_mic.drain(..rang);
+            pending_app.drain(..rang.min(pending_app.len()));
+            if let Some((app_file, mic_file)) = tracks_on_disk.as_mut() {
+                let silence = vec![0.0; rang];
+                app_file.append(&silence);
+                mic_file.append(&silence);
+            }
+            chunk_start_ms += (rang as u64) * 1000 / u64::from(WHISPER_RATE);
+        }
+        let len = pending_mic.len();
+
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
         }
@@ -306,6 +349,15 @@ fn record(
             warned_silent = true;
             log::warn!("{NO_CALL_SOUND}");
             status::push_alert("No sound from the call".to_owned(), NO_CALL_SOUND.to_owned());
+        }
+        if !told_shut_out && cfg!(target_os = "macos") {
+            let why = people.now().shut_out(started.elapsed().as_millis() as u64);
+            if let Some(why) = why {
+                told_shut_out = true;
+                let help = how_to_open(why, window, crate::permissions::host_app());
+                log::warn!("{help}");
+                status::push_alert("Can't see who is on the call".to_owned(), help);
+            }
         }
 
         // A sentence still being said waits for its end, so no word is cut in two.
@@ -355,8 +407,7 @@ fn record(
         let mut app_lines = lines(app_pieces, chunk_start_ms, OTHERS, dict);
         call_spoke |= !app_lines.is_empty();
         {
-            let people_watch = &people;
-            let people = people.now();
+            let now = people.now();
             // Muted in Teams, the microphone is the office around you, not you on the call.
             // What you said to the voice agent is not part of the meeting.
             let to_agent = mic_lines.len();
@@ -366,34 +417,38 @@ fn record(
             }
             let before = mic_lines.len();
             // In a room meeting, the people around you are the meeting, muted or not.
-            mic_lines.retain(|l| in_room || !people.me_muted(l.at_ms, l.end_ms));
+            mic_lines.retain(|l| in_room || !window.mute_is_sure() || !now.people.me_muted(l.at_ms, l.end_ms));
             if mic_lines.len() < before {
                 dropped_muted += before - mic_lines.len();
-                log::debug!("left out {} microphone line(s): you were muted in Teams", before - mic_lines.len());
+                log::debug!("left out {} microphone line(s): you were muted in {}", before - mic_lines.len(), window.name());
             }
-            // Teams' captions say who spoke; without them, with one other person unmuted,
-            // whatever the call says is theirs.
-            let heard = people_watch.heard();
+            // Teams' captions say who spoke; without them, the light on their tile does; and with
+            // one other person unmuted, whatever the call says is theirs.
+            let heard = teams.heard();
             for l in &mut app_lines {
                 let captioned = heard
                     .speaker(l.at_ms, l.end_ms, &l.text)
                     .map(roster::display_name)
                     .filter(|n| !n.eq_ignore_ascii_case(&cfg.meeting.my_name));
-                if let Some(name) = captioned.as_deref().or_else(|| people.alone(l.at_ms, l.end_ms)) {
-                    l.speaker = name.to_owned();
+                let marked = if captioned.is_none() { people.marked(&now, l.at_ms, l.end_ms) } else { None };
+                if let Some(name) = &marked {
+                    lit.insert(l.at_ms, name.clone());
+                }
+                if let Some(name) = captioned.or(marked).or_else(|| now.people.alone(l.at_ms, l.end_ms).map(str::to_owned)) {
+                    l.speaker = name;
                 }
             }
-            let mut next = profiles.hints(&words, &people.names());
+            let mut next = profiles.hints(&words, &now.people.names());
             next.retain(|w| mention::find(w, &names).is_none());
             if next != call_words {
-                log::debug!("hints for this call: {}", next.join(", "));
+                log::debug!("hints for this call: {}", crate::logfile::private(next.join(", ")));
                 call_words = next;
             }
         }
         let added = transcript.add_chunk(mic_lines, app_lines);
         for line in &added {
             let text = format_line(line);
-            log::info!("{text}");
+            log::info!("{}", crate::logfile::private(&text));
             use std::io::Write;
             let _ = writeln!(live, "{text}");
         }
@@ -410,7 +465,7 @@ fn record(
                 let a = ms_index(line.at_ms.saturating_sub(chunk_start_ms));
                 let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).max(a + 1);
                 if focus::coverage(&app_keep, a..b) < 0.3 {
-                    log::info!("ignored your name heard over silence on the call: \"{}\"", line.text);
+                    log::info!("ignored your name heard over silence on the call: \"{}\"", crate::logfile::private(&line.text));
                     continue;
                 }
                 if throttle.ready(Instant::now()) {
@@ -423,7 +478,7 @@ fn record(
                             let b = ms_index(line.end_ms.saturating_sub(chunk_start_ms)).min(app_audio.len());
                             d.embed(&app_audio[a..b])
                         })
-                        .and_then(|e| known_voices.identify(&e))
+                        .and_then(|e| known_voices.as_ref()?.identify(&e))
                         .map(|(n, _)| n));
                     let recent = transcript.recent(u64::from(cfg.meeting.catch_up_minutes.max(1)) * 60_000).render();
                     alert(llm.clone(), &cfg.meeting.my_name, who, line, recent, &live_path);
@@ -456,10 +511,11 @@ fn record(
     }
     drop(tracks);
     drop(captions);
-    let window_titles = people.titles();
+    let window_titles = teams.titles();
+    drop(teams);
     let people = people.finish();
     if dropped_muted > 0 {
-        log::info!("left out {dropped_muted} microphone line(s) said while you were muted in Teams");
+        log::info!("left out {dropped_muted} microphone line(s) said while you were muted in {}", window.name());
     }
 
     let minutes = started.elapsed().as_secs() / 60;
@@ -471,20 +527,21 @@ fn record(
             // Both sides hold several people: the call first, then the room.
             if call_spoke {
                 let audio = app_file.finish();
-                heard_voices = tell_voices_apart(d, &known_voices, Some(&people), &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
+                let call = Some(SeenCall { app: window, seen: &people, lit: &lit });
+                heard_voices = tell_voices_apart(d, known_voices.as_ref(), call, &mut transcript, OTHERS, &cfg.meeting.my_name, &audio, false);
             }
             let mut audio = mic_file.finish();
             let before = ms_index(from).min(audio.len());
             audio[..before].fill(0.0); // you alone, already labelled
-            name_room(d, &known_voices, &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
+            name_room(d, known_voices.as_ref(), &mut heard_voices, &mut transcript, &cfg.meeting.my_name, &audio);
         } else {
             let (label, audio) = if app_heard_anything {
                 (OTHERS.to_owned(), app_file.finish())
             } else {
                 (cfg.meeting.my_name.clone(), mic_file.finish())
             };
-            let people = if app_heard_anything { Some(&people) } else { None };
-            heard_voices = tell_voices_apart(d, &known_voices, people, &mut transcript, &label, &cfg.meeting.my_name, &audio, !app_heard_anything);
+            let call = app_heard_anything.then_some(SeenCall { app: window, seen: &people, lit: &lit });
+            heard_voices = tell_voices_apart(d, known_voices.as_ref(), call, &mut transcript, &label, &cfg.meeting.my_name, &audio, !app_heard_anything);
         }
         log::info!("{} voices in {:.0} s", heard_voices.len(), t0.elapsed().as_secs_f32());
     }
@@ -497,13 +554,13 @@ fn record(
         }
     }
     let rendered = transcript.render();
-    let from_teams = title::from_teams_windows(&window_titles, &people.names());
+    let from_teams = title::from_teams_windows(&window_titles, &people.people.names());
     let mut from_model = None;
     let notes = if transcript.is_empty() {
         None
     } else {
         log::info!("writing notes…");
-        match llm.notes(&rendered, from_teams.as_deref().unwrap_or(&title), &cfg.meeting.my_name) {
+        match llm.notes(&rendered, from_teams.as_deref().unwrap_or(&title), &started_wall.format("%Y-%m-%d %H:%M").to_string(), &cfg.meeting.my_name) {
             Ok(n) => {
                 from_model = n.title;
                 Some(n.text)
@@ -516,10 +573,27 @@ fn record(
     };
     let mut langs = std::collections::BTreeMap::new();
     let (mut words_me, mut words_others) = (0u32, 0u32);
+    let mut who = stats::Who { app: if room_from_ms.is_some() { "room".into() } else { source.app.clone() }, ..Default::default() };
+    let mut voices_seen = std::collections::BTreeSet::new();
     for l in transcript.lines() {
         *langs.entry(l.lang.clone()).or_insert(0u32) += 1;
         let n = l.text.split_whitespace().count() as u32;
-        if l.speaker == cfg.meeting.my_name { words_me += n } else { words_others += n }
+        if l.speaker == cfg.meeting.my_name {
+            words_me += n;
+            continue;
+        }
+        words_others += n;
+        let (voices, words) = if voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker) {
+            (&mut who.unnamed, &mut who.unnamed_words)
+        } else if voices::is_unsure(&l.speaker) {
+            (&mut who.unsure, &mut who.unsure_words)
+        } else {
+            (&mut who.named, &mut who.named_words)
+        };
+        *words += n;
+        if voices_seen.insert(l.speaker.clone()) {
+            *voices += 1;
+        }
     }
     stats::record(stats::Event::Meeting {
         at: started_wall,
@@ -529,12 +603,13 @@ fn record(
         confidence: if conf_len > 0.0 { (conf_sum / conf_len) as f32 } else { 0.0 },
         langs,
         notes: notes.is_some(),
+        who,
     });
     let title = title::choose(&title, from_teams, from_model.as_deref(), transcript.lines().iter().map(|l| l.speaker.as_str()), &cfg.meeting.my_name);
     let note_path = cfg.meeting.notes_dir.join(format!("{base}.md"));
     let md = note_markdown(&title, &started_wall.format("%Y-%m-%d %H:%M").to_string(), minutes, notes.as_deref(), &rendered);
     std::fs::write(&note_path, md).with_context(|| format!("writing {}", note_path.display()))?;
-    if !heard_voices.is_empty() {
+    if !heard_voices.is_empty() && cfg.meeting.remember_voices {
         if let Err(e) = voices::save_sidecar(&note_path, &heard_voices) {
             log::warn!("voices of this meeting not saved: {e:#}");
         }
@@ -549,8 +624,8 @@ fn record(
     drop(live);
     drop(shown);
     platform::play_sound("Glass");
-    log::info!("■ saved {}", note_path.display());
-    Ok(note_path)
+    log::info!("■ saved {}", crate::logfile::private(note_path.display()));
+    Ok(Some(note_path))
 }
 
 /// The meeting shown as being recorded. Gone when dropped, so however the recording ends (even
@@ -572,18 +647,12 @@ impl Drop for Shown {
     }
 }
 
-/// How often the Teams window is read for who is in the call and who is muted.
-const PEOPLE_EVERY: Duration = Duration::from_secs(3);
+/// Shown in the captions while a call rings.
+const RINGING: &str = "Waiting for an answer…";
 /// How often to look whether you started sharing your screen (Teams is read at most every 2 s).
 const SHARING_EVERY: Duration = Duration::from_secs(1);
-/// Heard this long while one person alone was unmuted, a voice is remembered as theirs.
-const LEARN_ALONE_MS: u64 = 10_000;
-/// Speech this long under names Teams gave (its captions, or one person unmuted), nearly all of
-/// it one person's and no small part of what the voice said, names a voice.
-const NAMED_MS: u64 = 3_000;
-const NAMED_OF_SPEECH: f32 = 0.1;
-const NAMED_SHARE: f32 = 0.8;
-
+/// How often the title of the meeting's window is noted.
+const TITLE_EVERY: Duration = Duration::from_secs(3);
 /// How often the live captions re-read the words being said, and how much of them.
 const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
 const PREVIEW_SECONDS: usize = 6;
@@ -720,12 +789,13 @@ fn ms_index(ms: u64) -> usize {
     (ms as usize) * WHISPER_RATE as usize / 1000
 }
 
-/// Reads who is in the call and who is muted from the Teams window every few seconds. It runs
-/// on its own thread, so the readings go on while a chunk is being transcribed.
-struct PeopleWatch {
-    timeline: Arc<Mutex<Timeline>>,
-    /// Teams' live captions, when they are on: who said what.
+/// Reads Teams' live captions, when they are on (who said what), the meeting's title, and
+/// whether you share your screen. It runs on its own thread, so the readings go on while a chunk is
+/// being transcribed.
+struct TeamsWatch {
     heard: Arc<Mutex<Heard>>,
+    /// Whether the call was answered, for a call that may start by ringing.
+    ringing: Arc<Mutex<Ringing>>,
     /// Titles of the window showing the meeting, and how often each was seen.
     titles: Arc<Mutex<std::collections::BTreeMap<String, u32>>>,
     on_call: Arc<AtomicBool>,
@@ -733,26 +803,35 @@ struct PeopleWatch {
     thread: Option<JoinHandle<()>>,
 }
 
-impl PeopleWatch {
-    fn start(started: Instant) -> Self {
-        let timeline = Arc::new(Mutex::new(Timeline::default()));
+impl TeamsWatch {
+    fn start(started: Instant, may_ring: bool) -> Self {
         let heard = Arc::new(Mutex::new(Heard::default()));
+        let ringing = Arc::new(Mutex::new(Ringing::default()));
         let titles = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
         let on_call = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (timeline, heard, titles, on_call, done) = (timeline.clone(), heard.clone(), titles.clone(), on_call.clone(), done.clone());
+            let (heard, ringing, titles, on_call, done) = (heard.clone(), ringing.clone(), titles.clone(), on_call.clone(), done.clone());
             std::thread::Builder::new()
-                .name("teams-people".into())
+                .name("teams-captions".into())
                 .spawn(move || {
-                    let mut told = false;
-                    let mut next_people = Instant::now();
+                    let mut next_title = Instant::now();
                     while !done.load(Ordering::Relaxed) {
                         let next = Instant::now() + SHARING_EVERY;
                         // Captions never show on a shared screen.
                         overlay::set_sharing(platform::teams_sharing());
+                        if may_ring {
+                            let clock = platform::teams_clock();
+                            let mut r = ringing.lock().unwrap_or_else(|e| e.into_inner());
+                            if r.observe(started.elapsed().as_millis() as u64, clock) {
+                                log::info!("Teams' call clock runs: the call is on");
+                            }
+                        }
                         if on_call.load(Ordering::Relaxed) {
                             if let Some(shown) = platform::teams_captions() {
+                                if may_ring && !shown.is_empty() {
+                                    ringing.lock().unwrap_or_else(|e| e.into_inner()).spoke();
+                                }
                                 let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
                                 if h.is_empty() && !shown.is_empty() {
                                     log::info!("naming speakers from Teams' live captions");
@@ -760,23 +839,10 @@ impl PeopleWatch {
                                 h.observe(started.elapsed().as_millis() as u64, &shown);
                             }
                         }
-                        let people_due = Instant::now() >= next_people;
-                        if people_due {
-                            next_people = Instant::now() + PEOPLE_EVERY;
-                        }
-                        if people_due && on_call.load(Ordering::Relaxed) {
-                            let at = started.elapsed().as_millis() as u64;
+                        if on_call.load(Ordering::Relaxed) && Instant::now() >= next_title {
+                            next_title = Instant::now() + TITLE_EVERY;
                             if let Some(t) = platform::teams_title() {
                                 *titles.lock().unwrap_or_else(|e| e.into_inner()).entry(t).or_insert(0) += 1;
-                            }
-                            if let Some(tiles) = platform::teams_tiles() {
-                                let seen: Vec<_> = tiles.iter().filter_map(|t| roster::parse_tile(t)).collect();
-                                let mut t = timeline.lock().unwrap_or_else(|e| e.into_inner());
-                                t.push(at, seen);
-                                if !told && !t.is_empty() {
-                                    told = true;
-                                    log::info!("reading the Teams window: {} people in the call", t.names().len());
-                                }
                             }
                         }
                         while Instant::now() < next && !done.load(Ordering::Relaxed) {
@@ -784,110 +850,148 @@ impl PeopleWatch {
                         }
                     }
                 })
-                .map_err(|e| log::warn!("who is unmuted in Teams won't be read: {e}"))
+                .map_err(|e| log::warn!("Teams' captions won't be read: {e}"))
                 .ok()
         };
-        Self { timeline, heard, titles, on_call, done, thread }
+        Self { heard, ringing, titles, on_call, done, thread }
     }
 
-    /// Reads the window only while the call's own audio is being recorded.
+    /// Reads captions only while the call's own audio is being recorded.
     fn on_call(&self, on: bool) {
         self.on_call.store(on, Ordering::Relaxed);
+    }
+
+    /// Nobody has answered the call yet.
+    fn unanswered(&self, started: Instant) -> bool {
+        self.ringing().unanswered(started.elapsed().as_millis() as u64)
+    }
+
+    fn take_rang_until(&self) -> Option<u64> {
+        self.ringing().take_rang_until()
+    }
+
+    fn ringing(&self) -> std::sync::MutexGuard<'_, Ringing> {
+        self.ringing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn heard(&self) -> std::sync::MutexGuard<'_, Heard> {
         self.heard.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn now(&self) -> std::sync::MutexGuard<'_, Timeline> {
-        self.timeline.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     fn titles(&self) -> std::collections::BTreeMap<String, u32> {
         self.titles.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+}
 
-    fn finish(mut self) -> Timeline {
+impl Drop for TeamsWatch {
+    fn drop(&mut self) {
         self.done.store(true, Ordering::Relaxed);
         overlay::set_sharing(false);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        std::mem::take(&mut *self.now())
     }
 }
 
-/// Splits the lines labelled `label` by voice, naming known voices and, on a Teams call, the
-/// people Teams shows were unmuted when each voice spoke. Returns each voice's embedding under
-/// the name used, for the note's sidecar. With `need_two`, a track with a single voice is left
-/// as it is (a recording of just you).
+/// What was seen on a call, for naming its voices.
+struct SeenCall<'a> {
+    app: App,
+    seen: &'a Seen,
+    /// Lines named during the call by the light on a tile: when each began, and whose it was.
+    lit: &'a BTreeMap<u64, String>,
+}
+
+/// Splits the lines labelled `label` by voice, naming known voices and, on a call, the people whose
+/// tiles showed that they spoke (`naming`). Returns each voice's embedding under the name used, for
+/// the note's sidecar. With `need_two`, a track with a single voice is left as it is (a recording of
+/// just you).
 #[allow(clippy::too_many_arguments)]
 fn tell_voices_apart(
     d: &Diarizer,
-    known: &Voices,
-    people: Option<&Timeline>,
+    known: Option<&Voices>,
+    call: Option<SeenCall<'_>>,
     transcript: &mut Transcript,
     label: &str,
     me: &str,
     audio: &[f32],
     need_two: bool,
-) -> std::collections::BTreeMap<String, Vec<f32>> {
+) -> BTreeMap<String, Vec<f32>> {
     let turns = d.turns(audio);
     let clusters = d.cluster_embeddings(audio, &turns);
     if clusters.is_empty() || (need_two && clusters.len() < 2) {
         return Default::default();
     }
-    let mut known_as = known.name_clusters(&clusters);
-    known_as.retain(|_, n| !voices::is_placeholder(n));
-    let no_tiles = Timeline::default();
-    let people = people.unwrap_or(&no_tiles);
-    let teams = named_by_lines(transcript.lines(), &turns, &[me]);
-    let clues = Clues { teams, known: known_as, voices: clusters.clone() };
-    let named = people.name_voices(&turns, &clues);
-    let mut names: std::collections::BTreeMap<usize, String> = named.iter().map(|(id, (n, _))| (*id, n.clone())).collect();
-    roster::number_the_rest(&mut names, &turns, &clusters);
-    if need_two && names.values().collect::<std::collections::BTreeSet<_>>().len() < 2 {
+    let nobody = Voices::default();
+    let (remember, known) = (known.is_some(), known.unwrap_or(&nobody));
+    let (nothing, none_lit) = (Seen::default(), BTreeMap::new());
+    let SeenCall { app, seen, lit } = call.unwrap_or(SeenCall { app: App::Other, seen: &nothing, lit: &none_lit });
+    // The whole call says more than a moment of it: those lines are named again.
+    let by_light = |l: &Line| lit.get(&l.at_ms).is_some_and(|n| *n == l.speaker);
+    for l in transcript.lines_mut().iter_mut().filter(|l| by_light(l)) {
+        l.speaker = label.to_owned();
+    }
+    let mut marks = Learnt::load();
+    let call = Call { app, me, turns: &turns, voices: &clusters, lines: transcript.lines(), seen, known, marks: &marks };
+    let named = call.name();
+    if need_two && named.names.values().collect::<BTreeSet<_>>().len() < 2 {
         return Default::default(); // one person, counted twice
     }
-    let spoke = |id: usize| turns.iter().filter(|t| t.speaker == id).map(|t| t.end_ms - t.start_ms).sum::<u64>();
-    let mut learned = Voices::load();
-    let mut learn = false;
-    for (id, emb) in &clusters {
-        match named.get(id) {
-            Some((name, basis)) => {
-                log::info!("voice {id}: {name} ({basis:?})");
-                if matches!(basis, Basis::Teams(ms) if *ms >= TEAMS_SURE_MS) || matches!(basis, Basis::Alone(ms) if *ms >= LEARN_ALONE_MS) {
-                    learned.learn(name, emb);
-                    learn = true;
-                }
-            }
-            // No names or words here, so these lines can be shared to find out why.
+    for (id, _) in &clusters {
+        // No names or words here, so these lines can be shared to find out why.
+        match named.why.get(id) {
+            Some(basis) => log::info!("voice {id}: named ({basis:?}, {} s of speech)", call.spoke(*id) / 1000),
             None => log::info!(
-                "voice {id}: no name ({} s of speech, {} s of it named by Teams, up to {} unmuted at once, {} voices known)",
-                spoke(*id) / 1000,
-                named_ms(transcript.lines(), &turns, *id, &[me]) / 1000,
-                people.most_unmuted(&turns, *id),
+                "voice {id}: no name ({} s of speech, up to {} unmuted at once, {} voices known)",
+                call.spoke(*id) / 1000,
+                seen.people.most_unmuted(&turns, *id),
                 known.voices.len(),
             ),
         }
     }
-    if learn {
+    let mut spoke: BTreeMap<usize, u64> = clusters.iter().map(|(id, _)| (*id, call.spoke(*id))).collect();
+    match &named.mark {
+        Some(m) => {
+            log::info!("{} shows who speaks by \"{}\" ({:.0} ms after the voice, fit {:.2})", app.name(), callview::loggable(&m.mark), m.late_ms, m.fit);
+            if marks.found(app, m) {
+                if let Err(e) = marks.save() {
+                    log::warn!("how {} shows who speaks not remembered: {e:#}", app.name());
+                }
+            }
+        }
+        None if seen.ever => log::info!("nothing in the {} window went with the voices", app.name()),
+        None => {}
+    }
+    if remember && !named.learn.is_empty() {
+        let mut learned = Voices::load();
+        for (id, name) in &named.learn {
+            if let Some((_, emb)) = clusters.iter().find(|(v, _)| v == id) {
+                learned.learn(name, emb);
+            }
+        }
         if let Err(e) = learned.save() {
             log::warn!("voices heard on the call not remembered: {e:#}");
         }
     }
-    voices::relabel(transcript.lines_mut(), label, &turns, &names);
+    voices::relabel(transcript.lines_mut(), label, &named.turns, &named.names);
+    for l in transcript.lines_mut() {
+        if let Some(name) = lit.get(&l.at_ms).filter(|_| l.speaker == label) {
+            l.speaker = name.clone(); // no voice there
+        }
+        if let Some(written) = named.written.get(&l.speaker) {
+            l.speaker = written.clone();
+        }
+    }
     // A person counted twice is kept by the voice heard longest.
     let mut clusters = clusters;
-    clusters.sort_by_key(|(id, _)| spoke(*id));
-    clusters.into_iter().filter_map(|(id, e)| Some((names.get(&id)?.clone(), e))).collect()
+    clusters.sort_by_key(|(id, _)| spoke.remove(id).unwrap_or(0));
+    clusters.into_iter().filter_map(|(id, e)| Some((named.names.get(&id)?.clone(), e))).collect()
 }
 
 /// Splits the room's lines by voice and names them (`room::name_voices`). `heard` holds the call's
 /// voices and gains the room's, except yours, for the note's sidecar.
 fn name_room(
     d: &Diarizer,
-    known: &Voices,
+    known: Option<&Voices>,
     heard: &mut std::collections::BTreeMap<String, Vec<f32>>,
     transcript: &mut Transcript,
     me: &str,
@@ -900,49 +1004,14 @@ fn name_room(
     let mine = crate::myvoice::known();
     let usable = mine.state == crate::samples::State::Sure || clusters.len() > 1;
     let my_prints: Vec<Vec<f32>> = mine.prints.into_iter().filter(|_| usable).map(|p| p.voice).collect();
-    let names = room::name_voices(&clusters, me, &my_prints, known, heard);
+    let nobody = Voices::default();
+    let names = room::name_voices(&clusters, me, &my_prints, known.unwrap_or(&nobody), heard);
     voices::relabel(transcript.lines_mut(), ROOM, &turns, &names);
     for (id, voice) in clusters {
         if let Some(name) = names.get(&id).filter(|n| *n != me) {
             heard.entry(name.clone()).or_insert(voice);
         }
     }
-}
-
-/// How long each voice spoke under each name Teams gave during the call. Lines under `skip`
-/// (you), the sides of the meeting and numbered speakers count for nothing: in a room meeting the
-/// room's lines run beside the call's, and named the call's voices "Room".
-fn heard_as<'a>(lines: &'a [Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, std::collections::BTreeMap<&'a str, u64>> {
-    let mut heard = std::collections::BTreeMap::<usize, std::collections::BTreeMap<&str, u64>>::new();
-    for l in lines {
-        if skip.iter().any(|s| s.eq_ignore_ascii_case(&l.speaker)) || voices::is_unnamed(&l.speaker) || voices::is_placeholder(&l.speaker) {
-            continue;
-        }
-        if let Some(voice) = voices::speaker_at(turns, l.at_ms, l.end_ms) {
-            *heard.entry(voice).or_default().entry(l.speaker.as_str()).or_default() += l.end_ms.saturating_sub(l.at_ms);
-        }
-    }
-    heard
-}
-
-fn named_ms(lines: &[Line], turns: &[voices::Turn], voice: usize, skip: &[&str]) -> u64 {
-    heard_as(lines, turns, skip).get(&voice).map_or(0, |by| by.values().sum())
-}
-
-/// Voices whose lines Teams named during the call: a voice heard for at least `NAMED_MS` under
-/// names given by Teams, nearly all of it (`NAMED_SHARE`) one person's, is that person. Two voices
-/// can be one person: the voice step counts someone twice when their sound changes.
-fn named_by_lines(lines: &[Line], turns: &[voices::Turn], skip: &[&str]) -> std::collections::BTreeMap<usize, (String, u64)> {
-    heard_as(lines, turns, skip)
-        .into_iter()
-        .filter_map(|(voice, by)| {
-            let total: u64 = by.values().sum();
-            let spoke: u64 = turns.iter().filter(|t| t.speaker == voice).map(|t| t.end_ms - t.start_ms).sum();
-            let (name, ms) = by.into_iter().max_by_key(|(_, ms)| *ms)?;
-            let enough = ms >= NAMED_MS && ms as f32 >= NAMED_OF_SPEECH * spoke as f32;
-            (enough && ms as f32 >= NAMED_SHARE * total as f32).then(|| (voice, (name.to_owned(), ms)))
-        })
-        .collect()
 }
 
 /// Shows a catch-up on screen, written by the model when it answers in time.
@@ -954,7 +1023,7 @@ fn alert(llm: Arc<dyn Provider>, me: &str, who: Option<String>, line: &Line, rec
         Some(w) => format!("{w} said your name"),
         None => "Your name came up in the call".to_owned(),
     };
-    log::info!("🔔 {title}: {}", line.text);
+    log::info!("🔔 {}: {}", crate::logfile::private(&title), crate::logfile::private(&line.text));
     std::thread::spawn(move || {
         let body = match llm.catch_up(&recent, &me, &said) {
             Ok(b) => b,
@@ -989,7 +1058,7 @@ fn lines(pieces: Result<Vec<Piece>>, offset_ms: u64, speaker: &str, dict: &std::
             })
             .collect(),
         Err(e) => {
-            log::error!("transcribing {speaker}: {e:#}");
+            log::error!("transcribing {speaker}: {e:#}", speaker = crate::logfile::private(&speaker));
             Vec::new()
         }
     }
@@ -1023,7 +1092,7 @@ impl Manual {
     }
 
     /// Starts a recording, or stops the one in progress (writing its notes on another thread).
-    pub fn toggle(&self, on_saved: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<Toggled> {
+    pub fn toggle(&self, on_saved: impl FnOnce(Result<Option<PathBuf>>) + Send + 'static) -> Result<Toggled> {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = slot.take() {
             ROOM_BY_HAND.store(false, Ordering::Relaxed);
@@ -1053,6 +1122,12 @@ impl Manual {
     /// Records a room meeting: everyone around the laptop and whatever the Mac plays. A recording
     /// already in progress (a Teams call whisp picked up) keeps going and takes in the room too.
     pub fn room(&self) -> Result<Toggled> {
+        let begun = self.take_in_room()?;
+        crate::stats::note(crate::stats::Noted::RoomMeeting);
+        Ok(begun)
+    }
+
+    fn take_in_room(&self) -> Result<Toggled> {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = slot.as_ref() {
             anyhow::ensure!(!s.hears_room(), "the room is already being recorded");
@@ -1071,14 +1146,14 @@ impl Manual {
     }
 
     /// Stops a recording in progress and waits for its notes (when whisp quits).
-    pub fn finish(&self) -> Option<Result<PathBuf>> {
+    pub fn finish(&self) -> Option<Result<Option<PathBuf>>> {
         let s = self.session.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         ROOM_BY_HAND.store(false, Ordering::Relaxed);
         Some(s.stop())
     }
 }
 
-type OnSaved = Box<dyn FnOnce(Result<PathBuf>) + Send>;
+type OnSaved = Box<dyn FnOnce(Result<Option<PathBuf>>) + Send>;
 
 /// True while the call watcher is recording a call it started.
 static WATCHED: AtomicBool = AtomicBool::new(false);
@@ -1150,7 +1225,7 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         match watch.step(&state, recording.as_deref(), window, Instant::now()) {
             Action::Start(call) => {
                 let title = format!("{} call {}", call.app, chrono::Local::now().format("%H:%M"));
-                let source = Source { objects: call.objects.clone(), teams: call.is_teams() };
+                let source = Source { may_ring: call.is_teams(), ..call.source() };
                 match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, source, false) {
                     Ok(s) => {
                         session = Some((s, call.app, call.objects));
@@ -1190,52 +1265,6 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn line(speaker: &str, at: u64, end: u64) -> Line {
-        Line { at_ms: at, end_ms: end, speaker: speaker.into(), lang: "en".into(), text: "x".into() }
-    }
-
-    fn turn(speaker: usize, start: u64, end: u64) -> voices::Turn {
-        voices::Turn { start_ms: start, end_ms: end, speaker }
-    }
-
-    #[test]
-    fn voices_take_the_names_teams_gave_their_lines() {
-        let turns = vec![turn(0, 0, 20_000), turn(1, 20_000, 40_000), turn(2, 40_000, 44_000)];
-        let lines = vec![
-            line("Asha Verma", 0, 9_000),
-            line("Asha Verma", 9_000, 18_000),
-            line("Others", 18_000, 20_000),
-            line("Rohan Das", 20_000, 30_000),
-            line("Asha Verma", 30_000, 40_000), // half each: not sure
-            line("Neha Kapoor", 40_000, 44_000), // little, but all hers
-            line("Alex Lee", 0, 20_000),         // you, on the mic
-        ];
-        let named = named_by_lines(&lines, &turns, &["Alex Lee"]);
-        assert_eq!(named.get(&0), Some(&("Asha Verma".to_owned(), 18_000)));
-        assert_eq!(named.get(&1), None, "split between two names");
-        assert_eq!(named.get(&2), Some(&("Neha Kapoor".to_owned(), 4_000)));
-        let brief = named_by_lines(&[line("Neha Kapoor", 40_000, 42_000)], &turns, &[]);
-        assert!(brief.is_empty(), "2 s is not enough");
-        let long = named_by_lines(&[line("Neha Kapoor", 0, 4_000)], &[turn(0, 0, 60_000)], &[]);
-        assert!(long.is_empty(), "nor 4 s of a minute");
-    }
-
-    #[test]
-    fn the_rooms_lines_name_nobody_on_the_call() {
-        // The microphone hears the call as well, so the room's lines run beside the call's.
-        let turns = vec![turn(0, 0, 20_000), turn(1, 20_000, 40_000)];
-        let lines = vec![line(OTHERS, 0, 20_000), line(ROOM, 0, 20_000), line(OTHERS, 20_000, 40_000), line(ROOM, 20_000, 40_000)];
-        assert!(named_by_lines(&lines, &turns, &["Alex Lee"]).is_empty());
-    }
-
-    #[test]
-    fn a_person_counted_as_two_voices_has_both() {
-        let turns = vec![turn(0, 0, 20_000), turn(1, 20_000, 36_000)];
-        let lines = vec![line("Asha Verma", 0, 20_000), line("Asha Verma", 20_000, 36_000)];
-        let named = named_by_lines(&lines, &turns, &[]);
-        assert_eq!(named.values().map(|n| n.0.as_str()).collect::<Vec<_>>(), vec!["Asha Verma", "Asha Verma"]);
-    }
 
     #[test]
     fn captions_keep_the_speaker_and_the_newest_words() {

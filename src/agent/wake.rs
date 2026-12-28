@@ -37,7 +37,7 @@ pub fn model_file() -> ModelFile {
         url: format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{MODEL}"),
         min_bytes: 50_000_000,
         archive: false,
-        sha256: None,
+        sha256: crate::models::known(MODEL),
     }
 }
 
@@ -363,7 +363,7 @@ fn check(ears: &Ears, phrases: &[String], sound: &[f32], rate: u32, in_talk: boo
     let sound = audio::resample(sound, rate, WHISPER_RATE);
     let show = SHOW_CHECKS.load(Ordering::Relaxed);
     let Some(Wrote { text, words }) = read(&ears.checker, &sound, true) else { return Checked::Unsure };
-    log::debug!("wake check: {text:?}");
+    log::debug!("wake check: \"{}\"", crate::logfile::private(&text));
     if show {
         println!("    heard {}: \"{}\"", if in_talk { "in running talk" } else { "at a sentence start" }, text.trim());
     }
@@ -383,7 +383,7 @@ fn check(ears: &Ears, phrases: &[String], sound: &[f32], rate: u32, in_talk: boo
         return Checked::Called(text);
     }
     // What it wrote are somebody's words that weren't for whisp: not for the log.
-    log::info!("the name may have been said ({}), but {who} heard something else: ignored", text.trim());
+    log::info!("the name may have been said ({}), but {who} heard something else: ignored", crate::logfile::private(text.trim()));
     if show {
         println!("    ✗ {who} wrote \"{}\" without the hint", plain.trim());
     }
@@ -603,7 +603,7 @@ pub fn start(ears: Ears, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, a
                     let (from, to) = look.name(starts_with_name(&text, &phrases), &lately, rate);
                     let name = audio::resample(&ring().between(from, to), rate, WHISPER_RATE);
                     if let Some(score) = someone_else(&name) {
-                        log::info!("wake word heard ({}), but not in your voice (likeness {score:.2}): ignored", text.trim());
+                        log::info!("wake word heard ({}), but not in your voice (likeness {score:.2}): ignored", crate::logfile::private(text.trim()));
                         if SHOW_CHECKS.load(Ordering::Relaxed) {
                             println!("    ✗ the name, but not your voice (likeness {score:.2})");
                         }
@@ -616,7 +616,7 @@ pub fn start(ears: Ears, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, a
                     let _ = a.said.send(said);
                 }
                 if let Some((text, from, to, name)) = called {
-                    log::info!("wake word heard ({})", text.trim());
+                    log::info!("wake word heard ({})", crate::logfile::private(text.trim()));
                     let buffer = SharedBuffer::new(rate);
                     // What was said after the name, also while the checks ran, is in the ring
                     // and in `raw` still: "Hey Wisp, open Slack" in one breath loses nothing.

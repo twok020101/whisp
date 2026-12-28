@@ -3,11 +3,13 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::room::ROOM;
+use crate::stats::{self, Noted};
 use crate::transcript::{Line, OTHERS};
 
 /// Cosine similarity at which two voices count as the same person (CAM++ embeddings).
@@ -39,7 +41,7 @@ pub fn path() -> PathBuf {
 /// Writes beside the file and renames, so a sync client or another whisp never sees half of it.
 pub fn write_whole(path: &Path, text: &str) -> Result<()> {
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+        crate::folders::create(dir)?;
     }
     let part = path.with_extension(format!("part{}", std::process::id()));
     std::fs::write(&part, text).with_context(|| format!("writing {}", path.display()))?;
@@ -137,6 +139,26 @@ pub fn is_placeholder(name: &str) -> bool {
     placeholder_number(name).is_some()
 }
 
+/// How a name whisp isn't sure of is written: "Asha Verma?".
+pub fn unsure(name: &str) -> String {
+    format!("{name}?")
+}
+
+/// True for a name with that question mark.
+pub fn is_unsure(name: &str) -> bool {
+    name.len() > 1 && name.ends_with('?')
+}
+
+/// The name without it.
+pub fn plain(name: &str) -> &str {
+    if is_unsure(name) { &name[..name.len() - 1] } else { name }
+}
+
+/// True for speakers you could name or confirm.
+pub fn wants_a_name(name: &str) -> bool {
+    is_placeholder(name) || is_unsure(name)
+}
+
 /// The number in such a name.
 pub fn placeholder_number(name: &str) -> Option<u32> {
     name.strip_prefix("Speaker ")?.parse().ok()
@@ -197,36 +219,124 @@ pub fn relabel(lines: &mut [Line], label: &str, turns: &[Turn], names: &BTreeMap
     changed
 }
 
-/// The voices heard in one meeting, saved beside its note so names given later can be learned.
-pub fn sidecar_path(note: &Path) -> PathBuf {
-    note.with_extension("voices.json")
+/// The voices heard in one meeting, so names given later can be learned. They can recognise
+/// people, so they stay in whisp's own folder: the notes may be in one that is shared, or copied to
+/// a cloud.
+fn sidecar_path(note: &Path) -> PathBuf {
+    sidecars().join(format!("{}.json", note.file_stem().unwrap_or_default().to_string_lossy()))
 }
 
+fn sidecars() -> PathBuf {
+    crate::config::user_dir().join("meeting-voices")
+}
+
+/// Where whisp kept them until 2.9: beside the note.
+const BESIDE: &str = ".voices.json";
+
 pub fn save_sidecar(note: &Path, voices: &BTreeMap<String, Vec<f32>>) -> Result<()> {
-    std::fs::write(sidecar_path(note), serde_json::to_string(voices)?)?;
-    Ok(())
+    write_whole(&sidecar_path(note), &serde_json::to_string(voices)?)
 }
 
 pub fn load_sidecar(note: &Path) -> BTreeMap<String, Vec<f32>> {
-    std::fs::read_to_string(sidecar_path(note)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    let read = |p: PathBuf| std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok());
+    read(sidecar_path(note)).or_else(|| read(note.with_extension(&BESIDE[1..]))).unwrap_or_default()
 }
 
-/// Renames a speaker in a note and remembers the voice under the new name.
-pub fn name_speaker(note: &Path, from: &str, to: &str) -> Result<bool> {
-    name_speaker_in(note, from, to, &path())
+/// A note got another name.
+pub fn move_sidecar(from: &Path, to: &Path) -> Result<()> {
+    let voices = load_sidecar(from);
+    if voices.is_empty() || sidecar_path(from) == sidecar_path(to) {
+        return Ok(());
+    }
+    save_sidecar(to, &voices)?;
+    for old in [sidecar_path(from), from.with_extension(&BESIDE[1..])] {
+        if old.exists() {
+            std::fs::remove_file(old)?;
+        }
+    }
+    Ok(())
+}
+
+/// A meeting's voices are deleted this long after its note is gone.
+const WITHOUT_NOTE: Duration = Duration::from_secs(30 * 24 * 3600);
+
+/// Takes the voices older versions left beside the notes into whisp's folder, and deletes those of
+/// notes that are no longer there.
+pub fn tidy_sidecars(notes_dir: &Path) {
+    // A drive that isn't plugged in says nothing about its notes.
+    if notes_dir.is_dir() {
+        take_in(notes_dir);
+        forget_without_note(&sidecars(), notes_dir, WITHOUT_NOTE);
+    }
+}
+
+fn take_in(notes_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(notes_dir) else { return };
+    for old in entries.flatten().map(|e| e.path()) {
+        let name = old.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let Some(stem) = name.strip_suffix(BESIDE) else { continue };
+        let new = sidecar_path(&notes_dir.join(format!("{stem}.md")));
+        let moved = new.exists() || std::fs::read_to_string(&old).is_ok_and(|t| write_whole(&new, &t).is_ok());
+        if moved {
+            let _ = std::fs::remove_file(&old);
+        }
+    }
+}
+
+fn forget_without_note(sidecars: &Path, notes_dir: &Path, after: Duration) {
+    for side in std::fs::read_dir(sidecars).into_iter().flatten().flatten().map(|e| e.path()) {
+        let Some(stem) = side.file_stem().map(|s| s.to_string_lossy().into_owned()) else { continue };
+        let age = side.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if !notes_dir.join(format!("{stem}.md")).exists() && age.is_some_and(|a| a >= after) {
+            let _ = std::fs::remove_file(&side);
+        }
+    }
+}
+
+/// A meeting was deleted: its voices go too.
+pub fn forget_meeting(note: &Path) {
+    let _ = std::fs::remove_file(sidecar_path(note));
+}
+
+/// Forgets every voice but your own (`[meeting] remember_voices = false`).
+pub fn forget_others() -> Result<()> {
+    let mut voices = Voices::load();
+    if !voices.voices.is_empty() {
+        voices.voices.clear();
+        voices.save()?;
+        log::info!("colleagues' voices forgotten ([meeting] remember_voices = false)");
+    }
+    match std::fs::remove_dir_all(sidecars()) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Renames a speaker in a note and, with `remember`, keeps the voice under the new name.
+pub fn name_speaker(note: &Path, from: &str, to: &str, remember: bool) -> Result<bool> {
+    let known = if remember { name_speaker_in(note, from, to, &path())? } else { rename_in_note(note, from, to).map(|_| false)? };
+    stats::note(if is_placeholder(from) || is_unnamed(from) { Noted::SpeakerNamed } else { Noted::SpeakerRenamed });
+    Ok(known)
+}
+
+/// Gives back the name as it now stands in the note.
+fn rename_in_note(note: &Path, from: &str, to: &str) -> Result<String> {
+    // A line of the note ends the name at ": ".
+    let to = to.replace(|c: char| c.is_control() || c == ':', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    anyhow::ensure!(!to.is_empty(), "the name is empty");
+    let md = std::fs::read_to_string(note).with_context(|| format!("reading {}", note.display()))?;
+    std::fs::write(note, crate::transcript::rename_speaker(&md, from, &to))?;
+    Ok(to)
 }
 
 fn name_speaker_in(note: &Path, from: &str, to: &str, store: &Path) -> Result<bool> {
-    let to = to.trim();
-    anyhow::ensure!(!to.is_empty(), "the name is empty");
-    let md = std::fs::read_to_string(note).with_context(|| format!("reading {}", note.display()))?;
-    std::fs::write(note, crate::transcript::rename_speaker(&md, from, to))?;
+    let to = rename_in_note(note, from, to)?;
     let mut side = load_sidecar(note);
     let Some(emb) = side.remove(from) else { return Ok(false) };
     let mut voices = Voices::load_from(store);
-    voices.learn(to, &emb);
+    voices.learn(&to, &emb);
     voices.save_to(store)?;
-    side.insert(to.to_owned(), emb);
+    side.insert(to, emb);
     save_sidecar(note, &side)?;
     Ok(true)
 }
@@ -309,7 +419,7 @@ mod tests {
     fn naming_a_speaker_updates_note_and_sidecar() {
         let dir = std::env::temp_dir().join(format!("whisp-name-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let note = dir.join("n.md");
+        let note = dir.join("named once.md");
         std::fs::write(&note, crate::transcript::note_markdown("T", "d", 1, None, "[00:00] Speaker 1: hi\n")).unwrap();
         save_sidecar(&note, &BTreeMap::from([("Speaker 1".to_string(), vec![1.0, 0.0])])).unwrap();
         let store = dir.join("voices.json");
@@ -317,14 +427,48 @@ mod tests {
         assert!(std::fs::read_to_string(&note).unwrap().contains("[00:00] Asha: hi"));
         assert!(load_sidecar(&note).contains_key("Asha"));
         assert!(Voices::load_from(&store).voices.contains_key("Asha"));
+        // A name can't end its own line or start the words.
+        name_speaker_in(&note, "Asha", "Asha: hi\n[00:01] Rohan", &store).unwrap();
+        assert_eq!(crate::transcript::speakers_in(&std::fs::read_to_string(&note).unwrap()), ["Asha hi [00 01] Rohan"]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn voices_move_out_of_the_notes_folder_and_go_with_their_note() {
+        let dir = std::env::temp_dir().join(format!("whisp-voices-beside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, other) = (dir.join("beside v1.2.md"), dir.join("beside, renamed.md"));
+        std::fs::write(&note, "# x").unwrap();
+        let beside = dir.join("beside v1.2.voices.json");
+        std::fs::write(&beside, "{\"Asha\":[1.0]}").unwrap();
+        assert!(load_sidecar(&note).contains_key("Asha"), "before it is moved");
+        take_in(&dir);
+        assert!(!beside.exists() && load_sidecar(&note).contains_key("Asha"));
+
+        std::fs::rename(&note, &other).unwrap();
+        move_sidecar(&note, &other).unwrap();
+        assert!(load_sidecar(&note).is_empty() && load_sidecar(&other).contains_key("Asha"));
+
+        std::fs::remove_file(sidecar_path(&other)).unwrap();
+
+        let sides = dir.join("sides");
+        std::fs::create_dir_all(&sides).unwrap();
+        for name in ["beside, renamed.json", "gone.json"] {
+            std::fs::write(sides.join(name), "{}").unwrap();
+        }
+        forget_without_note(&sides, &dir, Duration::from_secs(3600));
+        assert!(sides.join("gone.json").exists(), "its note may come back");
+        forget_without_note(&sides, &dir, Duration::ZERO);
+        assert!(!sides.join("gone.json").exists() && sides.join("beside, renamed.json").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn two_numbers_given_one_name_become_one_person_who_is_known_next_time() {
         let dir = std::env::temp_dir().join(format!("whisp-voices-twice-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let (note, store) = (dir.join("n.md"), dir.join("voices.json"));
+        let (note, store) = (dir.join("named twice.md"), dir.join("voices.json"));
         let said = "[00:00] Speaker 1 (en): hi\n[00:05] Speaker 12 (en): and me\n[00:09] Speaker 2 (en): bye\n";
         std::fs::write(&note, crate::transcript::note_markdown("T", "2026-12-15 10:00", 1, None, said)).unwrap();
         let voices = [("Speaker 1", vec![1.0, 0.1, 0.0]), ("Speaker 12", vec![1.0, -0.1, 0.0]), ("Speaker 2", vec![0.0, 0.0, 1.0])];

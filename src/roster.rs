@@ -1,4 +1,4 @@
-//! Who is in a Teams call and who is muted, read from the Teams window every few seconds, and
+//! Who is in a call and who is muted, read from the call's window every few seconds, and
 //! what that says about who spoke. A muted person's voice never reaches the call, so:
 //! - while you are muted in Teams, the microphone is not you on the call;
 //! - when one other person is unmuted, every voice on the call is theirs;
@@ -19,6 +19,10 @@ pub enum Basis {
     Teams(u64),
     /// A voiceprint from an earlier call, and that person was unmuted while the voice spoke.
     Voiceprint,
+    /// The same, but the voice is not that much like it, or that person was not seen on the call.
+    PerhapsVoiceprint,
+    /// The app put this name on some of the voice's speech, too little or not clearly.
+    Perhaps(u64),
     /// Heard for this long while that person alone was unmuted.
     Alone(u64),
     /// The only person left who was unmuted whenever the voice spoke.
@@ -27,14 +31,27 @@ pub enum Basis {
     Alike,
 }
 
+impl Basis {
+    /// Whether the name can stand without a question mark.
+    pub fn sure(self) -> bool {
+        match self {
+            Self::Teams(_) | Self::Voiceprint => true,
+            Self::Alone(ms) => ms >= ALONE_SURE_MS,
+            Self::PerhapsVoiceprint | Self::Perhaps(_) | Self::Elimination | Self::Alike => false,
+        }
+    }
+}
+
 /// What is known about a call's voices besides who was unmuted.
 #[derive(Debug, Clone, Default)]
 pub struct Clues {
     /// Voices whose lines Teams named during the call, and for how long. Several voices may
     /// carry one name: the voice step often counts a person twice.
     pub teams: BTreeMap<usize, (String, u64)>,
-    /// Voices like a voiceprint from an earlier call.
-    pub known: BTreeMap<usize, String>,
+    /// The same where it is little, or not all for one person.
+    pub likely: BTreeMap<usize, (String, u64)>,
+    /// Voices like a voiceprint from an earlier call, and how much.
+    pub known: BTreeMap<usize, (String, f32)>,
     /// Each voice's embedding.
     pub voices: Vec<(usize, Vec<f32>)>,
 }
@@ -136,6 +153,13 @@ const MUST_BE_UNMUTED: f32 = 0.9;
 /// Speech heard while one person alone was unmuted that names a voice.
 const ALONE_MS: u64 = 3_000;
 const ALONE_SHARE: f32 = 0.7;
+/// The same that leaves no doubt.
+const ALONE_SURE_MS: u64 = 8_000;
+/// How much a voice is like a voiceprint that leaves no doubt (`voices::SAME_VOICE` finds one).
+const SURE_VOICE: f32 = 0.65;
+/// Someone seen this shortly before or after is still on the call: an app shows only some of the
+/// people, and the one tile in view doesn't mean they are the only one.
+const STILL_THERE_MS: u64 = 60_000;
 /// Readings further apart than this say nothing about the time between them: someone could
 /// have unmuted and muted again unseen (the window was busy, or Teams was minimised).
 const MAX_GAP_MS: u64 = 10_000;
@@ -160,10 +184,6 @@ impl Timeline {
         self.samples.push(Sample { at_ms, people });
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.samples.is_empty()
-    }
-
     /// Everyone else seen in the call, in the order they first appeared.
     pub fn names(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
@@ -178,15 +198,29 @@ impl Timeline {
     /// The samples around `[start, end)`: the last one at or before the start through the
     /// first one at or after the end. Empty when the timeline does not reach back to `start`.
     fn around(&self, start: u64, end: u64) -> &[Sample] {
-        let Some(first) = self.samples.iter().rposition(|s| s.at_ms <= start) else { return &[] };
-        let last = self.samples.iter().position(|s| s.at_ms >= end).unwrap_or(self.samples.len() - 1);
-        let around = &self.samples[first..=last.max(first)];
+        self.places(start, end).map_or(&[], |(first, last)| &self.samples[first..=last])
+    }
+
+    /// Where those samples are.
+    fn places(&self, start: u64, end: u64) -> Option<(usize, usize)> {
+        let first = self.samples.partition_point(|s| s.at_ms <= start).checked_sub(1)?;
+        let last = self.samples.partition_point(|s| s.at_ms < end).min(self.samples.len() - 1).max(first);
+        let around = &self.samples[first..=last];
         let tail = around.last().map_or(0, |s| end.saturating_sub(s.at_ms));
         let head = start.saturating_sub(around[0].at_ms);
         if head > MAX_GAP_MS || tail > MAX_GAP_MS || around.windows(2).any(|w| w[1].at_ms - w[0].at_ms > MAX_GAP_MS) {
-            return &[];
+            return None;
         }
-        around
+        Some((first, last))
+    }
+
+    /// Whether someone other than the people in samples `first` to `last` was on the call shortly
+    /// before or after.
+    fn others_near(&self, first: usize, last: usize) -> bool {
+        let shown = |i: usize, name: &str| self.samples[i].people.iter().any(|p| p.name == name);
+        let (from, to) = (self.samples[first].at_ms.saturating_sub(STILL_THERE_MS), self.samples[last].at_ms + STILL_THERE_MS);
+        let near = self.samples.partition_point(|s| s.at_ms < from)..self.samples.partition_point(|s| s.at_ms <= to);
+        self.samples[near].iter().flat_map(|s| &s.people).any(|p| !p.me && (first..=last).any(|i| !shown(i, &p.name)))
     }
 
     /// True when you were muted in Teams for the whole of `[start, end)`.
@@ -197,9 +231,10 @@ impl Timeline {
 
     /// The one other person unmuted for the whole of `[start, end)`, if exactly one was.
     pub fn alone(&self, start: u64, end: u64) -> Option<&str> {
-        let around = self.around(start, end);
+        let (from, to) = self.places(start, end)?;
+        let around = &self.samples[from..=to];
         let first = around.first()?.unmuted_others();
-        if first.len() != 1 || around.iter().any(|s| s.unmuted_others() != first) {
+        if first.len() != 1 || around.iter().any(|s| s.unmuted_others() != first) || self.others_near(from, to) {
             return None;
         }
         first.into_iter().next()
@@ -214,9 +249,10 @@ impl Timeline {
         let mut could: BTreeMap<usize, BTreeMap<&str, u64>> = BTreeMap::new();
         let mut muted: BTreeMap<usize, BTreeMap<&str, u64>> = BTreeMap::new();
         let mut alone: BTreeMap<usize, BTreeMap<&str, u64>> = BTreeMap::new();
-        for w in self.samples.windows(2).filter(|w| w[1].at_ms - w[0].at_ms <= MAX_GAP_MS) {
+        for (i, w) in self.samples.windows(2).enumerate().filter(|(_, w)| w[1].at_ms - w[0].at_ms <= MAX_GAP_MS) {
             let (a, b) = (w[0].unmuted_others(), w[1].unmuted_others());
             let (ma, mb) = (w[0].muted_others(), w[1].muted_others());
+            let one = if a.len() == 1 && a == b && !self.others_near(i, i + 1) { a.iter().next().copied() } else { None };
             for t in turns {
                 let o = t.end_ms.min(w[1].at_ms).saturating_sub(t.start_ms.max(w[0].at_ms));
                 if o == 0 {
@@ -229,8 +265,7 @@ impl Timeline {
                 for name in ma.intersection(&mb) {
                     *muted.entry(t.speaker).or_default().entry(name).or_default() += o;
                 }
-                if a.len() == 1 && a == b {
-                    let name = *a.iter().next().expect("one");
+                if let Some(name) = one {
                     *alone.entry(t.speaker).or_default().entry(name).or_default() += o;
                 }
             }
@@ -263,18 +298,19 @@ impl Timeline {
             out.insert(*voice, (name.clone(), Basis::Teams(*ms)));
             used.insert(name.clone());
         }
-        // 2. Voiceprints, unless Teams shows that person was muted while the voice spoke.
-        for (voice, name) in &clues.known {
-            let on_roster = roster.iter().find(|r| same_person(r, name));
-            let taken = used.contains(name) || on_roster.is_some_and(|r| used.contains(r));
-            if !out.contains_key(voice) && !taken && !ruled_out(*voice, name) {
-                out.insert(*voice, (name.clone(), Basis::Voiceprint));
-                used.insert(name.clone());
-                if let Some(r) = on_roster {
-                    used.insert(r.clone());
+        // 2. Voiceprints of people on the call, unless they were shown muted while the voice spoke.
+        let by_print = |on_call: bool, out: &mut BTreeMap<usize, (String, Basis)>, used: &mut BTreeSet<String>| {
+            for (voice, (name, like)) in &clues.known {
+                let on_roster = roster.iter().find(|r| same_person(r, name));
+                let taken = used.contains(name) || on_roster.is_some_and(|r| used.contains(r));
+                if (on_roster.is_some() || roster.is_empty()) == on_call && !out.contains_key(voice) && !taken && !ruled_out(*voice, name) {
+                    out.insert(*voice, (name.clone(), if on_call && *like >= SURE_VOICE { Basis::Voiceprint } else { Basis::PerhapsVoiceprint }));
+                    used.insert(name.clone());
+                    used.extend(on_roster.cloned());
                 }
             }
-        }
+        };
+        by_print(true, &mut out, &mut used);
         // 3. Less from Teams still beats working it out.
         for (voice, (name, ms)) in by_teams(false) {
             if !out.contains_key(voice) {
@@ -292,7 +328,16 @@ impl Timeline {
                 }
             }
         }
-        // 5. A voice like a named one, then whoever is left: a voice that only one remaining
+        // 5. A little from the app, or not all for one person.
+        for (voice, (name, ms)) in &clues.likely {
+            if !out.contains_key(voice) && !ruled_out(*voice, name) {
+                out.insert(*voice, (name.clone(), Basis::Perhaps(*ms)));
+                used.insert(name.clone());
+            }
+        }
+        // 6. A voiceprint of someone whose tile was never seen: perhaps a phone, perhaps someone alike.
+        by_print(false, &mut out, &mut used);
+        // 7. A voice like a named one, then whoever is left: a voice that only one remaining
         // person could have been. In that order, or a person's second voice would take the name
         // of whoever is left.
         loop {
@@ -473,7 +518,7 @@ mod tests {
     fn a_voiceprint_settles_who_is_who_when_two_are_unmuted() {
         let mut t = Timeline::default();
         fill(&mut t, 0, 60, &[me(true), p("Neha Kapoor", false), p("Vikram Rao", false), p("Sam", true)]);
-        let known = Clues { known: BTreeMap::from([(1, "Vikram".to_owned())]), ..Default::default() };
+        let known = Clues { known: BTreeMap::from([(1, ("Vikram".to_owned(), 0.8))]), ..Default::default() };
         let named = t.name_voices(&[turn(2, 20, 0), turn(20, 40, 1)], &known);
         assert_eq!(name(&named, 1), Some("Vikram"));
         assert_eq!(name(&named, 0), Some("Neha Kapoor"));
@@ -483,7 +528,7 @@ mod tests {
     fn a_voiceprint_of_someone_muted_at_the_time_is_not_used() {
         let mut t = Timeline::default();
         fill(&mut t, 0, 60, &[me(true), p("Neha", false), p("Sam", true)]);
-        let known = Clues { known: BTreeMap::from([(0, "Sam".to_owned())]), ..Default::default() };
+        let known = Clues { known: BTreeMap::from([(0, ("Sam".to_owned(), 0.8))]), ..Default::default() };
         let named = t.name_voices(&[turn(2, 30, 0)], &known);
         assert_eq!(name(&named, 0), Some("Neha"));
     }
@@ -572,7 +617,7 @@ mod tests {
         let turns = [turn(12, 40, 0)];
         let captioned = Clues { teams: teams(&[(0, "Asha", 20)]), ..Default::default() };
         assert_eq!(name(&t.name_voices(&turns, &captioned), 0), Some("Asha"));
-        let known = Clues { known: BTreeMap::from([(0, "Asha".to_owned())]), ..Default::default() };
+        let known = Clues { known: BTreeMap::from([(0, ("Asha".to_owned(), 0.8))]), ..Default::default() };
         assert_eq!(name(&t.name_voices(&turns, &known), 0), Some("Asha"));
     }
 
@@ -581,7 +626,7 @@ mod tests {
         let t = Timeline::default(); // the tiles could not be read at all
         let clues = Clues {
             teams: teams(&[(0, "Neha", 5), (1, "Vikram", 5)]),
-            known: BTreeMap::from([(1, "Asha".to_owned())]),
+            known: BTreeMap::from([(1, ("Asha".to_owned(), 0.8))]),
             ..Default::default()
         };
         let named = t.name_voices(&[turn(0, 6, 0), turn(6, 12, 1)], &clues);

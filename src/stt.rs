@@ -352,7 +352,7 @@ impl Transcriber {
                 !opts.vad && confidence < UNSURE && plain_words(&text).len() == 1 && voice() == Some(false)
             };
             if doubtful {
-                log::debug!("left out \"{text}\" ({confidence:.2} sure): Whisper writes that over silence");
+                log::debug!("left out \"{text}\" ({confidence:.2} sure): Whisper writes that over silence", text = crate::logfile::private(&text));
                 continue;
             }
             if opts.i_use && is_sentence_echo(&text, opts.words) {

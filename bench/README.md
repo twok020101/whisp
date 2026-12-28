@@ -32,3 +32,16 @@ left alone for three minutes, then measured for 30 seconds.
 whisp's agent was on, listening for its wake word, and its main speech model (about 1 GB) was not
 loaded. The app itself is a small part of the memory; most belongs to the engine, which keeps the
 wake word's model ready. One 30-second reading is too short to call the CPU difference real.
+
+## Questions across meetings
+
+`ask/make.py` writes made-up office meetings (English and Hindi, with guessed and unnamed voices) and
+15 questions about them; `ask/score.py` asks the questions and checks what came back. Nobody's real
+meetings are needed, and the config below keeps whisp away from yours.
+
+```bash
+python3 bench/ask/make.py /tmp/ask 40
+printf '[meeting]\nnotes_dir = "/tmp/ask"\nmy_name = "Kabir"\n' > /tmp/ask.toml
+python3 bench/ask/score.py target/release/whisp /tmp/ask /tmp/ask.toml --passages   # only what is found; no model
+python3 bench/ask/score.py target/release/whisp /tmp/ask /tmp/ask.toml              # answers from your model
+```

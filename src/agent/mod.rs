@@ -25,12 +25,15 @@ pub mod claude_code;
 mod commandline;
 mod commands;
 pub mod docs;
+mod early;
+pub mod everyday;
 mod floor;
 mod gesture;
 mod goes_on;
 pub mod instant;
 mod listen;
 pub mod mcp;
+pub mod meetings;
 pub mod meant;
 pub mod meanwhile;
 pub mod memory;
@@ -41,6 +44,7 @@ mod pill;
 pub mod policy;
 pub mod projects;
 pub mod question;
+pub mod refusals;
 pub mod screen_names;
 pub mod seen;
 pub mod shell;
@@ -53,6 +57,7 @@ mod cutin;
 pub(crate) mod ears;
 pub mod wake;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -129,6 +134,8 @@ impl Core {
             cancel,
             meanwhile: Default::default(),
             question: Default::default(),
+            notes_dir: cfg.meeting.notes_dir.clone(),
+            my_name: cfg.meeting.my_name.clone(),
         });
         // The app map is read from its file at once and rescanned when a day old.
         *tools.apps.write().unwrap_or_else(|e| e.into_inner()) = appmap::AppMap::load_or_scan(&app_file, &home);
@@ -155,6 +162,14 @@ impl Core {
         let did = std::mem::take(&mut *self.did.lock().unwrap_or_else(|e| e.into_inner()));
         let did = if did.is_empty() { String::new() } else { format!(" Since your last turn whisp itself, at the user's spoken request, {}.", shell::clip(&did.join("; "), 400)) };
         format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}{did}</context>\n")
+    }
+
+    /// What a rule did, for the brain's next turn.
+    fn keep_done(&self, done: &instant::Done) {
+        let mut did = self.did.lock().unwrap_or_else(|e| e.into_inner());
+        did.push(done.what.clone());
+        let extra = did.len().saturating_sub(8);
+        did.drain(..extra);
     }
 
     /// Runs one request through the brain. Falls back from Claude Code to Bedrock once when
@@ -198,7 +213,7 @@ fn known_people(profiles: &crate::profiles::Profiles, voices: &crate::voices::Vo
     let mut out: Vec<String> = Vec::new();
     for name in by_meetings.into_iter().map(|(n, _)| n).chain(voices.voices.keys()) {
         let name = name.split(" (").next().unwrap_or(name).trim();
-        if name.is_empty() || crate::voices::is_placeholder(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+        if name.is_empty() || crate::voices::wants_a_name(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
             continue;
         }
         out.push(name.to_owned());
@@ -331,7 +346,7 @@ impl Hearing {
             Default::default()
         });
         if whose != Is::Them && sure < SURE_WORDS && !text.is_empty() {
-            log::info!("agent: unsure words ({sure:.2}) in a voice that may be anybody's: \"{text}\" taken as noise");
+            log::info!("agent: unsure words ({sure:.2}) in a voice that may be anybody's: \"{text}\" taken as noise", text = crate::logfile::private(&text));
             return String::new();
         }
         text
@@ -348,7 +363,7 @@ impl Hearing {
     fn whole_request(&self, text: &str, crowded: bool) -> Option<String> {
         self.request(text).or_else(|| {
             let asked = wake::nameless(text).filter(|_| !crowded)?;
-            log::info!("agent: called by its name, which isn't in what was read: \"{asked}\" taken as asked");
+            log::info!("agent: called by its name, which isn't in what was read: \"{asked}\" taken as asked", asked = crate::logfile::private(&asked));
             Some(asked)
         })
     }
@@ -401,6 +416,7 @@ fn begin(hearing: &Hearing, mic: &SharedBuffer) -> Begin {
         by_words: cfg.agent.flexible_pause,
         patience_s: None,
         names: cfg.agent.wake_words.clone(),
+        early: cfg.agent.early_start && !hearing.answer,
     }
 }
 
@@ -424,8 +440,25 @@ pub fn heard_dir() -> PathBuf {
     dir().join("heard")
 }
 
-/// Keeps a request's recording on this Mac, so "it dropped a word" can be checked afterwards:
-/// was the word in the audio, and did the voice filter cut it? Only the newest few stay.
+/// Deletes the recordings kept while `[logs] words` was on, or by a whisp before 2.10.
+fn forget_heard(folder: &Path) {
+    for f in heard_files(folder) {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+fn heard_files(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "wav") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("heard-")))
+        .collect()
+}
+
+/// Keeps a request's recording on this Mac (`[logs] words`), so "it dropped a word" can be checked
+/// afterwards: was the word in the audio, and did the voice filter cut it? Only the newest few stay.
 fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>) -> Option<PathBuf> {
     if audio.is_empty() || std::fs::create_dir_all(folder).is_err() {
         return None;
@@ -436,12 +469,7 @@ fn keep_heard(folder: &Path, audio: &[f32], now: chrono::DateTime<chrono::Local>
         return Some(file);
     }
     crate::audio::save_wav(&file, crate::audio::WHISPER_RATE, audio).ok()?;
-    let mut kept: Vec<PathBuf> = std::fs::read_dir(folder)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "wav") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("heard-")))
-        .collect();
+    let mut kept = heard_files(folder);
     kept.sort();
     let extra = kept.len().saturating_sub(HEARD_KEPT);
     for old in &kept[..extra] {
@@ -478,12 +506,12 @@ fn hear(cfg: &Config, stt: &Transcriber, sound: &[f32], called: bool) -> Result<
     let text = dictionary::apply(&text, dict);
     // Near-silence can come back as a run of the hints; five or more in a row is never a request.
     if text.split_whitespace().count() >= 5 && stt::is_prompt_echo(&text, &words) {
-        log::info!("agent: only the hint words (\"{text}\"), taken as noise");
+        log::info!("agent: only the hint words (\"{text}\"), taken as noise", text = crate::logfile::private(&text));
         return Ok(Default::default());
     }
     let kept = without_noise(&text);
     if kept.is_empty() && !text.is_empty() {
-        log::info!("agent: not a request, only \"{text}\"");
+        log::info!("agent: not a request, only \"{text}\"", text = crate::logfile::private(&text));
     }
     Ok((kept, stt::mean_confidence(&pieces)))
 }
@@ -849,7 +877,7 @@ impl Drop for Clear<'_> {
 
 impl Front for VoiceFront {
     fn acting(&self, what: &str) {
-        log::info!("agent: {what}");
+        log::info!("agent: {what}", what = crate::logfile::private(&what));
         // Stopped: its last step is not shown as work going on.
         if !self.cancel.load(Ordering::Relaxed) {
             show_work(pill::acting(what, &pill::key()));
@@ -859,7 +887,7 @@ impl Front for VoiceFront {
     /// Asks twice, then the question stands. Only a clear yes is one: silence, other people's talk
     /// and anything unclear answer nothing.
     fn confirm(&self, what: &str, question: &Question) -> Reply {
-        log::info!("agent asks: {what}");
+        log::info!("agent asks: {what}", what = crate::logfile::private(&what));
         let asking = |on: bool| self.asking.store(on, Ordering::Relaxed);
         asking(true);
         let _asking = Clear(&self.asking);
@@ -1021,7 +1049,7 @@ impl VoiceFront {
         };
         let answer = meant::answer(&said, how, *loud, what);
         let settled = how != How::Unasked(Is::Unsure) || settles(answer, *before, *loud, self.around.knows());
-        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}{}", if settled { "" } else { ", if it is said again" });
+        log::info!("agent: the answer was \"{said}\" ({how:?}, others talking: {loud}): {answer:?}{}", if settled { "" } else { ", if it is said again" }, said = crate::logfile::private(&said));
         *before = Some(answer);
         if answer == Answer::Unclear || !settled {
             return None;
@@ -1056,6 +1084,7 @@ impl Front for TerminalFront {
 
 /// `whisp ask "…"`: one typed request, the answer printed as it comes (and spoken with `say`).
 pub fn ask(cfg: Arc<Config>, text: &str, say: bool, rt: &'static Runtime) -> Result<()> {
+    crate::managed::agent_allowed(&cfg)?;
     let setup = Instant::now();
     let (notes_tx, notes) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
@@ -1103,9 +1132,27 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
             }
         }
     };
-    let input = format!("{}{text}", core.context());
     core.tools.policy.seen.heard(text);
     activity::log().begin("typed", text);
+    let mut ready = String::new();
+    if core.cfg.agent.instant && instant::by_rule(text) {
+        match instant::run(text, &core.tools) {
+            Some(instant::Ran::Done(done)) => {
+                activity::log().add(activity::Kind::Answer, &done.say, "", false);
+                core.keep_done(&done);
+                println!("{}", if done.say.is_empty() { &done.what } else { &done.say });
+                eprintln!("  (by rule, without a model, in {} ms)", started.elapsed().as_millis());
+                return Ok(());
+            }
+            Some(instant::Ran::Tried(note)) => {
+                ready = format!("<tried>{note}</tried>\n");
+                core.tools.meanwhile.new_reply();
+            }
+            None => {}
+        }
+    }
+    ready.push_str(&everyday::head_start(text, &core.tools).unwrap_or_default());
+    let input = format!("{}{ready}{text}", core.context());
     let result = core.turn(&input, &mut out, cancel);
     match &result {
         Ok(said) => activity::log().add(activity::Kind::Answer, said, "", false),
@@ -1152,6 +1199,8 @@ enum Event {
     /// Listen for a request now, hands-free (from whisp's window).
     Listen,
     Heard(Words),
+    /// What was said so far in the recording with this id, and whether they have said nothing since.
+    SoFar(u64, String, bool),
     /// What the microphone of the recording with this id hears after the request.
     GoesOn(u64, goes_on::News),
     /// The user started talking while whisp spoke: what they said so far, and the microphone.
@@ -1251,6 +1300,7 @@ impl Switch {
     /// Starts the agent with these settings, and its shortcut. A shortcut that cannot be used
     /// comes back as a problem; the agent runs anyway (the wake word and whisp's window reach it).
     pub fn start(&self, cfg: Arc<Config>) -> Result<Option<String>> {
+        crate::managed::agent_allowed(&cfg)?;
         let mut handle = self.handle();
         if handle.is_some() {
             return Ok(None);
@@ -1665,6 +1715,8 @@ struct Session {
     stopped: Option<Stopped>,
     /// The request before this, while its microphone is still open.
     goes_on: Option<goes_on::GoingOn>,
+    /// What is worked on while it is still being said.
+    early: Option<early::Early>,
     /// Whose request it is, and whether a word may come unasked: what its listeners go by.
     around: Arc<Around>,
 }
@@ -1797,6 +1849,7 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
         pausing: None,
         stopped: None,
         goes_on: None,
+        early: None,
         around,
     };
     std::thread::Builder::new().name("whisp-agent".into()).spawn(move || session.run(rx))?;
@@ -1816,7 +1869,7 @@ fn unasked(cfg: &Arc<Config>, stt: &Arc<Transcriber>, around: &Arc<Around>) -> o
         };
         let text = read_unasked(said, &cfg.agent.wake_words, &read)?;
         let counts = around.for_whisp(&text, said.voice, &cfg.agent.wake_words);
-        log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" });
+        log::info!("agent: overheard \"{text}\" ({:?}, {} ms){}", said.voice, started.elapsed().as_millis(), if counts { "" } else { ", not for whisp" }, text = crate::logfile::private(&text));
         counts.then_some(text)
     })
 }
@@ -1842,7 +1895,7 @@ fn read_unasked(said: &Said, names: &[String], read: &dyn Fn(&[String]) -> Optio
     let hints: Vec<String> = meant::HINDI_STOPS.iter().map(|w| (*w).to_owned()).collect();
     let stop = read(&hints).filter(|(_, sure)| *sure >= SURE_STOP).and_then(|(again, _)| meant::hindi_stop(&again));
     if let Some(stop) = stop {
-        log::info!("agent: \"{text}\" read again with stops as hints: \"{stop}\"");
+        log::info!("agent: \"{text}\" read again with stops as hints: \"{stop}\"", text = crate::logfile::private(&text), stop = crate::logfile::private(&stop));
     }
     Some(stop.map_or(text, str::to_owned))
 }
@@ -1948,6 +2001,7 @@ impl Session {
                         self.half_heard(words);
                     }
                 }
+                Event::SoFar(id, text, paused) => self.so_far(id, &text, paused),
                 Event::GoesOn(id, news) => self.on_news(id, news),
                 Event::Finished(id) | Event::Silent(id) if self.recording.as_ref().is_some_and(|r| r.id == id) => {
                     let Some(rec) = self.recording.take() else { continue };
@@ -2006,6 +2060,7 @@ impl Session {
                 }
                 Event::WakeOn(listener) => self._wake = Some(listener),
             }
+            self.settle_early();
             // The card shows the work for as long as there is any, and what comes after it.
             if self.working.is_none() && self.recording.is_none() && self.hearing == 0 {
                 overlay::work(None);
@@ -2034,10 +2089,10 @@ impl Session {
         // A voice it can't tell may stop the work, no more: a change must be theirs.
         let now = Now { doing: Doing::Working, how: How::Unasked(voice), again: false, more: false };
         if voice == Is::Unsure && matches!(meant::meant(&text, now), Meant::Change { .. }) {
-            log::info!("agent: \"{text}\" may be a change, but not surely yours");
+            log::info!("agent: \"{text}\" may be a change, but not surely yours", text = crate::logfile::private(&text));
             return;
         }
-        log::info!("agent: \"{text}\" while it worked ({voice:?})");
+        log::info!("agent: \"{text}\" while it worked ({voice:?})", text = crate::logfile::private(&text));
         self.close_ear();
         self.on_heard(Words { kind: Kind::CutIn, text: Some(text), whose: voice, stops: self.stops });
     }
@@ -2077,7 +2132,7 @@ impl Session {
 
     /// Says something on the card in passing. The work and the voice go on.
     fn aside(&self, text: &str) {
-        log::info!("agent: on the card: {text}");
+        log::info!("agent: on the card: {text}", text = crate::logfile::private(&text));
         if self.working.is_none() {
             sorry(text);
         } else if overlay_on() {
@@ -2099,6 +2154,7 @@ impl Session {
         if let Some(w) = self.working.take() {
             w.cancel.store(true, Ordering::Relaxed);
         }
+        self.drop_early();
         self.current.store(0, Ordering::SeqCst);
         self._wake = None;
         self.busy.store(false, Ordering::Relaxed);
@@ -2175,6 +2231,7 @@ impl Session {
         self.close_ear();
         if let Some(rec) = self.recording.take() {
             log::info!("agent: not sent");
+            self.drop_early();
             if rec.kind == Kind::More {
                 self.end_pause();
             }
@@ -2208,6 +2265,7 @@ impl Session {
         }
         self.stops += 1;
         self.close_ear();
+        self.drop_early();
         // Nobody's turn any more: a request still waiting for the brain sees it and never starts.
         self.current.store(0, Ordering::SeqCst);
         if let Some(w) = &self.working {
@@ -2322,7 +2380,7 @@ impl Session {
             Kind::More | Kind::FollowUp | Kind::CutIn => How::Unasked(whose),
         };
         if kind == Kind::CutIn && self.cut_off.as_ref().is_some_and(|saying| echoes(&text, saying)) {
-            log::info!("agent: that was whisp itself (\"{text}\"), so it goes on talking");
+            log::info!("agent: that was whisp itself (\"{text}\"), so it goes on talking", text = crate::logfile::private(&text));
             self.go_on();
             return;
         }
@@ -2365,7 +2423,7 @@ impl Session {
             // The task hears of it, with the doubt. Only the asker throws it away for something else.
             meant = Meant::Change { sure: false };
         }
-        log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}");
+        log::info!("agent: \"{text}\" ({how:?}) while {doing:?}: {meant:?}", text = crate::logfile::private(&text));
         let ends_it = matches!(meant, Meant::Stop | Meant::Instead | Meant::Quiet { .. });
         let answers_as = if guessed { How::Unasked(whose) } else { how };
         if how.called() && !ends_it && self.answers(&text, answers_as) {
@@ -2405,7 +2463,12 @@ impl Session {
                 self.aside("Waiting for the rest");
                 self.listen_for_more();
             }
-            Meant::Change { sure } => self.change(kind, text, sure, whose, by),
+            Meant::Change { sure } => {
+                if sure {
+                    crate::stats::note(crate::stats::Noted::AgentCorrected);
+                }
+                self.change(kind, text, sure, whose, by);
+            }
             Meant::GoOn if self.pausing.is_some() => {
                 self.end_pause();
                 self.go_on();
@@ -2570,12 +2633,12 @@ impl Session {
         let read = move |sound: &[f32]| {
             let whose = me.whose(sound);
             let text = me.words(sound, whose);
-            log::info!("agent: read at a pause: \"{text}\"");
+            log::info!("agent: read at a pause: \"{text}\"", text = crate::logfile::private(&text));
             let first = me.request(&text).and_then(|request| instant::opens_first(&request)).filter(|_| early && whose == Is::Them && !over.load(Ordering::Relaxed));
             let mut opened = opened.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(app) = first.filter(|app| opened.as_deref() != Some(app)) {
                 if let Some(done) = instant::open_app(&app, &core.tools) {
-                    log::info!("agent: {} while you were still speaking", done.what);
+                    log::info!("agent: {} while you were still speaking", crate::logfile::private(&done.what));
                     core.did.lock().unwrap_or_else(|e| e.into_inner()).push(format!("{} while they were still speaking", done.what));
                     *opened = Some(app);
                 }
@@ -2646,13 +2709,15 @@ impl Session {
                 // Whatever goes wrong in here, the session hears that this is over.
                 let mut tell = Tell(tx, Some(Words { kind, text: Some(String::new()), whose: Is::Unsure, stops }));
                 let mut listen = listen.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(file) = keep_heard(&heard_dir(), &[listen.lead(), &all].concat(), chrono::Local::now()) {
+                if !hearing.cfg.logs.words {
+                    forget_heard(&heard_dir());
+                } else if let Some(file) = keep_heard(&heard_dir(), &[listen.lead(), &all].concat(), chrono::Local::now()) {
                     log::info!("agent recording kept: {}", file.display());
                 }
                 let (sound, read) = listen.end(&all, ended);
                 let whose = hearing.whose(&sound);
                 let text = read.unwrap_or_else(|| hearing.words(&sound, whose));
-                log::info!("agent heard ({:.1} s of it, {whose:?}, {} ms): {text}", sound.len() as f32 / audio::WHISPER_RATE as f32, started.elapsed().as_millis());
+                log::info!("agent heard ({:.1} s of it, {whose:?}, {} ms): {text}", sound.len() as f32 / audio::WHISPER_RATE as f32, started.elapsed().as_millis(), text = crate::logfile::private(&text));
                 let (around, cfg) = (&hearing.around, &hearing.cfg);
                 if kind.asks() {
                     let (how, mic) = match (kind, ended) {
@@ -2686,8 +2751,10 @@ impl Session {
 
     /// Starts a request on a worker thread. What was going on is put aside for "carry on"; only
     /// "stop and …" does that to a task whose model is still at work.
-    fn begin(&mut self, mut input: Input) {
+    fn begin(&mut self, input: Input) {
         self.end_pause();
+        // It may be at it already, since before they had finished.
+        let Some(mut input) = self.take_up_early(input) else { return };
         let goes_on = matches!(&input, Input::Heard(request) if request.goes_on);
         let (doubt, asked, steps) = match &input {
             Input::Heard(Request { kind, text, doubt, resumes, .. }) => match resumes {
@@ -2729,27 +2796,29 @@ impl Session {
         self.speaker.release(Hold::Listening);
         // The tools share one cancel flag; the new request clears it once the old one has let
         // go of the brain (it stops within moments).
-        let cancel = self.cancel.clone();
-        let hushed = Arc::new(AtomicBool::new(false));
-        let work = Worker {
+        let work = self.worker(id);
+        self.working = Some(Working { id, cancel: work.cancel.clone(), asked, doubts, hushed: work.hushed.clone(), doubt: doubt.is_some() });
+        std::thread::Builder::new().name("whisp-agent-turn".into()).spawn(move || work.run(|w| w.handle(input))).ok();
+    }
+
+    fn worker(&self, id: u64) -> Worker {
+        Worker {
             cfg: self.cfg.clone(),
             core: self.core.clone(),
             speaker: self.speaker.clone(),
             quiet: self.quiet.clone(),
-            hushed: hushed.clone(),
-            cancel: cancel.clone(),
+            hushed: Arc::new(AtomicBool::new(false)),
+            cancel: self.cancel.clone(),
             tx: self.tx.clone(),
             current: self.current.clone(),
             asked: self.asked.clone(),
             id,
-        };
-        self.working = Some(Working { id, cancel, asked, doubts, hushed, doubt: doubt.is_some() });
-        std::thread::Builder::new().name("whisp-agent-turn".into()).spawn(move || work.run(input)).ok();
+        }
     }
 
     /// Tells the user about background tasks once nothing else is going on.
     fn pass_on_notes(&mut self) {
-        if self.waiting_notes.is_empty() || self.recording.is_some() || self.working.is_some() {
+        if self.waiting_notes.is_empty() || self.recording.is_some() || self.working.is_some() || self.early.is_some() {
             return;
         }
         let notes = std::mem::take(&mut self.waiting_notes);
@@ -2864,6 +2933,10 @@ fn meter(
             Step::Read(asked) => {
                 let only_named = asked.as_deref() == Some("") && !listen.spoke();
                 words = asked.unwrap_or_default();
+                let sure = if listen.cuts_a_word() { early::whole_words(&words) } else { &words };
+                if !sure.is_empty() {
+                    let _ = tx.send(Event::SoFar(id, sure.to_owned(), listen.all_read()));
+                }
                 if only_named && std::mem::take(&mut chime) {
                     platform::play_sound("Tink");
                 }
@@ -2914,8 +2987,8 @@ impl Worker {
         self.current.load(Ordering::SeqCst) == 0
     }
 
-    fn run(self, input: Input) {
-        let listen = self.handle(input).unwrap_or_else(|e| {
+    fn run(self, work: impl FnOnce(&Self) -> Result<bool>) {
+        let listen = work(&self).unwrap_or_else(|e| {
             log::error!("agent: {e:#}");
             if self.stopped() {
                 return false;
@@ -2968,18 +3041,44 @@ impl Worker {
         }
     }
 
-    /// Runs one request. True when whisp should listen for a reply afterwards.
-    fn handle(&self, input: Input) -> Result<bool> {
-        // Wait until the brain is free (an earlier request was cut off and is winding down),
-        // then this request owns the cancel flag.
+    /// Keeps and shows what a rule did. True when something was told, and a reply may come.
+    fn done_by_rule(&self, done: instant::Done, took: Duration) -> bool {
+        let took = took.as_millis();
+        if !done.kept {
+            activity::log().add(activity::Kind::Step, &done.what, "", false);
+        }
+        activity::log().add(activity::Kind::Answer, &done.say, &format!("by rule, without the model, in {took} ms"), false);
+        self.core.keep_done(&done);
+        if !done.say.is_empty() {
+            self.say_now(&done.say);
+            return self.still_wanted();
+        }
+        if overlay_on() {
+            let text = if done.declined { "Not sent" } else { "Done" };
+            overlay::flash(overlay::State { phase: overlay::Phase::Done, text: text.into(), title: "whisp".into(), ..Default::default() }, Duration::from_millis(900));
+        }
+        false
+    }
+
+    /// Waits until the brain is free (an earlier request was cut off and is winding down), then this
+    /// request owns the cancel flag. False when nobody wants it any more.
+    fn my_turn(&self) -> bool {
         drop(self.core.brain.lock());
         if !self.still_wanted() {
-            return Ok(false);
+            return false;
         }
         self.cancel.store(false, Ordering::Relaxed);
         // Stopped in between: that stop's cancel was just cleared, so put it back.
         if self.stopped() {
             self.cancel.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    /// Runs one request. True when whisp should listen for a reply afterwards.
+    fn handle(&self, input: Input) -> Result<bool> {
+        if !self.my_turn() {
             return Ok(false);
         }
         if let Input::Rest(left) = &input {
@@ -2997,43 +3096,64 @@ impl Worker {
             Input::Heard(r) => r.resumes.as_ref().and_then(|s| s.asked.as_ref()).map_or_else(|| r.text.clone(), |(_, asked)| asked.clone()),
             Input::Note(_) | Input::Rest(_) => String::new(),
         };
-        // A plain command ("open Chrome", "next tab") is done by rule, with no wait for the
-        // model. Not in a meeting, not when it was said over an answer or may not be for whisp,
-        // and not when it goes on with something: those need thought.
-        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on: false, .. }) = &input {
-            let started = Instant::now();
-            if let Some(done) = (self.cfg.agent.instant && !asked).then(|| instant::run(text, &self.core.tools)).flatten() {
-                let took = started.elapsed().as_millis();
-                activity::log().begin(kind.source(), text);
-                activity::log().add(activity::Kind::Step, &done.what, &format!("by rule, without the model, in {took} ms"), false);
-                activity::log().add(activity::Kind::Answer, "", &format!("done in {took} ms"), false);
-                let mut did = self.core.did.lock().unwrap_or_else(|e| e.into_inner());
-                did.push(done.what);
-                let extra = did.len().saturating_sub(8);
-                did.drain(..extra);
-                drop(did);
-                if overlay_on() {
-                    overlay::flash(overlay::State { phase: overlay::Phase::Done, text: "Done".into(), title: "whisp".into(), ..Default::default() }, Duration::from_millis(900));
+        // A plain command ("open Chrome", "next tab", "play Tum Hi Ho") is done by rule, with no
+        // wait for the model. Not in a meeting, not when it was said over an answer or may not be
+        // for whisp, and not when it goes on with something: those need thought.
+        // Before the rules below: what they run is judged by it too.
+        if let Input::Heard(Request { text, doubt: None, .. }) = &input {
+            self.core.tools.policy.seen.heard(text);
+        }
+        let mut begun = false;
+        let mut ready = String::new();
+        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on, .. }) = &input {
+            let by_rule = instant::by_rule(text);
+            if self.cfg.agent.instant && !goes_on && (by_rule || !asked) {
+                if by_rule {
+                    // Its steps belong to it, and some of them take a moment.
+                    activity::log().begin(kind.source(), text);
+                    begun = true;
+                    show_work(pill::thinking(&heard, &pill::key()));
                 }
-                return Ok(false);
+                let started = Instant::now();
+                let ran = instant::run(text, &self.core.tools);
+                if self.cancel.load(Ordering::Relaxed) || !self.still_wanted() {
+                    if let Some(instant::Ran::Done(done)) = &ran {
+                        self.core.keep_done(done);
+                    }
+                    return Ok(false);
+                }
+                match ran {
+                    Some(instant::Ran::Done(done)) => {
+                        if !begun {
+                            activity::log().begin(kind.source(), text);
+                        }
+                        return Ok(self.done_by_rule(done, started.elapsed()));
+                    }
+                    Some(instant::Ran::Tried(note)) => {
+                        ready = format!("<tried>{note}</tried>\n");
+                        // What was said meanwhile goes along here; the model's own steps may run.
+                        self.core.tools.meanwhile.new_reply();
+                    }
+                    None => {}
+                }
+            }
+            if let Some(more) = everyday::head_start(text, &self.core.tools) {
+                ready.push_str(&more);
             }
         }
         let doubt = matches!(&input, Input::Heard(r) if r.doubt.is_some());
         let request = match input {
             Input::Heard(Request { kind, text, call, over, resumes, goes_on, .. }) => {
-                if !doubt {
-                    self.core.tools.policy.seen.heard(&text);
-                }
                 if goes_on {
                     activity::log().add(activity::Kind::Request, &text, "", false);
-                } else {
+                } else if !begun {
                     activity::log().begin(kind.source(), &text);
                 }
                 let goes_on = if goes_on { goes_on::NOTE } else { "" };
                 let call = call.map(|c| format!("<meeting>{c}</meeting>\n")).unwrap_or_default();
                 let over = over.map(|o| if doubt { maybe_note(&o) } else { cut_in_note(&o) }).unwrap_or_else(|| if doubt { maybe_note("") } else { String::new() });
                 let resumes = resumes.map(|s| carry_on_note(&s)).unwrap_or_default();
-                format!("{}{call}{over}{resumes}{goes_on}<heard>{text}</heard>", self.core.context())
+                format!("{}{call}{over}{resumes}{goes_on}{ready}<heard>{text}</heard>", self.core.context())
             }
             Input::Note(note) => {
                 // What a task printed, or an answer from a project's files.
@@ -3048,13 +3168,21 @@ impl Worker {
             return Ok(false);
         }
         // The answer these words were said over, while nothing has come of them.
-        let old_answer = std::cell::Cell::new(doubt && self.speaker.speaking());
-        if !old_answer.get() {
+        let old_answer = doubt && self.speaker.speaking();
+        if !old_answer {
             show_work(pill::thinking(&heard, &pill::key()));
         }
+        self.answer(doubt, old_answer, |out, _| Ok(Some((self.core.turn(&request, out, &self.cancel)?, asked))))
+    }
+
+    /// Says and shows what the model answers, until it is done. `begin` gives it the request, and gives back
+    /// what it said and whether they asked for an answer; it may set the moment they had finished asking. None:
+    /// there was no request after all.
+    fn answer(&self, doubt: bool, old_answer: bool, begin: impl FnOnce(&mut dyn FnMut(&str), &Cell<Instant>) -> Result<Option<(String, bool)>>) -> Result<bool> {
+        let old_answer = Cell::new(old_answer);
         let mut splitter = Splitter::default();
         let mut shown = String::new();
-        let started = Instant::now();
+        let started = Cell::new(Instant::now());
         let mut first = None;
         // Once they have moved on, nothing more of this answer is said or shown.
         let over = || self.cancel.load(Ordering::Relaxed) || !self.still_wanted();
@@ -3063,7 +3191,7 @@ impl Worker {
                 return;
             }
             if first.is_none() && !piece.trim().is_empty() {
-                first = Some(started.elapsed());
+                first = Some(started.get().elapsed());
                 if old_answer.replace(false) {
                     self.speaker.stop();
                     self.speaker.release(Hold::Waiting);
@@ -3080,7 +3208,7 @@ impl Worker {
             }
             self.show_answer(&shown);
         };
-        let mut said = self.core.turn(&request, &mut out, &self.cancel)?;
+        let Some((mut said, asked)) = begin(&mut out, &started)? else { return Ok(false) };
         if asked && said.trim().is_empty() && !self.cancel.load(Ordering::Relaxed) && self.still_wanted() {
             // A question answered with silence ("check if I have unread mail" → Outlook opens,
             // nothing said): opening the app was a step, not the answer. Asked once more.
@@ -3100,7 +3228,7 @@ impl Worker {
         }
         let stopped = over();
         if !stopped {
-            activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.elapsed().as_secs_f32()), false);
+            activity::log().add(activity::Kind::Answer, &said, &format!("first words after {:.1} s, done in {:.1} s", first.unwrap_or_default().as_secs_f32(), started.get().elapsed().as_secs_f32()), false);
         }
         if let Some(rest) = splitter.finish() {
             if self.speaks() && !stopped {
@@ -3110,7 +3238,8 @@ impl Worker {
         log::info!(
             "agent answered (first words {:.1} s, all {:.1} s): {said}",
             first.unwrap_or_default().as_secs_f32(),
-            started.elapsed().as_secs_f32()
+            started.get().elapsed().as_secs_f32(),
+            said = crate::logfile::private(&said)
         );
         if doubt && said.trim().is_empty() {
             // Not for whisp after all: no tick, and the answer it was said over goes on.
@@ -3301,6 +3430,10 @@ pub fn wanted_models(cfg: &Config) -> Vec<crate::models::ModelFile> {
 }
 
 #[cfg(test)]
+mod early_eval;
+#[cfg(test)]
+mod early_tests;
+#[cfg(test)]
 mod office_tests;
 #[cfg(test)]
 mod wiring_tests;
@@ -3372,7 +3505,7 @@ mod tests {
         session_in(name, speak, Around::default(), brain)
     }
 
-    fn session_in(name: &str, speak: bool, around: Around, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
+    pub(super) fn session_in(name: &str, speak: bool, around: Around, brain: impl FnOnce(Arc<Toolbox>) -> Box<dyn Brain>) -> (Session, Receiver<Event>) {
         let mut cfg = Config::default();
         cfg.agent.speak = speak;
         cfg.dictation.sounds = false;
@@ -3436,6 +3569,7 @@ mod tests {
             pausing: None,
             stopped: None,
             goes_on: None,
+            early: None,
             around,
         };
         (session, rx)
@@ -3448,6 +3582,8 @@ mod tests {
         Say(&'static str),
         /// End the turn.
         Finish,
+        /// The model can't be reached.
+        Fail,
     }
 
     /// A brain that takes its orders from the test, and tells it what it was asked and what its
@@ -3463,6 +3599,7 @@ mod tests {
             "puppet".into()
         }
         fn turn(&mut self, user: &str, out: &mut dyn FnMut(&str), cancel: &AtomicBool) -> Result<String> {
+            self.tools.meanwhile.new_reply();
             let _ = self.told.send(format!("asked: {user}"));
             let mut said = String::new();
             let started = Instant::now();
@@ -3478,6 +3615,7 @@ mod tests {
                         out(text);
                         said.push_str(text);
                     }
+                    Ok(Order::Fail) => return Err(anyhow::anyhow!("no connection")),
                     // The test is over: without this it asked again, without a pause, for half a minute.
                     Ok(Order::Finish) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -4079,6 +4217,9 @@ mod tests {
         assert_eq!(names.len(), HEARD_KEPT);
         assert_eq!(names[0], format!("heard-{}.wav", (start + chrono::Duration::seconds(3)).format("%Y%m%d-%H%M%S")));
         assert!(keep_heard(&folder, &[], start).is_none());
+        std::fs::write(folder.join("other.wav"), "").unwrap();
+        forget_heard(&folder);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "only recordings of requests go");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

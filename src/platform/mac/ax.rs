@@ -275,13 +275,13 @@ impl Walk {
 }
 
 /// A second owner of the same element.
-fn retained(el: &Element) -> Element {
+pub(super) fn retained(el: &Element) -> Element {
     unsafe { CFRetain(el.0 as CFTypeRef) };
     Element(el.0)
 }
 
 /// Text of a string, boolean or number attribute (a checkbox's value is 0 or 1).
-fn value_text(v: &CFType) -> Option<String> {
+pub(super) fn value_text(v: &CFType) -> Option<String> {
     if let Some(t) = as_text(v) {
         return Some(t);
     }
@@ -296,7 +296,7 @@ fn value_text(v: &CFType) -> Option<String> {
 }
 
 /// The AXUIElements an array attribute holds.
-fn element_list(value: Option<CFType>) -> Vec<Element> {
+pub(super) fn element_list(value: Option<CFType>) -> Vec<Element> {
     let Some(value) = value else { return Vec::new() };
     if !value.instance_of::<CFArray>() {
         return Vec::new();
@@ -317,7 +317,7 @@ fn element_list(value: Option<CFType>) -> Vec<Element> {
 }
 
 /// The AXUIElement a single-element attribute holds (the menu bar).
-fn element_one(value: Option<CFType>) -> Option<Element> {
+pub(super) fn element_one(value: Option<CFType>) -> Option<Element> {
     let value = value?;
     let ptr = value.as_CFTypeRef();
     if unsafe { CFGetTypeID(ptr) } != unsafe { AXUIElementGetTypeID() } {

@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use super::paths::{loose, place, secret_touch};
+use super::paths::{loose, percent, place, secret_touch};
 use super::policy::{is_terminal, short, Policy, Verdict};
 
 /// Sites whose owners are no strangers: what is put in an address there reaches nobody who could
@@ -66,9 +66,35 @@ fn well_known(host: &str, address: &str) -> bool {
     // These pass the visitor, or what they typed, on to a stranger.
     let lower = address.to_lowercase();
     let path = lower.split_once("://").map_or(lower.as_str(), |(_, r)| r).split_once('/').map_or("", |(_, p)| p);
+    // A new mail to look over, like `mailto:`; links in its text lead nowhere by themselves.
+    if gmail_draft(&lower) {
+        return true;
+    }
     let onward = ["url?", "redirect", "forms/", "amp/", "l.php", "translate?", "safety/go"].iter().any(|p| path.contains(p));
     let query = lower.split_once('?').map_or("", |(_, q)| q);
     !onward && !query.contains("http:") && !query.contains("https:") && !query.contains("%3a%2f%2f") && !query.contains("://")
+}
+
+/// Whether every field after the `?` is one of these, each at most once. An `&` inside a text has
+/// to be written as `%26`, so one that isn't starts a field nobody knows.
+fn only_fields(query: &str, known: &[&str]) -> bool {
+    let names: Vec<String> = query.split('&').filter(|f| !f.is_empty()).map(|f| percent(f.split('=').next().unwrap_or(""))).collect();
+    names.iter().enumerate().all(|(i, n)| known.contains(&n.as_str()) && !names[..i].contains(n))
+}
+
+/// Gmail's page for a new mail, and nothing in the address but the mail.
+fn gmail_draft(lower: &str) -> bool {
+    let Some(query) = lower.strip_prefix("https://mail.google.com/mail/?") else { return false };
+    !query.contains('#') && query.split('&').any(|f| f == "view=cm") && only_fields(query, &["view", "fs", "tf", "to", "cc", "bcc", "su", "body"])
+}
+
+/// A `mailto:` with nothing in it but a mail: no file put into it, also for an app that decodes
+/// the address twice.
+fn plain_mailto(lower: &str) -> bool {
+    let query = lower.split_once('?').map_or("", |(_, q)| q);
+    let twice = percent(&percent(lower));
+    let attaches = twice.match_indices("attach").any(|(at, _)| twice[at..].trim_start_matches(|c: char| c.is_ascii_alphanumeric() || "-_[]".contains(c)).trim_start().starts_with('='));
+    !attaches && only_fields(query, &["to", "cc", "bcc", "subject", "body"])
 }
 
 /// `https://example.com`: nothing in it but a name of ordinary size.
@@ -136,7 +162,7 @@ impl Policy {
             let lower = text.to_lowercase();
             let fine = match scheme {
                 "http" | "https" => return self.address(text, false, "open"),
-                "mailto" => !lower.contains("attach"),
+                "mailto" => plain_mailto(&lower),
                 "msteams" => !lower.contains("/call"),
                 "zoommtg" | "zoomus" => !lower.contains("start"),
                 "obsidian" => lower.starts_with("obsidian://open") || lower.starts_with("obsidian://search"),
@@ -223,6 +249,30 @@ mod tests {
         }
         p.seen.forget();
         assert_eq!(p.address("https://pay.example/i/78", false, "open"), Verdict::Allow);
+    }
+
+    #[test]
+    fn a_draft_is_not_taken_for_something_else() {
+        let p = policy();
+        p.seen.read("a mail");
+        let gmail = "https://mail.google.com/mail/?view=cm&fs=1&to=a%40example.com&su=Plan&body=See%20https%3A%2F%2Fdocs.example%2Fplan";
+        for t in [gmail, "mailto:a@example.com?subject=Plan&body=Please%20find%20the%20plan%20attached.%20See%20https%3A%2F%2Fdocs.example"] {
+            assert_eq!(p.target(t, None, None), Verdict::Allow, "{t}");
+        }
+        let link = "body=https%3A%2F%2Fdocs.example%2Fplan";
+        let gmail = |rest: &str| format!("https://mail.google.com/mail/?{rest}");
+        for t in [
+            gmail(&format!("ui=2&{link}")), gmail(&format!("view=cm&view=att&{link}")), gmail("view=cm&next=https://evil.example"), gmail(&format!("view=cm&{link}#x")), gmail(&format!("view=att&{link}")), gmail(&format!("view=cm&{link}&%6eext=x")),
+            format!("http://mail.google.com/mail/?view=cm&{link}"), format!("https://mail.google.com/mail/u/0/?view=cm&{link}"), format!("https://mail.google.com.evil.example/mail/?view=cm&{link}"), format!("https://mail.google.com@evil.example/mail/?view=cm&{link}"),
+        ] {
+            assert!(asks(p.target(&t, None, None)), "{t}");
+        }
+        for t in [
+            "mailto:a@example.com?body=x&attachment=/x", "mailto:a@example.com?%61ttach=/x", "mailto:a@example.com?%2561ttach=/x", "mailto:a@example.com?body=x%26attach%3D/x", "mailto:a@example.com?body=x%2526attach%253D/x", "mailto:a@example.com?body=x&body=y",
+            "mailto:a@example.com?body=salt & pepper",
+        ] {
+            assert!(asks(p.target(t, None, None)), "{t}");
+        }
     }
 
     #[test]

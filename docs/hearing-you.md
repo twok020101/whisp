@@ -61,6 +61,9 @@ not teach it anything first.
   most, or if you set `pause_seconds` above 1.7.) A colleague as loud as you is the exception: whisp can
   take their words for yours and listen for as long as they talk. Tap the key or press **Send**.
 
+**It begins before that.** What it has read at a pause goes to the model at once, see "It begins while
+you still speak" below.
+
 **When it is unsure, it sends.** It acts on what it took for yours rather than wait for the room to
 go quiet. If it heard nothing of you for eight seconds it gives up; after a key press it says
 "No speech heard". When somebody's sentence only sounded like its name, it stops after eight to ten
@@ -75,6 +78,38 @@ How a recording started decides the rest:
 | The name | The same. Words before the name are not part of it. Once whisp is sure of your voiceprint, a name said in a clearly different voice is ignored. |
 | A follow-up, or talking over it | It belongs to whoever asked the request before, and is compared with their voice. Words in a voice whisp can't tell, that Whisper itself is unsure of, are dropped as noise. |
 | A yes or no | The whole answer must be a yes. While others talk it takes the action's own word ("send it"). In a voice whisp can't tell it must come with nothing else around it ("Yes, send it. I'll put the comments there" is two colleagues) and be said twice, and a "no" twice too while others talk. Without the voice model, where it can't tell any voice, a yes needs it once. A voice that is clearly someone else's answers nothing. Unclear is never a yes. |
+
+## It begins while you still speak
+
+A person you ask for something begins to look for it before you have finished. whisp does the same
+(`src/agent/early.rs`): once it has read enough of a request, at a pause or after a few seconds of
+talk, your model gets those words and begins.
+
+**What it may do before you have finished** is look: read a window, find a file, read a document,
+take a screenshot, run a command that surely only shows something (`ls`, `git log`; the list is in
+`src/agent/policy.rs`).
+
+**What waits until you have finished** is everything you would notice: opening, clicking, typing,
+sending, AppleScript, any other command, a question to you, and every word it says or shows. Then:
+
+- You said no more than it knew: what waited goes ahead at once.
+- You said more, or something else: what waited is not done. The model gets all your words, keeps
+  what it found and thinks again.
+- You threw it away (Esc, the small ×, "stop"): nothing was done.
+
+It begins only on what is surely a request, with nothing else at hand: after the key or the name, not
+in a call, and not on a reply to an answer or a correction. "Open Chrome" and "next tab" need no model
+and are done by rule as before. A mail or a file that is read for a request you then throw away has
+been sent to your model all the same. If you don't want that, or pay by the word, set
+`early_start = false`.
+
+Timed with `src/agent/early_eval.rs` on an M3 Air with Claude Code (haiku): five made-up requests,
+three times each, the words handed in at the pace of speech. The first words of the answer came 3.0
+seconds after the last word instead of 5.4 (median). It gains most where you say what to look at first
+and what to do with it after ("read the notes from Monday's meeting and write …": 2.9 instead of 7.4),
+and little where the looking is quick and the work comes after it ("find the invoice and copy it": 4.4
+instead of 5.9). In "delete the old report, no wait, move it" the model tried to delete it each time,
+and each time that was held and never done.
 
 ## What you can say while it works or speaks, and what colleagues can't do
 
@@ -229,6 +264,7 @@ In `~/.config/whisp/config.toml`; most are in the app's Settings too:
 | --- | --- | --- |
 | `[agent] pause_seconds` | 1.4 | The wait after words that say nothing either way, and the longest wait after a finished request. Between 0.5 and 3. |
 | `[agent] flexible_pause` | true | Let the words set the wait. `false`: always wait `pause_seconds`. |
+| `[agent] early_start` | true | Begin on a request while you are still saying it. `false`: only once you have finished. |
 | `[agent] follow_up_seconds` | 6.0 | How long it listens for a reply after an answer. 0 turns that off. |
 | `[agent] wake_word` | true | Listen for the name. |
 | `[agent] wake_words` | "wisp", "whisp", "hey wisp" | What the name sounds like. |
@@ -320,13 +356,14 @@ tell, stops, replaces or confirms anything by itself. One in ten makes it pause 
 
 ## If it mishears
 
-    whisp logs --bundle --recordings
+    whisp logs --bundle
 
-makes a zip on the Desktop with the last three days of logs, your settings and the last ten
-requests to the agent as audio, exactly as the microphone heard them, colleagues included. It
-holds what you dictated and asked: look it over, then attach it to a bug report. The log has a
-line per request, such as `agent heard (2.4 s of it, Them, 640 ms): …`, and `agent: read at a
-pause: "…"` for each reading. `whisp agent wake-test` listens for 25 seconds and prints, for each
+makes a zip on the Desktop with the last three days of logs and your settings. The log has a line
+per request, such as `agent heard (2.4 s of it, Them, 640 ms): [5 words]`, and `agent: read at a
+pause: "[4 words]"` for each reading: how it went, not what was said, so it can go into a bug
+report. To see the words yourself, set `[logs] words = true` and restart whisp. It then also keeps
+the last ten requests as audio, exactly as the microphone heard them, colleagues included, and
+`--recordings` adds those to the zip: listen to them before you send it. `whisp agent wake-test` listens for 25 seconds and prints, for each
 call, when it finished and how much of the sound it took for yours.
 
 ## If you go on after a pause

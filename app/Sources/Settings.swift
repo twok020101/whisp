@@ -145,6 +145,9 @@ struct SettingsView: View {
                     NumberSetting(section: "meeting", key: "chunk_seconds", range: 5...60, step: 1, fallback: 15, unit: "s")
                 }
                 Row("Notes folder", "") { FolderSetting(section: "meeting", key: "notes_dir") }
+                Row("Delete meetings", "For good, with the transcript, counted from the day of the call") {
+                    DeleteAfterSetting(key: "meetings_days")
+                }
             }
             Group_ {
                 Row("Your name", "How you appear in notes, and the name alerts listen for") {
@@ -159,8 +162,11 @@ struct SettingsView: View {
                 Row("Catch-up covers", "Minutes before your name was said") {
                     NumberSetting(section: "meeting", key: "catch_up_minutes", range: 1...30, fallback: 5, unit: "min")
                 }
-                Row("Tell speakers apart", "Names from Teams captions and voiceprints") {
+                Row("Tell speakers apart", "Names from the call's window, captions and voices whisp knows") {
                     FlagSetting(section: "meeting", key: "speakers", fallback: true)
+                }
+                Row("Remember colleagues' voices", "Names them in the next call. Kept on this Mac as numbers, never sound. Off forgets those learnt so far.") {
+                    FlagSetting(section: "meeting", key: "remember_voices", fallback: true)
                 }
                 Row("Live captions", "A small panel with what's being said") {
                     FlagSetting(section: "meeting", key: "captions", fallback: true)
@@ -173,13 +179,13 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             Group_ {
                 Row("Agent", "Acts on your Mac when you ask") {
-                    Toggle("", isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })).labelsHidden()
+                    Toggle("", isOn: Binding(get: { m.agentOn }, set: { m.setAgent($0) })).labelsHidden().lockedByCompany("agent", "enabled")
                 }
                 Row("Brain", "Bedrock, or Claude Code when it's signed in") {
                     ChoiceSetting(section: "agent", key: "brain", options: [("auto", "Automatic"), ("bedrock", "Bedrock"), ("claude-code", "Claude Code")], agent: true)
                 }
                 Row("Model", m.llmModelsError ?? "What it thinks with") {
-                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }.lockedByCompany("agent", "model")
                 }
                 Row("Claude Code model", "When the brain is Claude Code: haiku, sonnet, opus or a full name") {
                     CommitField(section: "agent", key: "claude_code_model", width: 160, agent: true)
@@ -195,7 +201,7 @@ struct SettingsView: View {
                         // Puts Whisp in the Screen Recording list (and asks once), so the agent's screenshots work.
                         if on && !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
                         m.setAgentSetting("screenshots", on)
-                    })).labelsHidden()
+                    })).labelsHidden().lockedByCompany("agent", "screenshots")
                 }
             }
             Group_ {
@@ -216,6 +222,9 @@ struct SettingsView: View {
                 }
                 Row("Flexible wait", "Reads what you said at each pause: a whole command ends sooner, “and…” waits longer") {
                     FlagSetting(section: "agent", key: "flexible_pause", fallback: true, agent: true)
+                }
+                Row("Early start", "Begins while you still speak: it looks things up, and changes and says nothing until you have finished. Asks the model more often.") {
+                    FlagSetting(section: "agent", key: "early_start", fallback: true, agent: true)
                 }
                 Row("Names on screen", "Trying out: expects the people and channels in the window in front. Read on this Mac only. May write a name nobody said.") {
                     FlagSetting(section: "agent", key: "screen_names", fallback: false, agent: true)
@@ -261,6 +270,9 @@ struct SettingsView: View {
                 Row("May change files in", "The only folders it may delete or overwrite files in") {
                     FolderListSetting(section: "agent", key: "write_roots", empty: "None", agent: true)
                 }
+                Row("Delete history", "What you asked, what it did and what it answered") {
+                    DeleteAfterSetting(key: "agent_days")
+                }
             }
         }
     }
@@ -283,13 +295,13 @@ struct SettingsView: View {
                     }
                 }
                 Row("Dictation cleanup", "Also catch-ups when your name comes up: pick a fast one") {
-                    ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }
+                    ModelChooser(current: (m.setting("llm", "cleanup_model") as? String) ?? "") { m.setTextModel("cleanup_model", $0.id) }.lockedByCompany("llm", "cleanup_model")
                 }
                 Row("Meeting notes", "Writes the notes after a call") {
-                    ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }
+                    ModelChooser(current: (m.setting("llm", "notes_model") as? String) ?? "") { m.setTextModel("notes_model", $0.id) }.lockedByCompany("llm", "notes_model")
                 }
                 Row("Agent", "What the agent thinks with") {
-                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }
+                    ModelChooser(current: m.agentModelID, agent: true) { m.setAgentModel($0) }.lockedByCompany("agent", "model")
                 }
                 Row("Fast cleanup", "Turns the model's thinking off for cleanup where it allows") {
                     FlagSetting(section: "llm", key: "fast_cleanup", fallback: true)
@@ -350,8 +362,16 @@ struct SettingsView: View {
             Row("Engine log", "What the engine wrote") {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Engine.logURL]) }.buttonStyle(GhostButton())
             }
-            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. It holds what you dictated: look it over first.") {
+            Row("Send logs", "Zips the last days of logs and your settings to the Desktop. Nothing anyone said or wrote is in it, and no names.") {
                 Button("Make zip") { m.sendLogs() }.buttonStyle(GhostButton())
+            }
+            if m.canShare {
+                Row("Share how whisp does", "Once a day, numbers for whisp's developer: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names.") {
+                    HStack(spacing: 8) {
+                        SeeReportButton()
+                        Toggle("", isOn: Binding(get: { m.sharing == "yes" }, set: { m.share($0) })).labelsHidden().toggleStyle(.switch)
+                    }
+                }
             }
         }
     }
@@ -512,6 +532,47 @@ struct Row<Control: View>: View {
     }
 }
 
+// MARK: Sharing how whisp does
+
+/// Asked once, in setup or on Home after an update. Nothing is sent until it is answered yes.
+struct ShareQuestion: View {
+    @EnvironmentObject var m: AppModel
+    var body: some View {
+        CardBox {
+            HStack(alignment: .center, spacing: 16) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Share how whisp does?").font(Night.font(12)).foregroundStyle(Night.innerTitle)
+                    Text("Once a day, numbers for whisp's developer: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names.")
+                        .font(Night.font(10)).foregroundStyle(Night.innerMeta).fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+                HStack(spacing: 8) {
+                    SeeReportButton()
+                    Button("No") { m.share(false) }.buttonStyle(GhostButton())
+                    Button("Share") { m.share(true) }.buttonStyle(PrimaryButton())
+                }
+                .fixedSize()
+            }
+        }
+    }
+}
+
+/// Shows today's report as it would be sent.
+struct SeeReportButton: View {
+    @EnvironmentObject var m: AppModel
+    @State private var shown = false
+    var body: some View {
+        Button("See it") { m.refreshSharing(); shown = true }.buttonStyle(GhostButton())
+            .popover(isPresented: $shown) {
+                ScrollView {
+                    Text(m.shareReport).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(16)
+                }
+                .frame(width: 380, height: 420)
+            }
+    }
+}
+
 // MARK: First run
 
 struct SetupView: View {
@@ -578,6 +639,10 @@ struct SetupView: View {
             .background(RoundedRectangle(cornerRadius: 14).fill(Night.innerCard))
             .padding(.top, 20)
 
+            if m.canShare && m.sharing.isEmpty {
+                ShareQuestion().padding(.top, 20)
+            }
+
             HStack {
                 Text("You can change all of this later in Settings.").font(Night.font(11)).foregroundStyle(Night.innerMeta)
                 Spacer()
@@ -596,7 +661,7 @@ struct SetupView: View {
         }
         .frame(width: 560)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear { m.refreshPermissions(); m.refreshModels(); m.refreshVoice() }
+        .onAppear { m.refreshPermissions(); m.refreshModels(); m.refreshVoice(); m.refreshSharing() }
         .onReceive(timer) { _ in m.refreshPermissions() }
     }
 
