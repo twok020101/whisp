@@ -319,7 +319,7 @@ impl App {
                 v
             }
             Screen::History => vec![("↑↓", "choose"), ("c", "copy"), ("C", "copy as heard"), ("a", "add a word")],
-            Screen::Notes => vec![("↑↓", "note"), ("s", "name speakers"), ("space", "scroll"), ("r", "rewrite"), ("o", "open"), ("e", "edit"), ("/", "filter")],
+            Screen::Notes => vec![("↑↓", "note"), ("s", "name speakers"), ("t", "title"), ("space", "scroll"), ("r", "rewrite"), ("o", "open"), ("e", "edit"), ("/", "filter")],
             Screen::Agent => {
                 let mut v = vec![("o", if self.agent_on() { "switch off" } else { "switch on" })];
                 if self.agent_on() {
@@ -1329,6 +1329,7 @@ impl App {
     fn draw_prompt(&mut self, f: &mut Frame, area: Rect) {
         let (title, explain): (String, &str) = match &self.input {
             Input::Shortcut(a) => (format!("{} shortcut", a.label()), "Type it like  ctrl+option+m,  f5  or  right_option.  off  turns it off."),
+            Input::NoteTitle(_) => ("Meeting title".into(), "The note's file is renamed with it."),
             Input::MyName => ("Your name".into(), "How you appear in transcripts. Name alerts listen for it in calls."),
             Input::HeardAs => ("Also heard as".into(), "Nicknames and other spellings, separated by commas. Hindi script works too."),
             Input::CustomModel => ("Model ID".into(), "An inference profile or model ID your account can call, like  global.anthropic.claude-haiku-5-5"),
@@ -1574,7 +1575,7 @@ impl App {
             ("Now", &[("Enter", "next setup step"), ("c", "copy the last dictation")]),
             ("History", &[("↑↓", "choose"), ("c", "copy"), ("C", "copy as heard"), ("a", "add a word")]),
             ("Agent", &[("o", "switch it on or off"), ("space", "talk to it"), ("/", "search what it did"), ("c", "copy a request")]),
-            ("Notes", &[("s", "name the speakers"), ("r", "rewrite the summary"), ("space", "scroll"), ("o / e", "open / edit"), ("/", "filter")]),
+            ("Notes", &[("s", "name the speakers"), ("t", "change the title"), ("r", "rewrite the summary"), ("space", "scroll"), ("o / e", "open / edit"), ("/", "filter")]),
             ("Settings", &[("Tab", "next section"), ("Enter", "change"), ("x", "remove or turn off"), ("d", "default shortcut")]),
             ("Mouse", &[("click", "anything"), ("wheel", "scroll lists and notes")]),
         ];
