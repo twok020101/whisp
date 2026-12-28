@@ -363,7 +363,25 @@ answers on screen instead of aloud and does not listen for replies on its own. O
 "wisp …" may have been meant for the room and does nothing unless it is clearly a request. What
 you say to the agent is left out of the meeting notes whisp is taking.
 
-**What it can do.** Nothing is scripted per command. It knows your apps (`whisp probe-apps` reads
+**Everyday things at once.** For what people ask all day, whisp has the steps ready. When the request is
+plain it needs no model at all; otherwise the model hands the whole errand over in one call:
+
+| Say | What happens |
+|---|---|
+| "Open Chrome", "next tab", "scroll down" | Done by rule |
+| "Open the brokerage plan Excel", "where is the rent agreement PDF?" | Finds the file by name in your folders and opens it, or shows it in Finder and tells you where it is |
+| "Play Tum Hi Ho", "…on Spotify", "next song", "volume down" | Plays it in Spotify, YouTube Music or Apple Music, whichever you use |
+| "Google flights to Pune", "search for … on YouTube" | Opens the search in your browser |
+| "Mail Asha that the release moved to Friday" | A written, addressed draft in your mail app; add "send it" and whisp asks, then sends |
+| "Message Asha on Teams saying I'll be ten minutes late" | Opens the chat in Teams or Slack, types it, asks "send it?" with the full name, sends after your yes |
+| "Anything new on Teams?", "what did Asha write on Slack?" | Reads the app's window and tells you |
+
+A message or mail never goes out without a yes (unless you set `confirm = "never"`). If two people fit a name, whisp
+asks which one and remembers it. If the chat that opens is not with that person, or a draft of yours is already in the
+box, it stops and says so. Teams, Slack and your mail app are worked through Accessibility, as you would: whisp has no
+sign-in to any of them and no access beyond your own screen.
+
+**What else it can do.** Everything else is not scripted per command. It knows your apps (`whisp probe-apps` reads
 `/Applications`, Chrome apps and Shortcuts), your projects (git folders under `project_roots`, and
 how each one starts: `package.json` scripts, `Makefile`, `cargo`, `docker compose`…) and what you
 taught it (it remembers "play music means YouTube Music"). It acts through:
@@ -518,7 +536,7 @@ project_roots = ["/Users/you/code"]
 write_roots = []             # empty: your project folders
 idle_minutes = 10            # forget the conversation after this
 quiet_in_calls = true        # answers in the overlay, never aloud, during calls
-instant = true               # "open Chrome", "next tab", menu commands: done by rule, no model
+instant = true               # "open Chrome", "play Tum Hi Ho", "next tab": done by rule, no model
 pause_seconds = 1.4          # hands-free: a pause this long means you have finished
 flexible_pause = true        # read at each pause; wait less after a whole command, more after "and…"
 screen_names = false         # try: expect the people and channels in the window in front (read on this Mac only)

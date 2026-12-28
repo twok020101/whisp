@@ -246,10 +246,16 @@ fn clip(s: &str) -> String {
 /// A line for a tool call: the tool and its main argument, like `run: npm run dev`.
 pub fn describe_call(name: &str, input: &serde_json::Value) -> String {
     const MAIN: [&str; 9] = ["command", "target", "app", "script", "name", "query", "path", "what", "action"];
-    let main = MAIN
+    // An errand: what kind, then who or what it is for. The words of a message stay in the detail.
+    let errand = (name == "everyday").then(|| {
+        let part = |k: &str| input.get(k).and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))));
+        let about = ["name", "what", "command", "to", "from", "subject", "app"].iter().find_map(|k| part(k).filter(|v| !v.trim().is_empty()));
+        [part("action"), about].into_iter().flatten().collect::<Vec<_>>().join(" ")
+    });
+    let main = errand.as_deref().or_else(|| MAIN
         .iter()
         .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
-        .or_else(|| input.as_object().and_then(|o| o.values().find_map(|v| v.as_str())))
+        .or_else(|| input.as_object().and_then(|o| o.values().find_map(|v| v.as_str()))))
         .unwrap_or("");
     let main: String = main.split_whitespace().collect::<Vec<_>>().join(" ");
     let main: String = if main.chars().count() > 140 { main.chars().take(140).collect::<String>() + "…" } else { main };

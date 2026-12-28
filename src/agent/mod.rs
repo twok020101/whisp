@@ -21,6 +21,7 @@ pub mod brain;
 pub mod called;
 pub mod claude_code;
 pub mod docs;
+pub mod everyday;
 mod floor;
 mod gesture;
 mod goes_on;
@@ -149,6 +150,14 @@ impl Core {
         let did = std::mem::take(&mut *self.did.lock().unwrap_or_else(|e| e.into_inner()));
         let did = if did.is_empty() { String::new() } else { format!(" Since your last turn whisp itself, at the user's spoken request, {}.", shell::clip(&did.join("; "), 400)) };
         format!("<context>Now: {now}. App in front: {front}.{open} Background tasks: {tasks}{did}</context>\n")
+    }
+
+    /// What a rule did, for the brain's next turn.
+    fn keep_done(&self, done: &instant::Done) {
+        let mut did = self.did.lock().unwrap_or_else(|e| e.into_inner());
+        did.push(done.what.clone());
+        let extra = did.len().saturating_sub(8);
+        did.drain(..extra);
     }
 
     /// Runs one request through the brain. Falls back from Claude Code to Bedrock once when
@@ -1096,8 +1105,26 @@ fn ask_once(core: &Core, speaker: Option<&Speaker>, text: &str, cancel: &AtomicB
             }
         }
     };
-    let input = format!("{}{text}", core.context());
     activity::log().begin("typed", text);
+    let mut ready = String::new();
+    if core.cfg.agent.instant && instant::by_rule(text) {
+        match instant::run(text, &core.tools) {
+            Some(instant::Ran::Done(done)) => {
+                activity::log().add(activity::Kind::Answer, &done.say, "", false);
+                core.keep_done(&done);
+                println!("{}", if done.say.is_empty() { &done.what } else { &done.say });
+                eprintln!("  (by rule, without a model, in {} ms)", started.elapsed().as_millis());
+                return Ok(());
+            }
+            Some(instant::Ran::Tried(note)) => {
+                ready = format!("<tried>{note}</tried>\n");
+                core.tools.meanwhile.new_reply();
+            }
+            None => {}
+        }
+    }
+    ready.push_str(&everyday::head_start(text, &core.tools).unwrap_or_default());
+    let input = format!("{}{ready}{text}", core.context());
     let result = core.turn(&input, &mut out, cancel);
     match &result {
         Ok(said) => activity::log().add(activity::Kind::Answer, said, "", false),
@@ -2947,6 +2974,25 @@ impl Worker {
         }
     }
 
+    /// Keeps and shows what a rule did. True when something was told, and a reply may come.
+    fn done_by_rule(&self, done: instant::Done, took: Duration) -> bool {
+        let took = took.as_millis();
+        if !done.kept {
+            activity::log().add(activity::Kind::Step, &done.what, "", false);
+        }
+        activity::log().add(activity::Kind::Answer, &done.say, &format!("by rule, without the model, in {took} ms"), false);
+        self.core.keep_done(&done);
+        if !done.say.is_empty() {
+            self.say_now(&done.say);
+            return self.still_wanted();
+        }
+        if overlay_on() {
+            let text = if done.declined { "Not sent" } else { "Done" };
+            overlay::flash(overlay::State { phase: overlay::Phase::Done, text: text.into(), title: "whisp".into(), ..Default::default() }, Duration::from_millis(900));
+        }
+        false
+    }
+
     /// Runs one request. True when whisp should listen for a reply afterwards.
     fn handle(&self, input: Input) -> Result<bool> {
         // Wait until the brain is free (an earlier request was cut off and is winding down),
@@ -2976,25 +3022,45 @@ impl Worker {
             Input::Heard(r) => r.resumes.as_ref().and_then(|s| s.asked.as_ref()).map_or_else(|| r.text.clone(), |(_, asked)| asked.clone()),
             Input::Note(_) | Input::Rest(_) => String::new(),
         };
-        // A plain command ("open Chrome", "next tab") is done by rule, with no wait for the
-        // model. Not in a meeting, not when it was said over an answer or may not be for whisp,
-        // and not when it goes on with something: those need thought.
-        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on: false, .. }) = &input {
-            let started = Instant::now();
-            if let Some(done) = (self.cfg.agent.instant && !asked).then(|| instant::run(text, &self.core.tools)).flatten() {
-                let took = started.elapsed().as_millis();
-                activity::log().begin(kind.source(), text);
-                activity::log().add(activity::Kind::Step, &done.what, &format!("by rule, without the model, in {took} ms"), false);
-                activity::log().add(activity::Kind::Answer, "", &format!("done in {took} ms"), false);
-                let mut did = self.core.did.lock().unwrap_or_else(|e| e.into_inner());
-                did.push(done.what);
-                let extra = did.len().saturating_sub(8);
-                did.drain(..extra);
-                drop(did);
-                if overlay_on() {
-                    overlay::flash(overlay::State { phase: overlay::Phase::Done, text: "Done".into(), title: "whisp".into(), ..Default::default() }, Duration::from_millis(900));
+        // A plain command ("open Chrome", "next tab", "play Tum Hi Ho") is done by rule, with no
+        // wait for the model. Not in a meeting, not when it was said over an answer or may not be
+        // for whisp, and not when it goes on with something: those need thought.
+        let mut begun = false;
+        let mut ready = String::new();
+        if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on, .. }) = &input {
+            let by_rule = instant::by_rule(text);
+            if self.cfg.agent.instant && !goes_on && (by_rule || !asked) {
+                if by_rule {
+                    // Its steps belong to it, and some of them take a moment.
+                    activity::log().begin(kind.source(), text);
+                    begun = true;
+                    show_work(pill::thinking(&heard, &pill::key()));
                 }
-                return Ok(false);
+                let started = Instant::now();
+                let ran = instant::run(text, &self.core.tools);
+                if self.cancel.load(Ordering::Relaxed) || !self.still_wanted() {
+                    if let Some(instant::Ran::Done(done)) = &ran {
+                        self.core.keep_done(done);
+                    }
+                    return Ok(false);
+                }
+                match ran {
+                    Some(instant::Ran::Done(done)) => {
+                        if !begun {
+                            activity::log().begin(kind.source(), text);
+                        }
+                        return Ok(self.done_by_rule(done, started.elapsed()));
+                    }
+                    Some(instant::Ran::Tried(note)) => {
+                        ready = format!("<tried>{note}</tried>\n");
+                        // What was said meanwhile goes along here; the model's own steps may run.
+                        self.core.tools.meanwhile.new_reply();
+                    }
+                    None => {}
+                }
+            }
+            if let Some(more) = everyday::head_start(text, &self.core.tools) {
+                ready.push_str(&more);
             }
         }
         let doubt = matches!(&input, Input::Heard(r) if r.doubt.is_some());
@@ -3002,14 +3068,14 @@ impl Worker {
             Input::Heard(Request { kind, text, call, over, resumes, goes_on, .. }) => {
                 if goes_on {
                     activity::log().add(activity::Kind::Request, &text, "", false);
-                } else {
+                } else if !begun {
                     activity::log().begin(kind.source(), &text);
                 }
                 let goes_on = if goes_on { goes_on::NOTE } else { "" };
                 let call = call.map(|c| format!("<meeting>{c}</meeting>\n")).unwrap_or_default();
                 let over = over.map(|o| if doubt { maybe_note(&o) } else { cut_in_note(&o) }).unwrap_or_else(|| if doubt { maybe_note("") } else { String::new() });
                 let resumes = resumes.map(|s| carry_on_note(&s)).unwrap_or_default();
-                format!("{}{call}{over}{resumes}{goes_on}<heard>{text}</heard>", self.core.context())
+                format!("{}{call}{over}{resumes}{goes_on}{ready}<heard>{text}</heard>", self.core.context())
             }
             Input::Note(note) => {
                 activity::log().begin("background", &note.text);

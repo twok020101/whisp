@@ -106,6 +106,11 @@ impl Memory {
         all.iter().map(|(k, e)| format!("- [{}] {k}: {}", e.kind, e.value)).collect::<Vec<_>>().join("\n")
     }
 
+    /// What is remembered under exactly this key.
+    pub fn value(&self, key: &str) -> Option<String> {
+        self.file.lock().ok()?.entries.get(&normal_key(key)).map(|e| e.value.clone())
+    }
+
     #[cfg(test)]
     pub fn get(&self, key: &str) -> Option<Entry> {
         self.file.lock().ok()?.entries.get(&normal_key(key)).cloned()
