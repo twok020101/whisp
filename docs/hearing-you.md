@@ -90,6 +90,14 @@ and are done by rule as before. A mail or a file that is read for a request you 
 been sent to your model all the same. If you don't want that, or pay by the word, set
 `early_start = false`.
 
+Timed with `src/agent/early_eval.rs` on an M3 Air with Claude Code (haiku): five made-up requests,
+three times each, the words handed in at the pace of speech. The first words of the answer came 3.0
+seconds after the last word instead of 5.4 (median). It gains most where you say what to look at first
+and what to do with it after ("read the notes from Monday's meeting and write …": 2.9 instead of 7.4),
+and little where the looking is quick and the work comes after it ("find the invoice and copy it": 4.4
+instead of 5.9). In "delete the old report, no wait, move it" the model tried to delete it each time,
+and each time that was held and never done.
+
 ## What you can say while it works or speaks, and what colleagues can't do
 
 | You want to | Do this | In a voice whisp can't tell |
