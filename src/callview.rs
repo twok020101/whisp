@@ -8,8 +8,9 @@
 //!   they speak.
 //! - Zoom: a tab group per person, described `Asha Verma, Computer audio unmuted, Video off,
 //!   active speaker`.
-//! - Google Meet: groups with meaningless class names; names are marked as not to be translated,
-//!   and repeated in buttons ("Pin Asha Verma to your main screen").
+//! - Google Meet: groups with meaningless class names. The page's main part holds the tiles and no
+//!   other text than the names on them; some layouts repeat a name in buttons ("Pin Asha Verma to
+//!   your main screen"). Captions, notices and the list of people stand outside it.
 //! - Slack: groups with telling class names around each person of a huddle.
 //! - Webex and others: whatever has a label like `Asha Verma, muted`.
 
@@ -102,8 +103,11 @@ impl App {
             // are always there.
             Self::Teams | Self::TeamsWeb => &[("class:vdi-frame-occlusion", 400)],
             Self::Zoom => &[("says:active speaker", 1_200)],
-            // Its bars, which have no text, may be left out by the browser; this is on the tile.
-            Self::Meet => &[("class:kssMZb", 400)],
+            // Measured on a call in December 2026. The first is the glow around someone's picture,
+            // on while they speak; with a camera on there is no picture. The second is the frame
+            // of the tile: on one person at a time, moved once a second, until someone else speaks.
+            // The small bars in the corner have no text, so the browser leaves them out.
+            Self::Meet => &[("class:BlxGDf", 200), ("class:kssMZb", 1_200)],
             _ => &[],
         }
     }
@@ -145,6 +149,8 @@ pub fn loggable(mark: &str) -> &str {
 pub struct Node {
     /// "AXMenuItem", …
     pub role: String,
+    /// "AXLandmarkMain" for the main part of a page, …
+    pub subrole: String,
     /// The id the page or the app gives it.
     pub id: String,
     pub title: String,
@@ -421,9 +427,43 @@ const MEET_BUTTONS: &[(&str, &str)] = &[
     ("You can’t remotely mute ", "’s microphone"),
 ];
 
-/// Names in a Meet window: text marked as not to be translated, and names in the buttons.
-fn meet_names(tree: &Tree) -> BTreeSet<String> {
+/// Meet also has buttons for what someone shares: that is not a person.
+const MEET_SHARED: &[&str] = &["'s presentation", "’s presentation"];
+
+/// A tile in Meet's main part is made of at least this many elements; a notice is not.
+const MEET_TILE: usize = 8;
+
+/// The names written on the tiles: the text in the page's main part, outside its buttons.
+fn meet_tile_names(tree: &Tree) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
+    let Some(main) = tree.nodes.iter().position(|n| n.subrole == "AXLandmarkMain") else { return out };
+    for part in &tree.nodes[main].kids {
+        let mut inside = vec![*part];
+        let mut names = Vec::new();
+        let mut size = 0;
+        while let Some(id) = inside.pop() {
+            size += 1;
+            let n = &tree.nodes[id];
+            if is_role(n, &["Button", "MenuButton", "PopUpButton", "Link", "Heading", "TextField", "TextArea"]) {
+                continue;
+            }
+            // "3 others" is a tile too.
+            let counts = |t: &str| t.starts_with(|c: char| c.is_numeric() || c == '+');
+            if is_role(n, &["StaticText"]) {
+                names.extend(n.texts().filter(|t| could_be_a_name(t) && !counts(t) && !["You", "(You)"].contains(t)).map(str::to_owned));
+            }
+            inside.extend(&n.kids);
+        }
+        if size >= MEET_TILE {
+            out.extend(names);
+        }
+    }
+    out
+}
+
+/// Names in a Meet window: on the tiles, in text marked as not to be translated, and in buttons.
+fn meet_names(tree: &Tree) -> BTreeSet<String> {
+    let mut out = meet_tile_names(tree);
     for (id, n) in tree.nodes.iter().enumerate() {
         if n.classes.iter().any(|c| c == "notranslate") {
             let written: BTreeSet<&str> = tree.under(id).into_iter().flat_map(|i| tree.nodes[i].texts()).filter(|t| could_be_a_name(t)).collect();
@@ -433,7 +473,8 @@ fn meet_names(tree: &Tree) -> BTreeSet<String> {
         }
         for t in n.texts() {
             for (before, after) in MEET_BUTTONS {
-                if let Some(name) = t.strip_prefix(before).and_then(|r| r.strip_suffix(after)).filter(|r| could_be_a_name(r)) {
+                let person = |r: &&str| could_be_a_name(r) && !MEET_SHARED.iter().any(|s| r.trim().ends_with(s));
+                if let Some(name) = t.strip_prefix(before).and_then(|r| r.strip_suffix(after)).filter(person) {
                     out.insert(name.trim().to_owned());
                 }
             }

@@ -36,7 +36,7 @@ const TILE_DEPTH: usize = 14;
 const MAX_TILES: usize = 30;
 const ANSWER_S: f32 = 0.5;
 const TEXT_CHARS: usize = 300;
-const ATTRS: [&str; 8] = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXDOMIdentifier", "AXIdentifier", "AXDOMClassList", "AXChildren"];
+const ATTRS: [&str; 9] = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXDOMIdentifier", "AXIdentifier", "AXDOMClassList", "AXChildren", "AXSubrole"];
 
 struct Held {
     tile: Tile,
@@ -254,7 +254,7 @@ impl Reader {
         };
         let text = |i: usize| -> String { get(i).as_ref().and_then(as_text).map(|t| t.chars().take(TEXT_CHARS).collect()).unwrap_or_default() };
         let id = Some(text(4)).filter(|t| !t.is_empty()).unwrap_or_else(|| text(5));
-        let node = Node { role: text(0), title: text(1), description: text(2), value: text(3), id, classes: text_list(get(6)), ..Node::default() };
+        let node = Node { role: text(0), subrole: text(8), title: text(1), description: text(2), value: text(3), id, classes: text_list(get(6)), ..Node::default() };
         Some((node, element_list(get(7))))
     }
 }

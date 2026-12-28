@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// Builds a window from lines indented by depth: `role #id .class .class "title" d"description" v"value"`.
+/// Builds a window from lines indented by depth: `role #id %subrole .class .class "title" d"description" v"value"`.
 fn window(text: &str) -> Tree {
     let mut tree = Tree::default();
     let mut path: Vec<(usize, usize)> = Vec::new();
@@ -28,6 +28,7 @@ fn window(text: &str) -> Tree {
                 let word = rest.split_whitespace().next().unwrap_or_default();
                 match word.split_at(1) {
                     ("#", id) => n.id = id.to_owned(),
+                    ("%", sub) => n.subrole = format!("AX{sub}"),
                     (".", class) => n.classes.push(class.to_owned()),
                     _ => panic!("{word}"),
                 }
@@ -239,6 +240,124 @@ fn meets_tiles_are_what_is_around_one_name() {
     assert!(!marks_of(&w, &t, "Rohan Das").contains("class:x3"));
 }
 
+/// The tiles of a real call (December 2026, names made up) as Chrome passes them on: Asha speaks and
+/// shows no camera, Rohan spoke before and does. Neither the mark for "don't translate" nor any
+/// button is there, and the small bars in the corner are missing.
+const MEET_GRID: &str = r#"
+WebArea "Meet - abc-defg-hij"
+  Group d"Call feature notifications and actions"
+    Group
+      StaticText v"Asha Verma (Presenting)"
+    Button "People"
+  Group %LandmarkMain .axUSnc .P9KVBf
+    Group .dkjMxf .i8wGAe .iPFm3e
+      Group .oZRSLe
+        Group .koV58 .Zi94Db
+          Group .T4q2od .iPFm3e
+            Group .D3ywUe
+            Group .qRU4mf .uSECwd
+              Group .qg7mD .r6DyN .xm86Be .JBY0Kc .eXUaib .KXY1yb .BlxGDf
+          Group .LBDzPb
+            Group .p2hjYe .TPpRNe
+        Group
+          Group .mwFUwe .iPFm3e
+          Group .P245vb
+          Group .tC2Wod .ACcyyc .iPFm3e .fdKMD
+          Group .tTdl5d
+          Group .ZY8hPc .iPFm3e
+            Group .OFfHfd .urlhDe .vLRPrf .iPFm3e
+              Group .XEazBc .adnwBd
+                Group
+                  StaticText v"Asha Verma"
+          Group .lH9pqf .atLQQ .iPFm3e
+    Group .dkjMxf .iPFm3e .kssMZb
+      Group .oZRSLe
+        Group .koV58 .Zi94Db .S7urwe
+          Group .LBDzPb
+            Group .p2hjYe .TPpRNe
+              Video
+        Group
+          Group .mwFUwe .iPFm3e
+          Group .P245vb
+          Group .tC2Wod .ACcyyc .iPFm3e .fdKMD .kssMZb .v5h6Xc
+          Group .tTdl5d
+          Group .ZY8hPc .iPFm3e
+            Group .OFfHfd .urlhDe .vLRPrf .iPFm3e
+              Group .XEazBc .adnwBd
+                Group
+                  StaticText v"Rohan Das"
+          Group .lH9pqf .atLQQ .iPFm3e .kssMZb
+            Group .JHK7jb .Nep7Ue .iPFm3e
+    Group
+      Group .aGWPv .picrje
+        Group .Gt2yUd .xAAdmc
+          Group .oZRSLe
+            Group .koV58 .Zi94Db
+              Group .T4q2od .iPFm3e
+              Group .LBDzPb
+                Group .p2hjYe .TPpRNe
+            Group
+              Group .mwFUwe .iPFm3e
+              Group .ZY8hPc .eQJ1qd
+                Group .OFfHfd .urlhDe .vLRPrf .iPFm3e
+                  StaticText v"Alex Lee"
+              Button "Reframe"
+              Button "Backgrounds and effects"
+    Group .dkjMxf .iPFm3e
+      Group .tile
+        Group
+        Group
+        Group
+        Group
+        Group
+        Group
+        StaticText v"3 others"
+    Group .notice
+      StaticText v"Your camera is off"
+      Button "Turn it on"
+  Group d"Captions"
+    Group .nMcdL .bj4p3b
+      Group .adE6rb
+        Image
+        Group .KcIKyf .jxFHg
+          StaticText v"Asha Verma"
+      StaticText v"Rohan, can you take this one"
+  Group d"Call controls"
+    Button "Turn off microphone (⌘ + d)"
+    StaticText v"10:42 AM"
+"#;
+
+#[test]
+fn meets_plain_grid_has_only_the_names_on_the_tiles() {
+    let w = window(MEET_GRID);
+    let t = tiles(App::Meet, &w, "Alex Lee");
+    let in_main: Vec<Tile> = t.iter().filter(|t| marks(&part(&w, t.node), &t.person.name).contains("class:oZRSLe")).cloned().collect();
+    assert_eq!(people(&in_main), vec![("Asha Verma", false, false), ("Rohan Das", false, false), ("Alex Lee", false, true)]);
+    assert_eq!(t.iter().map(|t| t.person.name.as_str()).collect::<BTreeSet<_>>(), ["Asha Verma", "Rohan Das", "Alex Lee"].into());
+    let (asha, rohan) = (marks_of(&w, &in_main, "Asha Verma"), marks_of(&w, &in_main, "Rohan Das"));
+    assert!(asha.contains("class:BlxGDf") && !asha.contains("class:kssMZb"), "the glow is at once, the frame still on who spoke before");
+    assert!(rohan.contains("class:kssMZb") && !rohan.contains("class:BlxGDf"));
+    let again = in_main.iter().map(|t| again(App::Meet, &part(&w, t.node), t)).collect::<Vec<_>>();
+    assert!(again.iter().all(Option::is_some));
+}
+
+/// While someone shares their screen, that has a tile too, and buttons with their name.
+#[test]
+fn what_someone_shares_in_meet_is_not_a_person() {
+    let shared = r#"
+    Group .dkjMxf .shared
+      Group .oZRSLe
+        Video
+        Button "Unpin Asha Verma's presentation from your main screen"
+        Button "More options for Asha Verma’s presentation"
+"#;
+    let from = MEET_GRID.find("    Group .dkjMxf .i8wGAe").unwrap();
+    let w = window(&format!("{}{}{}", &MEET_GRID[..from], shared.trim_start_matches('\n'), &MEET_GRID[from..]));
+    let t = tiles(App::Meet, &w, "Alex Lee");
+    assert_eq!(t.iter().map(|t| t.person.name.as_str()).collect::<BTreeSet<_>>(), ["Asha Verma", "Rohan Das", "Alex Lee"].into());
+    assert!(t.iter().all(|t| !w.nodes[t.node].classes.contains(&"shared".to_owned())));
+}
+
 #[test]
 fn alone_with_one_other_person_in_meet() {
     let from = MEET.find("    Group .oZRSLe .a1\n      Group .bars\n").unwrap();
@@ -322,4 +441,95 @@ fn a_mark_is_remembered_until_the_built_in_one_works_again() {
     assert_eq!(l.known(App::Teams).len(), 1);
     assert!(!l.found(App::Slack, &mark("class:weak", 0.4)));
     assert!(!l.found(App::Meet, &mark("class:x3", 0.9)) && !l.found(App::Zoom, &mark("says:asha is late", 0.9)));
+}
+
+/// "0-5 15.5-17", in seconds.
+fn times(s: &str) -> Vec<(u64, u64)> {
+    let ms = |t: &str| (t.parse::<f64>().expect(t) * 1_000.0) as u64 + 5_000;
+    s.split_whitespace().map(|p| p.split_once('-').map(|(a, b)| (ms(a), ms(b))).expect(p)).collect()
+}
+
+/// Two talks held on a real Google Meet call with computer voices on 2026-12-28 (names made up):
+/// when each of three people spoke, and when Meet showed their glow and their frame. The second
+/// is a quick exchange while someone shares their screen.
+const MEET_TALKS: [[(&str, &str, &str, &str); 3]; 2] = [
+    [
+        (
+            "Asha Verma",
+            "0-5 15.5-17 26-30 40.2-41.2 50-58 75.3-80",
+            "0.1-4.2 4.3-5.1 15.7-17.2 26.2-30.2 40.3-41.5 50.2-54.2 54.3-58.3 75.4-79.5 79.6-80.1",
+            "0-6.4 16.5-18.5 27.5-34.4 40.5-42.5 50.5-59.5 75.5-81.5",
+        ),
+        (
+            "Rohan Das",
+            "6-11 17.3-18.5 34-40 47.5-49 60.5-66 80.5-82",
+            "6.4-9.9 10-10.9 11-11.1 17.7-18.7 34.4-37.9 38-38.9 39-40.2 47.9-49.2 60.9-64.4 64.5-65.4 65.5-66.2 80.9-82.2",
+            "6.4-12.5 18.5-19.5 34.4-40.5 48.5-50.5 61.5-70.4 81.5-83.5 88.5-90",
+        ),
+        (
+            "Mei Lin",
+            "11.5-15 19-27 41.5-47 58.2-60 70-75 82.5-88",
+            "11.9-15.2 19.4-20.1 20.2-26.7 26.8-27.2 41.9-42.6 42.7-47.2 58.6-59.3 59.4-60.2 70.4-71.1 71.2-75.2 82.9-83.6 83.7-88.1",
+            "12.5-16.5 19.5-27.5 42.5-48.5 59.5-61.5 70.4-75.5 83.5-88.5",
+        ),
+    ],
+    [
+        (
+            "Asha Verma",
+            "0-3 4.2-8 16.5-20 31.4-32.2 38.3-41 42.2-46",
+            "0.1-3.2 4.5-8.3 16.8-20.4 31.7-32.6 38.5-41.3 42.5-46.3",
+            "0.1-4.2 5.2-9.2 17.2-21.2 32.3-33.3 39.3-42.3 43.3-47.3",
+        ),
+        (
+            "Rohan Das",
+            "8.1-12 13.2-17 26.2-27 32.4-38 46.3-49 54.3-55",
+            "8.6-12.2 13.8-17.3 26.7-27.4 32.9-35.9 36-36.4 36.5-37.4 37.5-38.3 46.8-49.3",
+            "9.2-13.2 14.2-17.2 27.2-28.2 33.3-39.3 47.3-50.3",
+        ),
+        (
+            "Mei Lin",
+            "3.2-4 12.3-13 20.3-26 27.2-31 41.2-42 49.2-54",
+            "3.7-4.3 12.8-13.3 20.8-22.8 22.9-23.6 23.7-25.1 25.2-26.3 27.7-30.7 30.8-31.1 31.2-31.3 41.7-42.3 49.7-52.5 52.6-54.3",
+            "4.2-5.2 13.2-14.2 21.2-27.2 28.2-32.3 42.3-43.3 50.3-55",
+        ),
+    ],
+];
+
+#[test]
+fn a_real_meet_call_by_its_lights() {
+    use crate::speaking::{decide, other_hands, Lights, Tile as Lit};
+    use crate::voices::Turn;
+    for (i, talk) in MEET_TALKS.iter().enumerate() {
+        // Everyone with a picture, one with a camera on, everyone with a camera on.
+        for cameras in [&[][..], &["Rohan Das"], &["Asha Verma", "Rohan Das", "Mei Lin"]] {
+            let mut lights = Lights::default();
+            for at in (5_000..97_000).step_by(400) {
+                let on = |s: &str| times(s).iter().any(|(a, b)| (*a..*b).contains(&at));
+                let tiles: Vec<Lit> = talk
+                    .iter()
+                    .map(|(name, _, glow, frame)| {
+                        let mut marks: BTreeSet<String> = ["class:oZRSLe".to_owned()].into();
+                        marks.extend((on(glow) && !cameras.contains(name)).then(|| "class:BlxGDf".to_owned()));
+                        marks.extend(on(frame).then(|| "class:kssMZb".to_owned()));
+                        Lit { name: (*name).to_owned(), marks }
+                    })
+                    .collect();
+                lights.push(at, &tiles);
+            }
+            let mut turns: Vec<Turn> = Vec::new();
+            for (speaker, (_, said, ..)) in talk.iter().enumerate() {
+                turns.extend(times(said).into_iter().map(|(start_ms, end_ms)| Turn { start_ms, end_ms, speaker }));
+            }
+            turns.sort_by_key(|t| t.start_ms);
+            let known = Learnt::default().known(App::Meet);
+            let live: Vec<Option<bool>> = turns.iter().map(|t| lights.who(t.start_ms, t.end_ms, &known).map(|who| who == talk[t.speaker].0)).collect();
+            assert!(!live.contains(&Some(false)) && live.iter().filter(|l| l.is_none()).count() <= 1, "talk {i}, cameras {cameras:?}: {live:?}");
+            let found = lights.find(&turns, |m| known.iter().any(|(k, _)| k == m)).expect("a mark");
+            let (voices, per_turn) = lights.evidence(&turns, &found);
+            assert!(other_hands(&turns, &voices, &per_turn).is_empty(), "talk {i}, cameras {cameras:?}");
+            for (v, (name, ..)) in talk.iter().enumerate() {
+                assert!(decide(&voices[&v]).is_some_and(|n| n.name == *name && n.sure), "talk {i}, cameras {cameras:?}: {voices:?}");
+            }
+        }
+    }
 }
