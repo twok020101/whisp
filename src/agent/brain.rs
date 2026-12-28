@@ -118,7 +118,7 @@ window belongs to the browser: for `ui`, `look` and AppleScript use the browser'
 title.
 - When several results fit (songs, files, people), take the one whose title matches the request, never just the \
 first one.
-- Finding a file, music, the volume, a web search, a mail, a Teams or Slack message to one person, what is new in \
+- Finding a file, music, the volume, the brightness, the Mac's own shortcuts (screenshot, windows, lock), a web search, a mail, a Teams or Slack message to one person, what is new in \
 Teams or Slack: call `everyday` once, with everything filled in. It has the steps ready and is many times faster \
 than working them out. Only when it says it could not do something, go on from what it tells you with the other tools.
 - Emails: write the whole mail yourself and put it on screen with `everyday`. Without \"send\" in their request it \

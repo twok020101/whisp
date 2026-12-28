@@ -66,6 +66,30 @@ pub trait Screen: Send + Sync {
     fn keys(&self, combo: &str) -> Result<()>;
     /// Text typed at the caret of the app in front.
     fn type_text(&self, text: &str) -> Result<()>;
+    /// The keys the user has for one of the system's own shortcuts, by the system's number for
+    /// it. `None` when it has no such shortcut.
+    fn own_keys(&self, _id: i32) -> Option<OwnKeys> {
+        None
+    }
+    /// Presses such keys. They go to the system, whatever app is in front.
+    fn press_own(&self, _keys: OwnKeys) -> Result<()> {
+        bail!("the system's own shortcuts need macOS")
+    }
+    /// Changes how bright each screen is (0 to 1) and says what it is now. Empty: no screen here
+    /// lets itself be changed.
+    fn change_brightness(&self, _change: &dyn Fn(f32) -> f32) -> Result<Vec<f32>> {
+        Ok(Vec::new())
+    }
+}
+
+/// The keys of a shortcut of the system itself: the key's code, the modifiers that belong to it,
+/// and whether the user has it switched on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub struct OwnKeys {
+    pub code: u16,
+    pub flags: u64,
+    pub on: bool,
 }
 
 /// How a step names its element. Every given field must fit.
@@ -372,7 +396,7 @@ fn stricter(a: Verdict, b: Verdict) -> Verdict {
 }
 
 /// Follows "File > New Note" down the menu tree: each name must sit below the one before.
-fn menu_item<'a>(nodes: &'a [Node], path: &[&str]) -> Option<&'a Node> {
+pub(super) fn menu_item<'a>(nodes: &'a [Node], path: &[&str]) -> Option<&'a Node> {
     let mut from = 0;
     let mut depth = 0;
     let mut found = None;
@@ -631,6 +655,7 @@ pub fn parse_keys(combo: &str) -> Result<(u64, u16)> {
             "shift" | "⇧" => flags |= mods::SHIFT,
             "ctrl" | "control" | "⌃" => flags |= mods::CONTROL,
             "opt" | "option" | "alt" | "⌥" => flags |= mods::OPTION,
+            "fn" | "globe" => flags |= FN,
             name => {
                 let code = match name {
                     "enter" => Some(36),
@@ -653,8 +678,17 @@ pub fn parse_keys(combo: &str) -> Result<(u64, u16)> {
             }
         }
     }
-    Ok((flags, key.ok_or_else(|| anyhow!("\"{combo}\" has no key"))?))
+    let key = key.ok_or_else(|| anyhow!("\"{combo}\" has no key"))?;
+    // A keyboard sends these keys with the fn flag set, and the system's own shortcuts
+    // (Ctrl+Up for Mission Control) only answer to them that way.
+    if (96..=126).contains(&key) {
+        flags |= FN;
+    }
+    Ok((flags, key))
 }
+
+/// The fn (Globe) key among the modifier flags of a key event.
+const FN: u64 = 0x80_0000;
 
 /// A screen made of scripted snapshots, for tests here and in the tools.
 #[cfg(test)]
@@ -672,6 +706,10 @@ pub mod fake {
         pub log: Mutex<Vec<String>>,
         /// The app in front; Finder when empty.
         pub front: Mutex<String>,
+        /// The system's own shortcuts, by number.
+        pub own: Vec<(i32, OwnKeys)>,
+        /// How bright each screen is.
+        pub light: Mutex<Vec<f32>>,
     }
 
     pub fn node(depth: usize, role: &str, title: &str) -> Node {
@@ -725,6 +763,18 @@ pub mod fake {
         fn type_text(&self, text: &str) -> Result<()> {
             self.log.lock().unwrap().push(format!("type {text}"));
             Ok(())
+        }
+        fn own_keys(&self, id: i32) -> Option<OwnKeys> {
+            self.own.iter().find(|(i, _)| *i == id).map(|(_, k)| *k)
+        }
+        fn press_own(&self, keys: OwnKeys) -> Result<()> {
+            self.log.lock().unwrap().push(format!("own {} {:x}", keys.code, keys.flags));
+            Ok(())
+        }
+        fn change_brightness(&self, change: &dyn Fn(f32) -> f32) -> Result<Vec<f32>> {
+            let mut light = self.light.lock().unwrap();
+            light.iter_mut().for_each(|l| *l = change(*l).clamp(0.0, 1.0));
+            Ok(light.clone())
         }
     }
 }
@@ -931,7 +981,9 @@ mod tests {
         assert_eq!(parse_keys("cmd+n").unwrap(), (mods::COMMAND, 45));
         assert_eq!(parse_keys("Cmd + Shift + P").unwrap(), (mods::COMMAND | mods::SHIFT, 35));
         assert_eq!(parse_keys("return").unwrap(), (0, 36));
-        assert_eq!(parse_keys("down").unwrap(), (0, 125));
+        assert_eq!(parse_keys("down").unwrap(), (FN, 125));
+        assert_eq!(parse_keys("ctrl+up").unwrap(), (mods::CONTROL | FN, 126));
+        assert_eq!(parse_keys("fn+e").unwrap(), (FN, 14));
         assert!(parse_keys("cmd").is_err());
         assert!(parse_keys("cmd+a+b").is_err());
         assert!(parse_keys("cmd+blorp").is_err());

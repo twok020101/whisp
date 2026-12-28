@@ -265,7 +265,7 @@ pub fn describe_call(name: &str, input: &serde_json::Value) -> String {
     // An errand: what kind, then who or what it is for. The words of a message stay in the detail.
     let errand = (name == "everyday").then(|| {
         let part = |k: &str| input.get(k).and_then(|v| v.as_str().map(str::to_owned).or_else(|| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", "))));
-        let about = ["name", "what", "command", "to", "from", "subject", "app"].iter().find_map(|k| part(k).filter(|v| !v.trim().is_empty()));
+        let about = ["name", "what", "command", "do", "combo", "to", "from", "subject", "app"].iter().find_map(|k| part(k).filter(|v| !v.trim().is_empty()));
         [part("action"), about].into_iter().flatten().collect::<Vec<_>>().join(" ")
     });
     let main = errand.as_deref().or_else(|| MAIN

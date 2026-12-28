@@ -42,7 +42,7 @@ pub fn wait_after(heard: &str, usual: f32) -> f32 {
     }
     let finished = match instant::parse(heard) {
         Some(Quick::Open(_)) | Some(Quick::Keys { .. }) => AFTER_COMMAND_S,
-        Some(Quick::Errand(Errand::Player { .. } | Errand::Volume { .. })) => AFTER_COMMAND_S,
+        Some(Quick::Errand(Errand::Player { .. } | Errand::Volume { .. } | Errand::Brightness { .. } | Errand::System { .. } | Errand::Keys { .. })) => AFTER_COMMAND_S,
         _ if words >= 4 => AFTER_SENTENCE_S,
         _ if words >= 2 => AFTER_A_FEW_WORDS_S,
         _ => usual,

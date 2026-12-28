@@ -432,9 +432,11 @@ impl Policy {
         let lower = combo.to_lowercase();
         let mut parts: Vec<&str> = lower.split('+').map(str::trim).filter(|p| !p.is_empty()).collect();
         let key = parts.pop().unwrap_or("");
-        let cmd = parts.iter().any(|m| matches!(*m, "cmd" | "command" | "meta" | "super"));
+        let cmd = parts.iter().any(|m| matches!(*m, "cmd" | "command" | "⌘" | "meta" | "super"));
         let bare = parts.is_empty();
         let app_l = app.to_lowercase();
+        let shift = parts.iter().any(|m| matches!(*m, "shift" | "⇧"));
+        let option = parts.iter().any(|m| matches!(*m, "option" | "opt" | "alt" | "⌥"));
         let ctrl = parts.iter().any(|m| matches!(*m, "ctrl" | "control"));
         let why = match key {
             // Ctrl+M and Ctrl+J are Return to a terminal, and pasted text can end in one.
@@ -446,6 +448,9 @@ impl Policy {
             // Chats on the web send on Return like the ones with an app of their own.
             "return" | "enter" if bare && !in_search && is_browser(app) && self.seen.outside() => Some("it may send"),
             "return" | "enter" if bare && !in_search && TALK.iter().any(|a| app_l.contains(a)) => Some("it may send"),
+            // These work in every app, whatever is in front. With Option neither asks again.
+            "q" if cmd && shift => Some("it logs you out of the Mac"),
+            "escape" | "esc" if cmd && shift && option => Some("it force-quits the app"),
             "delete" | "backspace" | "forwarddelete" if cmd => Some("it may delete"),
             _ => None,
         };
@@ -614,6 +619,9 @@ mod tests {
         assert!(ask(p.ui_keys("Microsoft Teams", "return", false)));
         assert!(ask(p.ui_keys("Finder", "cmd+delete", false)));
         assert!(ask(p.ui_keys("Finder", "cmd+shift+backspace", false)));
+        assert!(ask(p.ui_keys("Notes", "option+shift+cmd+q", false)) && ask(p.ui_keys("Notes", "⌘+⇧+q", false)));
+        assert!(ask(p.ui_keys("Notes", "cmd+option+shift+esc", false)));
+        assert_eq!(p.ui_keys("Notes", "ctrl+cmd+q", false), Verdict::Allow);
         // Return after typing into a search box only searches; elsewhere it is an ordinary key.
         assert_eq!(p.ui_keys("Microsoft Teams", "return", true), Verdict::Allow);
         assert_eq!(p.ui_keys("Google Chrome", "return", false), Verdict::Allow);

@@ -28,7 +28,7 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use core_graphics::geometry::{CGPoint, CGSize};
 
 use super::probe::{as_text, copy_attr, enable_tree, Element};
-use crate::agent::uiplan::{parse_keys, Act, Node, Scope, Screen};
+use crate::agent::uiplan::{parse_keys, Act, Node, OwnKeys, Scope, Screen};
 
 const MAX_NODES: usize = 4000;
 const MAX_DEPTH: usize = 40;
@@ -49,6 +49,8 @@ const PASTE_OVER: usize = 300;
 /// Characters per typed key event (macOS takes at most 20 UTF-16 units).
 const TYPE_CHUNK: usize = 20;
 const KEY_RETURN: u16 = 36;
+const KEY_TAB: u16 = 48;
+const KEY_COMMAND: u16 = 55;
 const ATTRS: [&str; 7] = ["AXRole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXDOMIdentifier", "AXChildren"];
 
 /// The elements of an app's latest snapshot, in node order.
@@ -193,6 +195,32 @@ impl Screen for MacScreen {
     fn keys(&self, combo: &str) -> Result<()> {
         let (flags, code) = parse_keys(combo)?;
         key_press(code, CGEventFlags::from_bits_truncate(flags))
+    }
+
+    fn own_keys(&self, id: i32) -> Option<OwnKeys> {
+        super::system::own_keys(id)
+    }
+
+    fn press_own(&self, keys: OwnKeys) -> Result<()> {
+        if !super::accessibility_trusted(false) {
+            bail!("whisp may not press keys yet: allow it under System Settings → Privacy & Security → Accessibility");
+        }
+        let flags = CGEventFlags::from_bits_truncate(keys.flags);
+        // The app switcher goes to the other app when Command is let go of, so that key has to
+        // go down and up like the rest.
+        let held = (keys.code == KEY_TAB && flags.contains(CGEventFlags::CGEventFlagCommand)).then_some(KEY_COMMAND);
+        if let Some(key) = held {
+            key_event(key, flags, true)?;
+        }
+        let pressed = key_press(keys.code, flags);
+        if let Some(key) = held {
+            key_event(key, CGEventFlags::empty(), false)?;
+        }
+        pressed
+    }
+
+    fn change_brightness(&self, change: &dyn Fn(f32) -> f32) -> Result<Vec<f32>> {
+        super::system::change_brightness(change)
     }
 
     fn type_text(&self, text: &str) -> Result<()> {
@@ -430,12 +458,15 @@ fn centre(el: accessibility_sys::AXUIElementRef, what: &str) -> Result<CGPoint> 
 }
 
 fn key_press(code: u16, flags: CGEventFlags) -> Result<()> {
-    for down in [true, false] {
-        let ev = CGEvent::new_keyboard_event(source()?, code, down).map_err(|_| anyhow!("could not create a key event"))?;
-        ev.set_flags(flags);
-        ev.post(CGEventTapLocation::HID);
-        std::thread::sleep(Duration::from_millis(12));
-    }
+    key_event(code, flags, true)?;
+    key_event(code, flags, false)
+}
+
+fn key_event(code: u16, flags: CGEventFlags, down: bool) -> Result<()> {
+    let ev = CGEvent::new_keyboard_event(source()?, code, down).map_err(|_| anyhow!("could not create a key event"))?;
+    ev.set_flags(flags);
+    ev.post(CGEventTapLocation::HID);
+    std::thread::sleep(Duration::from_millis(12));
     Ok(())
 }
 

@@ -6,6 +6,7 @@ mod hotkey;
 mod overlay;
 mod paste;
 mod probe;
+mod system;
 mod tap;
 mod teams;
 mod tiles;

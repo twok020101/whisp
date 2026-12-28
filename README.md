@@ -429,10 +429,15 @@ plain it needs no model at all; otherwise the model hands the whole errand over 
 | "Open Chrome", "next tab", "scroll down" | Done by rule |
 | "Open the brokerage plan Excel", "where is the rent agreement PDF?" | Finds the file by name in your folders and opens it, or shows it in Finder and tells you where it is |
 | "Play Tum Hi Ho", "…on Spotify", "next song", "volume down" | Plays it in Spotify, YouTube Music or Apple Music, whichever you use |
+| "Brightness up", "set the brightness to 40%", "volume down", "pause" | Changes it at once |
+| "Take a screenshot", "show the desktop", "put this window on the left", "lock my screen", "go to desktop 2" | Uses the Mac's own shortcuts, with the keys you have set for them; "press command shift 5" presses any other |
 | "Google flights to Pune", "search for … on YouTube" | Opens the search in your browser |
 | "Mail Asha that the release moved to Friday" | A written, addressed draft in your mail app; add "send it" and whisp asks, then sends |
 | "Message Asha on Teams saying I'll be ten minutes late" | Opens the chat in Teams or Slack, types it, asks "send it?" with the full name, sends after your yes |
 | "Anything new on Teams?", "what did Asha write on Slack?" | Reads the app's window and tells you |
+
+Sleep, log out, restart and shut down ask first, each time. A shortcut you have switched off in System Settings stays off:
+whisp says so.
 
 A message or mail never goes out without a yes (unless you set `confirm = "never"`). If two people fit a name, whisp
 asks which one and remembers it. If the chat that opens is not with that person, or a draft of yours is already in the

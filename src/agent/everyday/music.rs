@@ -175,11 +175,12 @@ return (name of current track) & linefeed & (artist of current track)
 end tell
 end run"#;
 
-/// The key on the keyboard for it, which reaches whichever app is playing, a web player too.
-const MEDIA_KEY: &str = r#"function run(argv) {
+/// One of the keyboard's own keys (play, brighter, darker): its number, then modifier flags. The
+/// play key reaches whichever app is playing, a web player too.
+const SPECIAL_KEY: &str = r#"function run(argv) {
 ObjC.import('AppKit'); ObjC.import('CoreGraphics');
 [10, 11].forEach(function (state) {
-var e = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(14, {x: 0, y: 0}, state << 8, 0, 0, $(), 8, (Number(argv[0]) << 16) | (state << 8), -1);
+var e = $.NSEvent.otherEventWithTypeLocationModifierFlagsTimestampWindowNumberContextSubtypeData1Data2(14, {x: 0, y: 0}, (state << 8) | Number(argv[1]), 0, 0, $(), 8, (Number(argv[0]) << 16) | (state << 8), -1);
 $.CGEventPost(0, e.CGEvent);
 });
 }"#;
@@ -292,10 +293,16 @@ impl Toolbox {
         if verb == "pause" && !self.sound_plays() {
             return Ok("nothing was playing".into());
         }
-        if cfg!(target_os = "macos") {
-            self.program("/usr/bin/osascript", &["-l", "JavaScript", "-e", MEDIA_KEY, &key.to_string()])?;
-        }
+        self.special_key(key, 0)?;
         Ok(format!("{verb}, with the media key"))
+    }
+
+    /// Presses one of the keyboard's own keys. Never in tests: on a Mac it is real.
+    pub(super) fn special_key(&self, key: u8, flags: u64) -> Result<()> {
+        if cfg!(target_os = "macos") && !cfg!(test) {
+            self.program("/usr/bin/osascript", &["-l", "JavaScript", "-e", SPECIAL_KEY, &key.to_string(), &flags.to_string()])?;
+        }
+        Ok(())
     }
 
     /// Whether any app has said it is playing sound.
