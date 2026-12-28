@@ -273,7 +273,7 @@ fn record(
                 continue;
             }
             captions.level(&tracks);
-            if Instant::now() >= next_preview {
+            if crate::stt::quick() && Instant::now() >= next_preview {
                 let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: false };
                 captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, room_from_ms.is_some(), &preview_opts);
                 next_preview = Instant::now() + PREVIEW_EVERY;

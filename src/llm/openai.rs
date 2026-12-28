@@ -627,7 +627,7 @@ mod tests {
         // How many times it was asked, in each system's shell.
         let p = provider(&url, |c| {
             c.api_key_command = if cfg!(windows) {
-                format!("(echo x)>>\"{0}\" & for /f %n in ('find /c /v \"\" ^< \"{0}\"') do @echo token-%n", count.display())
+                format!("(echo x)>>\"{0}\" & for /f %n in ('%SystemRoot%\\System32\\find.exe /c /v \"\" ^< \"{0}\"') do @echo token-%n", count.display())
             } else {
                 format!("echo x >> '{0}'; echo token-$(wc -l < '{0}' | tr -d ' ')", count.display())
             }

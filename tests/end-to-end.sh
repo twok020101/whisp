@@ -34,7 +34,7 @@ else
     say() { paplay --device=voice "$speech"; }  # what the microphone hears
     # A program that takes the microphone and plays the speech over and over, as a call would.
     call() {
-        parecord --property=application.process.binary=caller /dev/null --file-format=wav &
+        parec --property=application.process.binary=caller >/dev/null &
         while paplay --property=application.process.binary=caller "$speech"; do :; done
     }
     # A terminal hands on a line when it ends, and what is dictated doesn't end one.
@@ -81,7 +81,7 @@ echo "✓ dictated: $(cat "$work/typed") ($(since "$start") after the last word)
 
 call >/dev/null 2>&1 &
 background+=($!)
-until_true sh -c '"$1" calls | grep -q "doesn.t know"' - "$whisp"
+until_true sh -c '"$1" calls | grep -q "doesn.t know"' - "$whisp" || { "$whisp" calls; false; }
 "$whisp" record
 until_true has_words "$work"/notes/*.live.txt
 "$whisp" record

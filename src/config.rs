@@ -656,7 +656,7 @@ mod tests {
             speech_model_once(&p, &mut m, &marker);
             m.whisper
         };
-        let unnamed = format!("[models]\ndir = \"{}\"\n", dir.display());
+        let unnamed = format!("[models]\ndir = '{}'\n", dir.display());
 
         // It has the old one: that stays in use until the new one is there.
         std::fs::write(dir.join(OLD_SPEECH_MODEL), "old").unwrap();

@@ -35,6 +35,68 @@ fn processor_will_do() -> Result<()> {
     Ok(())
 }
 
+/// The graphics card to listen with: its place among whisper.cpp's, and its name. One with memory of
+/// its own comes before the one inside the processor. None: the processor does the work.
+#[cfg(not(target_os = "macos"))]
+pub fn graphics_card() -> Option<&'static (c_int, String)> {
+    extern "C" {
+        fn ggml_backend_dev_count() -> usize;
+        fn ggml_backend_dev_get(index: usize) -> *mut c_void;
+        fn ggml_backend_dev_type(device: *mut c_void) -> c_int;
+        fn ggml_backend_dev_description(device: *mut c_void) -> *const std::ffi::c_char;
+    }
+    const OWN_MEMORY: c_int = 1;
+    const INSIDE_THE_PROCESSOR: c_int = 2;
+    static CARD: OnceLock<Option<(c_int, String)>> = OnceLock::new();
+    if CARD_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    CARD.get_or_init(|| {
+        // SAFETY: the devices whisper.cpp found stay as they are until whisp ends.
+        let devices = (0..unsafe { ggml_backend_dev_count() }).map(|i| unsafe { ggml_backend_dev_get(i) });
+        let cards = devices.map(|d| (d, unsafe { ggml_backend_dev_type(d) })).filter(|(_, kind)| [OWN_MEMORY, INSIDE_THE_PROCESSOR].contains(kind));
+        let (place, (card, _)) = cards.enumerate().min_by_key(|(_, (_, kind))| *kind)?;
+        let name = unsafe { std::ffi::CStr::from_ptr(ggml_backend_dev_description(card)) };
+        Some((place as c_int, name.to_string_lossy().into_owned()))
+    })
+    .as_ref()
+}
+
+/// The graphics card couldn't take the speech model: the processor does the work until whisp ends.
+static CARD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// Loads a model, on the graphics card when there is one and it fits.
+fn load(path: &str) -> Result<WhisperContext> {
+    let open = |card: Option<c_int>| {
+        let mut params = WhisperContextParameters::default();
+        params.flash_attn(true);
+        if cfg!(not(target_os = "macos")) {
+            params.use_gpu(card.is_some()).gpu_device(card.unwrap_or(0));
+        }
+        WhisperContext::new_with_params(path, params).map_err(|e| anyhow!("loading the speech model: {e}"))
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some((place, name)) = graphics_card() {
+        // A state is what it needs to listen, and may be what doesn't fit.
+        if let Some(ctx) = open(Some(*place)).ok().filter(|c| c.create_state().is_ok()) {
+            log::info!("speech runs on {name}");
+            return Ok(ctx);
+        }
+        log::warn!("the speech model doesn't fit on {name}: the processor does the work");
+        CARD_FAILED.store(true, Ordering::Relaxed);
+    }
+    open(None)
+}
+
+/// Listening costs next to nothing, so it may be done more than once. Not so on a processor, which
+/// needs about as long as people talk.
+pub fn quick() -> bool {
+    #[cfg(target_os = "macos")]
+    return true;
+    #[cfg(not(target_os = "macos"))]
+    graphics_card().is_some()
+}
+
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -224,10 +286,7 @@ impl Transcriber {
             processor_will_do()?;
             let started = Instant::now();
             let path = model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
-            let mut params = WhisperContextParameters::default();
-            params.flash_attn(true);
-            let ctx = WhisperContext::new_with_params(path, params)
-                .map_err(|e| anyhow!("loading the speech model: {e}"))?;
+            let ctx = load(path)?;
             log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
             let own = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
             *guard = Some(Loaded { ctx, own, last_used: Instant::now() });
@@ -402,7 +461,8 @@ impl Transcriber {
         loaded.last_used = Instant::now();
         let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.
-        let phrases = if loaded.own { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
+        // So is any model without a graphics card.
+        let phrases = if loaded.own && quick() { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
         let picks = phrases.into_iter().map(|r| {
             let lang = self.pick_language(&mut state, &samples[r.clone()], loaded.own, true);
             (r, lang)

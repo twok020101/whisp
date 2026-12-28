@@ -56,13 +56,17 @@ How it differs from tools you may know (December 2026; corrections are welcome):
 | Your company's Bedrock | free, with the AWS profile on the Mac | Enterprise plan, through an OpenWhispr sign-in | not listed | not listed |
 | Built with | Rust, SwiftUI | Electron | Tauri, Rust | Electron |
 
-Limits to know before you install: whisp needs macOS 14.4 or later, speaker names work on Teams
-only (other call apps get `Speaker 1`, `Speaker 2`), and cleanup and notes need a
+Limits to know before you install: this page is about the Mac, where whisp needs macOS 14.4 or later;
+[Linux and Windows](docs/linux-and-windows.md) have dictation and meetings in the terminal, without the
+app and the voice agent. Speaker names work on Teams only (other call apps get `Speaker 1`,
+`Speaker 2`), and cleanup and notes need a
 [text model](docs/models.md) (with `provider = "none"`, whisp pastes what it heard and saves
 transcripts only). whisp records on your own Mac and does not announce itself, so tell the people
 on the call; see [Questions people ask](docs/faq.md).
 
 ## Install
+
+On Linux or Windows, see [Linux and Windows](docs/linux-and-windows.md).
 
 Needs macOS 14.4 or later (for call audio). Apple Silicon is recommended; Intel Macs work but
 transcribe slower.
@@ -544,9 +548,13 @@ call and is freed after 10 idle minutes. Transcribing uses the GPU for about a s
 
 ## Development
 
-`cargo test` runs anywhere; the macOS parts (shortcuts, paste, call detection, Teams audio, probe)
-are stubbed on other systems. whisper.cpp gets a small [patch](patches/whisper.cmake) while it builds,
-for quicker short dictations. CI builds and tests on an Apple Silicon runner.
+`cargo test` runs on all three systems. What each does its own way (shortcuts, paste, call detection,
+sound) is in `src/platform`; reading windows, the voice agent and the app exist on the Mac only. The
+tests that need a desktop and sound are left out of `cargo test`: `tests/linux-desktop.sh` runs them on
+Linux on a desktop of their own, and `cargo test -- --ignored desktop_` on a Windows computer nobody
+is using (`tests/windows-sound.ps1` gives one in the cloud a sound card). `tests/end-to-end.sh`
+plays speech to whisp and checks what it types and writes down. whisper.cpp gets a small [patch](patches/whisper.cmake) while it builds,
+for quicker short dictations. CI builds and tests on Apple Silicon, Linux and Windows.
 
 ## Releasing
 
@@ -558,14 +566,17 @@ On GitHub: **Actions → CI and release → Run workflow** on `main`, with *rele
 (Pushing a tag yourself still works: bump `version` in `Cargo.toml`, commit, then
 `git tag v0.3.0 && git push origin v0.3.0`.)
 
-The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon and Intel runners, creates the GitHub
-release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plus
-`whisp-cli-darwin-arm64` and `whisp-cli-darwin-x64`, which hold the binaries. npm installs only the
-one that matches the Mac.
+The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon, Intel, Linux and Windows runners, creates the GitHub
+release, and publishes five npm packages: `whisp-cli` (the `whisp` command) plus
+`whisp-cli-darwin-arm64`, `whisp-cli-darwin-x64`, `whisp-cli-linux-x64` and `whisp-cli-win32-x64`,
+which hold the binaries. npm installs only the one that matches the computer.
 
 npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers): each of the
-three packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
-no npm token is stored anywhere. Installed copies pick the release up within a day (see
+packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
+no npm token is stored anywhere. That works only for a package that exists, so a new one is published
+once by hand: download the release's artifact, `npm publish --access public` in its `npm-…` folder, then
+`npm trust github <package> --file release.yml --repo twok020101/whisp --env release --allow-publish`.
+Until then a release leaves the Linux or Windows package out, with a warning. Installed copies pick the release up within a day (see
 `[update]`).
 
 ## Contributing

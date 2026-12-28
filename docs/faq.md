@@ -114,7 +114,8 @@ Yes. Most of the code was written by Claude Code under the maintainer's directio
 by a test suite that runs on every change, and by daily use on real calls. Bug reports are welcome
 and get fixed.
 
-## Why is it only for the Mac?
+## Does it run on Windows or Linux?
 
-Call recording, reading the Teams window and the app use macOS APIs. The engine is portable Rust
-and its tests run on Linux. Windows is on the roadmap.
+The engine and the terminal UI do: dictation, meetings with voices told apart, notes and search.
+The app window, names from Teams and the voice agent are only for the Mac so far.
+[Linux and Windows](linux-and-windows.md) lists what each has, and what it needs to be quick.

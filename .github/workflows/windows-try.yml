@@ -4,6 +4,8 @@ on:
     branches: ["claude/project-thread-31vo41"]
 permissions:
   contents: read
+env:
+  GGML_NATIVE: "OFF"
 concurrency:
   group: windows-try-${{ github.ref }}
   cancel-in-progress: true
@@ -19,7 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          prefix-key: static-crt
+          prefix-key: static-crt-2
       - run: cargo test --locked --no-run
       - run: cargo test --locked
         timeout-minutes: 10
@@ -51,7 +53,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          prefix-key: whole
+          prefix-key: whole-2
           key: ${{ steps.cpu.outputs.flags }}
       - run: cargo build --release --locked
       - uses: actions/cache@v5
@@ -65,3 +67,23 @@ jobs:
           mkdir -p models
           args=(tests/end-to-end.sh target/release/whisp "$PWD/speech.wav" "ask not what your country can do for you" "$PWD/models")
           if [ "$RUNNER_OS" = Linux ]; then tests/linux-desktop.sh "${args[@]}"; else "${args[@]}"; fi
+
+  sdk:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: |
+          for v in 1.4.328.1 1.4.321.1; do for f in linux/vulkansdk-linux-x86_64-$v.tar.xz windows/vulkansdk-windows-X64-$v.exe; do
+            echo "== $f"; curl -sS --max-time 20 https://sdk.lunarg.com/sdk/sha/$v/$f.txt; echo; curl -sS --max-time 20 https://vulkan.lunarg.com/sdk/sha/$v/${f%%/*}/${f#*/}.json; echo
+          done; done
+          curl -sS https://vulkan.lunarg.com/sdk/latest.json; echo
+      - run: |
+          v=1.4.328.1
+          if [ "$RUNNER_OS" = Windows ]; then f=windows/vulkansdk-windows-X64-$v.exe; else f=linux/vulkansdk-linux-x86_64-$v.tar.xz; fi
+          curl -fsSL -o sdk "https://sdk.lunarg.com/sdk/download/$v/$f"; ls -la sdk; sha256sum sdk

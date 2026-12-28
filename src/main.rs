@@ -1121,6 +1121,11 @@ fn doctor(cfg: &Config) -> Result<()> {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());
     }
+    #[cfg(not(target_os = "macos"))]
+    match stt::graphics_card() {
+        Some((_, name)) => println!("✓ speech runs on {name}"),
+        None => println!("  speech runs on the processor: no graphics card with a Vulkan driver, so text takes longer"),
+    }
     match platform::call_state(&cfg.meeting.apps) {
         Ok(s) => println!("✓ call detection works (in a call: {})", s.on_call().map_or("no", |a| a.app.as_str())),
         Err(e) => println!("✗ call detection: {e:#}"),

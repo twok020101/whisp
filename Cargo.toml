@@ -6,6 +6,11 @@ description = "Local dictation and meeting notes for macOS. Speech stays on the 
 license = "MIT"
 rust-version = "1.91"
 
+[features]
+# Linux and Windows: speech on the graphics card, as in the downloads. Building it takes some minutes
+# more, and needs Vulkan's headers and glslc (Ubuntu: libvulkan-dev and glslc; Windows: the Vulkan SDK).
+vulkan = ["whisper-rs/vulkan", "dep:libloading"]
+
 [dependencies]
 chatterbox-turbo-mlx = "0.1"
 anyhow = "1"
@@ -62,6 +67,8 @@ arboard = "3"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 arboard = { version = "3", default-features = false }
+# Finds the graphics card's driver while whisp runs.
+libloading = { version = "0.8", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # What the computer plays, and who uses the microphone: PulseAudio's protocol, which PipeWire speaks.

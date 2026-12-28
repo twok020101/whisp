@@ -32,6 +32,8 @@ pub use mac::*;
 
 #[cfg(not(target_os = "macos"))]
 mod pc;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+mod vulkan;
 
 #[cfg(all(test, not(target_os = "macos")))]
 mod desktop;
