@@ -208,7 +208,8 @@ impl Shortcut {
             Shortcut::Hold(Modifier::Fn) => "fn".into(),
             Shortcut::Hold(m) if cfg!(target_os = "macos") => format!("right-hand {}", m.name().trim_start_matches("right_")),
             Shortcut::Hold(_) => self.label().replace("Right ", "right-hand "),
-            Shortcut::Combo { .. } => self.to_string(),
+            Shortcut::Combo { .. } if cfg!(target_os = "macos") => self.to_string(),
+            Shortcut::Combo { .. } => self.label(),
         }
     }
 }
