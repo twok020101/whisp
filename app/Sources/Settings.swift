@@ -370,6 +370,7 @@ struct SettingsView: View {
                     HStack(spacing: 8) {
                         SeeReportButton()
                         Toggle("", isOn: Binding(get: { m.sharing == "yes" }, set: { m.share($0) })).labelsHidden().toggleStyle(.switch)
+                            .lockedByCompany("usage", "share")
                     }
                 }
             }

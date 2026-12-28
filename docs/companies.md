@@ -32,9 +32,11 @@ This one is strict. Take the lines you want:
 ```toml
 [agent]
 enabled = false            # no voice agent: it can run commands and drive apps
-# If you allow it, these two make it ask before every change and never send a screenshot:
+# If you allow it, these make it ask before every change, never send a screenshot, and send
+# nothing to the model before a request is finished:
 # confirm = "all"
 # screenshots = false
+# early_start = false
 
 [llm]
 provider = "bedrock"       # where text goes, or "openai" with your gateway as base_url, or "none"
@@ -50,6 +52,9 @@ agent_days = 30            # and what the agent was asked, after 30
 
 [logs]
 words = false              # never write what was said into the logs
+
+[usage]
+share = "no"               # no numbers for whisp's developer, and nobody is asked
 
 [sync]
 folder = ""                # no copying of settings through a shared folder
