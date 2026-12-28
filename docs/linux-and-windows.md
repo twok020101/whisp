@@ -24,8 +24,9 @@ Ubuntu starts a Wayland session unless you pick "Ubuntu on Xorg" on the sign-in 
 - Linux: glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36), and PulseAudio or PipeWire.
 - **A graphics card, for speed.** whisp uses any card with a Vulkan driver, the one inside an Intel
   or AMD processor too; the driver you have is almost always enough. `whisp doctor` says which one it
-  found. Without one the processor does the work: a sentence then takes seconds instead of a
-  moment, and the text of a meeting may come only after it. Recordings are complete either way.
+  found. Without one the processor does the work: on four cores a sentence then takes about ten
+  seconds instead of a moment, and the text of a meeting comes half a minute to a minute late, later
+  still on an older processor. Recordings are complete either way.
 
 If a driver misbehaves, `WHISP_GPU=off` in the environment keeps whisp away from it. A smaller speech
 model is quicker and makes more mistakes: `whisper = "ggml-small-q5_1.bin"` under `[models]`.
@@ -57,7 +58,8 @@ meeting. Both can be changed under `[dictation]` and `[meeting]`, or in the term
 On Wayland, open your desktop's keyboard settings and give these commands a shortcut each, with
 `whisp` or `whisp run` running:
 
-- `whisp dictate`: once starts listening, again finishes and copies the text.
+- `whisp dictate`: once starts listening, again finishes and copies the text. A notification says when
+  it is there to paste.
 - `whisp record`: starts and stops a meeting.
 
 ## Where things are

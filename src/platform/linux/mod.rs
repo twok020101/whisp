@@ -62,6 +62,8 @@ pub fn paste_text(text: &str) -> Result<()> {
         with_clipboard(|c| c.set().clipboard(kind).exclude_from_history().text(text.to_owned()))?;
     }
     if wayland() {
+        // Nothing else shows that the words are there.
+        notify(vec!["--transient".into(), "--".into(), "Your words are copied".into(), "Press Ctrl+V to paste them.".into()]);
         bail!("copied to the clipboard but not pasted: press Ctrl+V");
     }
     x11::press_paste().context("copied to the clipboard but not pasted")?;
@@ -96,14 +98,16 @@ pub fn call_state(apps: &[String]) -> Result<CallState> {
 
 /// Shows a notification that stays until it is dismissed.
 pub fn show_alert(title: &str, body: &str) {
+    play_sound("Glass");
+    notify(vec!["--urgency=critical".into(), "--".into(), title.into(), body.into()]);
+}
+
+fn notify(args: Vec<String>) {
     if cfg!(test) {
         return;
     }
-    let (title, body) = (title.to_owned(), body.to_owned());
     std::thread::spawn(move || {
-        play_sound("Glass");
-        let shown = std::process::Command::new("notify-send").args(["--app-name=whisp", "--urgency=critical", "--", &title, &body]).output();
-        if let Err(e) = shown {
+        if let Err(e) = std::process::Command::new("notify-send").arg("--app-name=whisp").args(args).output() {
             log::warn!("no notification shown (is libnotify-bin installed?): {e}");
         }
     });
