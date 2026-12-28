@@ -274,6 +274,16 @@ The name, 90 calls: 69 heard (66 before it was looked for in running talk). Quie
 office 23 of 28, loud 16 of 26, whispered 8 of 12, Hindi rooms 11 of 13. No false call in an hour
 of other people's talk, which only shows fewer than about three an hour.
 
+Starting by itself, with computer-made voices, many of them Indian: 1,308 sentences full of words that
+sound like the name ("Hey Vishesh", "Hi, is this the finance team?", "Okay, which slide?"). 2.9 started
+for 143 of them, now 19 do, and most of those are nearly the name ("Hey Wes", "Hey, waste paper", "Okay,
+whisk it"). 2,000 everyday sounds, 2,400 single words and over an hour of ordinary talk did not start it.
+
+The price is a few calls that were heard before. Of 372 in a quiet room 309 are heard, against 330: "Hey
+Wisp" 161 of 186 (168 before), the name alone 49 of 66 (58 before). "Hey Wisp" is the surest way to call it.
+Of 180 calls in simulated offices, in other voices, 139 are heard, against 140. The limits were chosen on
+part of these recordings, so expect a little less in real life.
+
 Short words, six voices: "Stop." was read 6 of 6 times alone and 5 of 6 over a colleague two metres
 away. ruko, ruk jao, bas karo and "ek minute ruko" came out as a stop or a wait 14 of 16 times alone and
 15 of 32 over a colleague, when whisp knows your voice and works in silence. Over a colleague "haan, bhej do" is mostly

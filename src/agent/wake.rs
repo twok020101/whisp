@@ -4,7 +4,8 @@
 //! small Whisper model (base.en, about 60 MB) on the Mac, which is asked whether they start
 //! with the name. In an office nobody waits for quiet before they say it, so the name is also
 //! looked for by its shape in running talk (`called.rs`): the second that ends with a vowel, a
-//! hiss and a stop. An idle room costs next to nothing, talk costs one short check per sentence,
+//! hiss and a stop. When the small model isn't sure of the name, the bigger one that reads the
+//! requests decides. An idle room costs next to nothing, talk costs one short check per sentence,
 //! and an office that talks all day at most one in two seconds. Nothing leaves the Mac.
 //!
 //! A keyword model (sherpa-onnx's 3.3 M English spotter) did this before. It heard test voices
@@ -315,7 +316,7 @@ fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<Wrote> {
     // brought up to speaking level first.
     let words = if hint { vec![stt::WAKE_HINT.to_owned()] } else { Vec::new() };
     let opts = Options { language: "en", words: &words, i_use: false, vad: false };
-    let pieces = stt.transcribe(&super::at_least_a_second(&audio::leveled(sound)), &opts).ok()?;
+    let pieces = stt.transcribe(&audio::leveled(sound), &opts).ok()?;
     Some(Wrote { text: stt::join_text(&pieces), words: pieces.into_iter().flat_map(|p| p.words).collect() })
 }
 
@@ -381,7 +382,8 @@ fn check(ears: &Ears, phrases: &[String], sound: &[f32], rate: u32, in_talk: boo
     if called {
         return Checked::Called(text);
     }
-    log::info!("the name may have been said ({}), but {who} wrote \"{}\": ignored", text.trim(), plain.trim());
+    // What it wrote are somebody's words that weren't for whisp: not for the log.
+    log::info!("the name may have been said ({}), but {who} heard something else: ignored", text.trim());
     if show {
         println!("    ✗ {who} wrote \"{}\" without the hint", plain.trim());
     }
