@@ -12,7 +12,8 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 |---|---|---|
 | The text of a dictation | Your model (below) | After each dictation, if `cleanup = true` |
 | A meeting's transcript | Your model | Once, when the call ends, to write the notes |
-| What you ask the voice agent, and what it reads from app windows as text | Your model | Only while the agent is on and you talk to it |
+| A question about your meetings, with the names of your meetings and of the people in them, then the lines that match it (at most 40,000 characters; notes and transcripts of whole meetings only when they fit in that) | Your model | Only when you ask, in the app or with `whisp notes ask`. The search itself runs on the Mac. `whisp notes ask --passages` shows the lines without an answer |
+| What you ask the voice agent, and what it reads from app windows as text or finds in your meetings to answer | Your model | Only while the agent is on and you talk to it |
 | Screenshots | Your model | Only while the agent is on and `[agent] screenshots` is on (the default; set it to `false` to stop them) |
 | Numbers about how whisp did that day ([all of them](#sharing-how-whisp-is-doing)) | whisp's developer, through PostHog in the EU | Once a day, only after you said yes. This version has nowhere to send them yet, so it neither asks nor sends |
 
@@ -105,7 +106,8 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 
 | Data | Where |
 |---|---|
-| Meeting notes and transcripts | `[meeting] notes_dir` (Markdown files) |
+| Meeting notes and transcripts | `[meeting] notes_dir` (Markdown files). Searches read these files; no index or second copy is made |
+| Questions about your meetings and their answers | Nowhere: gone when the app quits |
 | What `whisp sync` last saw | `sync-state.json` in `~/Library/Application Support/whisp` |
 | Settings and your dictionary | `~/.config/whisp/config.toml` |
 | Voiceprints (numbers, never audio) | `voices.json`, and your own in `my-voice.json`, in `~/Library/Application Support/whisp` |

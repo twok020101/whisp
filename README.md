@@ -144,6 +144,7 @@ is missing.
 | `whisp look Notes [--menus] [--status] [--find text] [--read]` | Show an app the way the agent reads it (its window as text; `--read` gives what it says, without the controls; `whisp look --all` checks every open app) |
 | `whisp doc report.xlsx [--count]` | Show a file the way the agent reads it: Excel, PowerPoint, PDF, Word, CSV or text, as text |
 | `whisp notes list` / `search <words>` / `show <meeting>` | Read meeting notes and transcripts in the terminal (`--json` for scripts) |
+| `whisp notes ask <question>` | Answer a question from all your meetings, with the lines the answer came from (`--passages` shows only the lines, `--json` for scripts) |
 | `whisp notes rename <meeting> <title>` | Give a meeting another title |
 | `whisp mcp setup [claude\|codex]` | Let Claude Code and Codex read your meeting notes (see [Meeting notes in your coding agent](#meeting-notes-in-your-coding-agent)) |
 
@@ -229,6 +230,24 @@ be to count as background. `only_my_voice = false` turns it all off.
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved. If whisp is cut off during a call (a
   crash, an update), the next start turns the `.live.txt` into a normal note.
+
+### Questions across meetings
+
+Ask in your own words, about one meeting or many: "What did Asha tell me recently?", "What happened in
+the design review?", "Compare what the three vendors quoted".
+
+- **Where:** the box at the top of the app's Meetings page, the [voice agent](#voice-agent) ("wisp, what
+  did Rohit say about the invoices?") or `whisp notes ask`. In the app you can
+  ask a follow-up ("and who agreed?").
+- **Every answer shows its lines.** Each `[1]` is a line of a note or transcript, with its meeting, day and
+  time; click one to open the meeting there. A source the model made up is dropped, and an answer left
+  without any says so.
+- **Names it isn't sure of stay unsure.** When a voice has no name, or only a guessed one, the answer says
+  so instead of putting words in somebody's mouth. A person nobody is called gets "nobody by that name".
+- **Languages:** questions and meetings may mix English and Hindi, in either script.
+- **Private:** the search runs on your Mac over the Markdown files, without an index. Your model gets only
+  the matching lines, not all your meetings ([details](docs/privacy.md)). A local model keeps those here too.
+  Without a model there is no answer, but `whisp notes ask --passages` still finds the lines.
 
 ### Room meetings
 
@@ -377,6 +396,10 @@ pause; say them again and they count.
 The first time it is switched on, macOS asks once for each open app whisp may control (Chrome, Notes, Mail…), all
 together; other apps ask the first time they are used. It picks the most natural voice installed; download a Premium voice (System Settings → Accessibility → Read &
 Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. `voice` and `rate` in `[agent]` override.
+
+**From your meetings.** Ask what somebody said or what a meeting decided, and it looks through your saved
+notes and transcripts, and says which meeting it has the answer from
+(see [Questions across meetings](#questions-across-meetings)).
 
 **In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
 answers on screen instead of aloud and does not listen for replies on its own. Only the key or

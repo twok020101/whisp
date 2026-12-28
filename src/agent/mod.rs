@@ -31,6 +31,7 @@ mod goes_on;
 pub mod instant;
 mod listen;
 pub mod mcp;
+pub mod meetings;
 pub mod meant;
 pub mod meanwhile;
 pub mod memory;
@@ -129,6 +130,8 @@ impl Core {
             cancel,
             meanwhile: Default::default(),
             question: Default::default(),
+            notes_dir: cfg.meeting.notes_dir.clone(),
+            my_name: cfg.meeting.my_name.clone(),
         });
         // The app map is read from its file at once and rescanned when a day old.
         *tools.apps.write().unwrap_or_else(|e| e.into_inner()) = appmap::AppMap::load_or_scan(&app_file, &home);

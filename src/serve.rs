@@ -213,13 +213,40 @@ fn serve_client(stream: UnixStream, client: Arc<Client>, start: Arc<dyn Fn() -> 
             }
         };
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let reply = match handle(&req, &client, &start) {
-            Ok(data) => json!({"event": "reply", "id": id, "ok": true, "data": data}),
-            Err(e) => json!({"event": "reply", "id": id, "ok": false, "error": format!("{e:#}")}),
-        };
-        client.send(&reply);
+        // The model takes seconds over a question; the window's other requests don't wait for it.
+        if req["cmd"] == "ask_meetings" {
+            let client = client.clone();
+            let work = move || client.send(&reply(&id, ask_meetings(&req)));
+            if let Err(e) = std::thread::Builder::new().name("whisp-serve-ask".into()).spawn(work) {
+                log::warn!("could not start on a question: {e}");
+            }
+            continue;
+        }
+        client.send(&reply(&id, handle(&req, &client, &start)));
     }
     client.alive.store(false, Ordering::Relaxed);
+}
+
+fn reply(id: &Value, result: Result<Value>) -> Value {
+    match result {
+        Ok(data) => json!({"event": "reply", "id": id, "ok": true, "data": data}),
+        Err(e) => json!({"event": "reply", "id": id, "ok": false, "error": format!("{e:#}")}),
+    }
+}
+
+/// A question about the saved meetings, with the ones asked before it.
+fn ask_meetings(req: &Value) -> Result<Value> {
+    let question = str_arg(req, "question")?.trim();
+    if question.is_empty() {
+        bail!("ask something about your meetings");
+    }
+    let earlier = match req.get("earlier") {
+        Some(v) => serde_json::from_value(v.clone()).context("the earlier questions")?,
+        None => Vec::new(),
+    };
+    let c = cfg();
+    let answer = crate::ask::ask(&c.meeting.notes_dir, &*engine()?.llm, &c.meeting.my_name, question, &earlier)?;
+    Ok(serde_json::to_value(answer)?)
 }
 
 /// Starts the agent again with the live settings, if it is on.
@@ -795,6 +822,11 @@ mod tests {
         assert!(b["error"].as_str().unwrap().contains("setting up"));
         let c = read();
         assert!(c["error"].as_str().unwrap().contains("unknown request"));
+        // A question is answered from a thread of its own, under its own number.
+        writeln!(s, r#"{{"id":4,"cmd":"ask_meetings","question":" "}}"#).unwrap();
+        let d = read();
+        assert_eq!((&d["id"], &d["ok"]), (&json!(4), &json!(false)));
+        assert!(d["error"].as_str().unwrap().contains("ask something"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -805,6 +837,7 @@ mod tests {
         for source in [
             include_str!("../app/Sources/Model.swift"),
             include_str!("../app/Sources/Screens.swift"),
+            include_str!("../app/Sources/Ask.swift"),
             include_str!("../app/Sources/Settings.swift"),
             include_str!("../app/Sources/SettingsControls.swift"),
             include_str!("../app/Sources/MainWindow.swift"),

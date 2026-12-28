@@ -93,6 +93,9 @@ pub struct Toolbox {
     pub meanwhile: Meanwhile,
     /// The yes/no question asked last.
     pub question: Question,
+    /// The saved meetings, and what the user is called in them.
+    pub notes_dir: PathBuf,
+    pub my_name: String,
 }
 
 impl Toolbox {
@@ -199,6 +202,7 @@ impl Toolbox {
                     "value":{"type":"string"}},
                     "required":["action"]}),
             },
+            super::meetings::spec(),
         ];
         if self.screenshots {
             specs.push(Spec {
@@ -223,16 +227,19 @@ impl Toolbox {
         let name = name.rsplit("__").next().unwrap_or(name);
         let seen = &self.policy.seen;
         seen.made(&input.to_string());
-        let mut out = self.call_tool(name, input);
+        let mut kept = None;
+        let mut out = if name == "meetings" { self.meetings(input, &mut kept) } else { self.call_tool(name, input) };
         if from_outside(name, input, out.error) {
             seen.read(&out.text);
         }
         let what = super::activity::describe_call(name, input);
         let said = self.meanwhile.after_step(if out.error { "" } else { &what });
         let mut detail = serde_json::to_string(input).unwrap_or_default();
-        if !out.text.is_empty() {
+        // What was said in a meeting is not kept a second time in the activity.
+        let result = kept.as_deref().unwrap_or(&out.text);
+        if !result.is_empty() {
             detail.push_str("\n→ ");
-            detail.push_str(&out.text);
+            detail.push_str(result);
         }
         super::activity::log().add(super::activity::Kind::Step, &what, &detail, out.error);
         if let Some(said) = said {
@@ -258,6 +265,17 @@ impl Toolbox {
         };
         match result {
             Ok(out) => out,
+            Err(e) => ToolOutput::err(format!("{e:#}")),
+        }
+    }
+
+    fn meetings(&self, input: &Value, kept: &mut Option<String>) -> ToolOutput {
+        self.front.acting("Looking through your meetings");
+        match super::meetings::run(&self.notes_dir, &self.my_name, input) {
+            Ok(read) => {
+                *kept = Some(read.kept);
+                ToolOutput::ok(read.text)
+            }
             Err(e) => ToolOutput::err(format!("{e:#}")),
         }
     }
@@ -1085,6 +1103,8 @@ pub mod testing {
             cancel: Arc::new(AtomicBool::new(false)),
             meanwhile: Meanwhile::default(),
             question: Question::default(),
+            notes_dir: dir.join("notes"),
+            my_name: "Kshitij".into(),
         });
         Bench { tools, front, _notes: notes, dir }
     }
@@ -1345,11 +1365,29 @@ mod tests {
     }
 
     #[test]
+    fn meetings_are_read_and_not_kept_in_the_activity() {
+        let b = bench("meetings", true, Arc::new(NoScreen));
+        std::fs::create_dir_all(&b.tools.notes_dir).unwrap();
+        let md = crate::transcript::note_markdown("Standup", "2026-12-15 10:00", 30, None, "[01:10] Asha: The zanzibar audit slips\n");
+        std::fs::write(b.tools.notes_dir.join("2026-12-15 1000 Standup.md"), md).unwrap();
+        let mut kept = None;
+        let out = b.tools.meetings(&json!({"action":"find","about":["audit"]}), &mut kept);
+        assert!(out.text.contains("zanzibar audit slips"), "{out:?}");
+        assert_eq!(kept.as_deref(), Some("1 passages from 1 of 1 meetings"));
+        assert_eq!(b.front.acted.lock().unwrap().as_slice(), ["Looking through your meetings"]);
+        // What was said in a meeting is other people's words: steps after it are looked at closely.
+        assert!(!b.tools.policy.seen.outside());
+        b.tools.call("meetings", &json!({"action":"find","about":["audit"]}));
+        assert!(b.tools.policy.seen.outside());
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
     fn the_screenshot_tool_exists_only_when_switched_on() {
         let b = bench("shots", true, Arc::new(NoScreen));
         assert!(!b.tools.specs().iter().any(|s| s.name == "screenshot"));
         assert!(b.tools.call("screenshot", &json!({})).error);
-        assert_eq!(b.tools.specs().len(), 10);
+        assert_eq!(b.tools.specs().len(), 11);
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 }

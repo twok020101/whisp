@@ -183,7 +183,7 @@ impl Inner {
             bail!("no model set: put the name your server uses in [llm] cleanup_model and notes_model");
         }
         let started = Instant::now();
-        let no_thinking = self.cfg.fast_cleanup && (purpose == "cleanup" || purpose == "catchup");
+        let no_thinking = self.cfg.fast_cleanup && super::quick(purpose);
         let once = || -> Result<(String, (u32, u32))> {
             let key = self.key()?;
             self.rt.block_on(async {
@@ -482,6 +482,14 @@ impl Provider for OpenAi {
             "The person away from the keyboard is \"{my_name}\". This line just mentioned them:\n{said}\n\n<transcript>\n{recent}\n</transcript>"
         );
         self.inner.ask("catchup", model, CATCH_UP_SYSTEM, &user, 1024, Duration::from_secs(25)).context("writing the catch-up")
+    }
+
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, max_tokens: u32, timeout: Duration) -> Result<String> {
+        self.inner.ask(purpose, model, system, user, max_tokens, timeout)
+    }
+
+    fn runs(&self) -> super::Runs {
+        if self.inner.local() { super::Runs::ThisMac } else { super::Runs::Away }
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {

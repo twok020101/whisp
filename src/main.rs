@@ -3,6 +3,7 @@
 
 mod agent;
 mod app;
+mod ask;
 mod attach;
 mod audio;
 mod background;
@@ -34,6 +35,7 @@ mod permissions;
 mod platform;
 mod prices;
 mod profiles;
+mod recall;
 mod recover;
 mod ringing;
 mod room;
@@ -331,6 +333,17 @@ enum AppAction {
 
 #[derive(Subcommand)]
 enum NotesAction {
+    /// Ask about your meetings in your own words; the answer names the lines it comes from.
+    Ask {
+        /// e.g. what did Asha tell me about the release
+        question: Vec<String>,
+        /// Show the passages an answer would be made from, and ask for none.
+        #[arg(long)]
+        passages: bool,
+        /// JSON, for scripts and agents.
+        #[arg(long)]
+        json: bool,
+    },
     /// Meetings, newest first.
     List {
         /// Only meetings on or after this day (YYYY-MM-DD, today, yesterday, or days back).
@@ -685,6 +698,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
         Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
+        Command::Notes { action: NotesAction::Ask { question, passages, json } } => notes_ask(&cfg, &question.join(" "), passages, json),
         Command::Notes { action } => notes_command(&cfg.meeting.notes_dir, action),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
@@ -946,8 +960,41 @@ fn run(cfg: Arc<Config>, config_file: Option<PathBuf>, meetings: bool) -> Result
     Ok(())
 }
 
+fn notes_ask(cfg: &Config, question: &str, passages: bool, json: bool) -> Result<()> {
+    if question.trim().is_empty() {
+        anyhow::bail!("ask something, for example: whisp notes ask what did Asha say about the release");
+    }
+    let llm = llm::from_config(&cfg.llm, runtime())?;
+    if passages {
+        print!("{}", ask::passages(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question));
+        return Ok(());
+    }
+    let a = ask::ask(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question, &[])?;
+    if json {
+        println!("{}", serde_json::to_string(&a)?);
+        return Ok(());
+    }
+    if !a.text.is_empty() {
+        println!("{}", a.text);
+    }
+    for c in &a.cautions {
+        println!("\nNote: {c}");
+    }
+    if !a.sources.is_empty() {
+        println!("\nFrom {} meetings looked through:", a.looked_at);
+    }
+    for s in &a.sources {
+        let guess = if s.sure == Some(recall::Sure::Guessed) { "?" } else { "" };
+        let who = s.who.as_ref().map(|w| format!("{w}{guess}: ")).unwrap_or_default();
+        let part = s.at.clone().or_else(|| s.section.clone().filter(|x| !x.is_empty())).unwrap_or_else(|| "notes".into());
+        println!("[{}] {}, {}, {part}\n    {who}{}", s.n, s.title, recall::spoken_date(&s.date), s.quote);
+    }
+    Ok(())
+}
+
 fn notes_command(dir: &std::path::Path, action: NotesAction) -> Result<()> {
     match action {
+        NotesAction::Ask { .. } => unreachable!("answered with the model's settings"),
         NotesAction::List { since, until, limit, json } => {
             let all: Vec<_> = notes::list(dir).into_iter().filter(|m| notes::in_range(m, since.as_deref(), until.as_deref())).collect();
             if all.is_empty() && !json {

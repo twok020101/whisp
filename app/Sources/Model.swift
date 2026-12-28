@@ -188,6 +188,10 @@ final class AppModel: ObservableObject {
     @Published var selectedLine: String?
     /// The transcript row the window should bring into view.
     @Published var rowInView: String?
+    /// A line of that meeting to go to, whole as it is in the file (an answer's source).
+    @Published var sourceLine: String?
+    /// Questions asked about the meetings since the app started, newest first. Never saved.
+    @Published var questions: [MeetingQuestion] = []
     @Published var needsRestart = false
     @Published var lastError: String?
 

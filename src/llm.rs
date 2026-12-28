@@ -46,6 +46,20 @@ pub fn agent_can_use(kind: &str) -> bool {
     !matches!(kind, "openai" | "local")
 }
 
+/// Where a provider's model runs: how much it can read at once, how long it may take, and
+/// whether there is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Runs {
+    Nowhere,
+    ThisMac,
+    Away,
+}
+
+/// Requests whose answer is short and waited for: thinking is turned off for them.
+fn quick(purpose: &str) -> bool {
+    matches!(purpose, "cleanup" | "catchup" | "plan")
+}
+
 /// Meeting notes as the model wrote them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Notes {
@@ -67,6 +81,12 @@ pub trait Provider: Send + Sync {
     fn notes_with(&self, model: &str, transcript: &str, title: &str, date: &str, my_name: &str) -> Result<String>;
     /// A short catch-up for someone whose name was just said in a call, using `model`.
     fn catch_up_with(&self, model: &str, recent: &str, my_name: &str, said: &str) -> Result<String>;
+    /// The answer to `user` under the instructions in `system`, using `model`. `purpose` is what
+    /// the usage page counts it as.
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, max_tokens: u32, timeout: Duration) -> Result<String>;
+    fn runs(&self) -> Runs {
+        Runs::Away
+    }
     /// Text models the account can see. May fail when listing is not allowed.
     fn list_models(&self) -> Result<Vec<ModelInfo>>;
     /// One short request to each configured model, to check access.
@@ -159,6 +179,12 @@ impl Provider for NoModel {
     fn catch_up_with(&self, _: &str, _: &str, _: &str, _: &str) -> Result<String> {
         bail!("no model configured (llm.provider = \"none\")")
     }
+    fn ask_with(&self, _: &str, _: &str, _: &str, _: &str, _: u32, _: Duration) -> Result<String> {
+        bail!("no model configured (llm.provider = \"none\")")
+    }
+    fn runs(&self) -> Runs {
+        Runs::Nowhere
+    }
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
         Ok(Vec::new())
     }
@@ -205,7 +231,7 @@ impl Bedrock {
         max_tokens: i32,
         timeout: Duration,
     ) -> Result<String> {
-        let fast = (purpose == "cleanup" || purpose == "catchup") && self.cfg.fast_cleanup && thinking_can_be_off(model);
+        let fast = quick(purpose) && self.cfg.fast_cleanup && thinking_can_be_off(model);
         match self.converse_once(purpose, model, system, user, max_tokens, timeout, fast) {
             // A model that refuses the thinking switch is asked again without it.
             Err(e) if fast && format!("{e:#}").contains("thinking") => {
@@ -335,6 +361,10 @@ impl Provider for Bedrock {
             "The person away from the keyboard is \"{my_name}\". This line just mentioned them:\n{said}\n\n<transcript>\n{recent}\n</transcript>"
         );
         self.converse("catchup", model, CATCH_UP_SYSTEM, &user, 600, Duration::from_secs(25)).context("writing the catch-up")
+    }
+
+    fn ask_with(&self, purpose: &str, model: &str, system: &str, user: &str, max_tokens: u32, timeout: Duration) -> Result<String> {
+        self.converse(purpose, model, system, user, max_tokens as i32, timeout)
     }
 
     fn list_models(&self) -> Result<Vec<ModelInfo>> {
