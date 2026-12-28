@@ -119,9 +119,19 @@ fn keycode(conn: &RustConnection, keysym: u32) -> Result<u8> {
 /// Every window on the desktop: the program it belongs to, by the class it gives itself, and its
 /// title.
 pub fn windows() -> Result<Vec<(String, String)>> {
+    listed("_NET_CLIENT_LIST")
+}
+
+/// The same for the window that has the keyboard.
+#[cfg(test)]
+pub fn in_front() -> Option<(String, String)> {
+    listed("_NET_ACTIVE_WINDOW").ok()?.pop()
+}
+
+fn listed(list: &str) -> Result<Vec<(String, String)>> {
     let (conn, root) = connect()?;
     let atom = |name: &str| -> Result<u32> { Ok(conn.intern_atom(false, name.as_bytes())?.reply()?.atom) };
-    let (list, name, utf8) = (atom("_NET_CLIENT_LIST")?, atom("_NET_WM_NAME")?, atom("UTF8_STRING")?);
+    let (list, name, utf8) = (atom(list)?, atom("_NET_WM_NAME")?, atom("UTF8_STRING")?);
     let ids = conn.get_property(false, root, list, AtomEnum::WINDOW, 0, 4096)?.reply()?;
     let mut all = Vec::new();
     for id in ids.value32().into_iter().flatten() {

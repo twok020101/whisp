@@ -44,6 +44,7 @@ fn desktop_text_is_pasted_and_the_clipboard_comes_back() {
     let _ = std::fs::remove_file(&typed);
     let _terminal = start("xterm", &["-u8", "-title", "Zoom Meeting", "-e", "sh", "-c", &format!("cat > {}", typed.display())]);
     until("the terminal's window", || x11::windows().ok()?.into_iter().find(|(program, title)| program == "XTerm" && title == "Zoom Meeting"));
+    until("the terminal in front", || x11::in_front().filter(|(program, _)| program == "XTerm"));
     until("the prompt", || typed.exists().then_some(()));
     copy_text("what I had copied").unwrap();
     // Letters a layout may not have.

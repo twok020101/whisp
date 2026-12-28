@@ -39,8 +39,10 @@ pactl load-module module-null-sink sink_name=voice >/dev/null
 pactl load-module module-remap-source source_name=whisp_mic master=voice.monitor source_properties=device.description=Microphone >/dev/null
 DISPLAY=":$(cat "$work/display")"
 export DISPLAY
-openbox >"$work/windows.log" 2>&1 &
+# A window that opens before openbox is ready never comes to the front.
+openbox --startup "touch $work/ready" >"$work/windows.log" 2>&1 &
 windows=$!
+until [ -e "$work/ready" ]; do sleep 0.1; done
 pactl set-default-sink speaker
 pactl set-default-source whisp_mic
 
