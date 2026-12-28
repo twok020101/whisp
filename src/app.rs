@@ -53,7 +53,7 @@ fn archive() -> Option<PathBuf> {
 }
 
 fn npm_root() -> Option<PathBuf> {
-    let out = Command::new("npm").args(["root", "-g"]).output().ok()?;
+    let out = crate::os::npm().args(["root", "-g"]).output().ok()?;
     let s = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && !s.is_empty()).then(|| PathBuf::from(s))
 }

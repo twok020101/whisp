@@ -847,12 +847,12 @@ impl App {
             KeyCode::Char('s') => self.start_naming(),
             KeyCode::Char('o') | KeyCode::Enter => {
                 if let Some(p) = self.selected_note() {
-                    let _ = std::process::Command::new("open").arg(&p).spawn();
+                    crate::os::open(&p);
                 }
             }
             KeyCode::Char('f') => {
                 if let Some(p) = self.selected_note() {
-                    let _ = std::process::Command::new("open").arg("-R").arg(&p).spawn();
+                    crate::os::reveal(&p);
                 }
             }
             KeyCode::Char('c') => {

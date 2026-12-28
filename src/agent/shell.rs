@@ -6,7 +6,6 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +14,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::os;
+
 static ENV: OnceLock<Option<HashMap<String, String>>> = OnceLock::new();
 
+/// Git's bash is what Claude Code and most developers use on Windows; PowerShell is always there.
+/// Both take a command line after `-c`.
+#[cfg(windows)]
+fn user_shell() -> String {
+    let programs = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+    let bash = Path::new(&programs).join(r"Git\bin\bash.exe");
+    if bash.exists() { bash.display().to_string() } else { "powershell".into() }
+}
+
+#[cfg(unix)]
 fn user_shell() -> String {
     let shell = std::env::var("SHELL").unwrap_or_default();
     if !shell.is_empty() && Path::new(&shell).exists() {
@@ -29,17 +40,13 @@ fn user_shell() -> String {
 pub fn login_env() -> Option<&'static HashMap<String, String>> {
     ENV.get_or_init(|| {
         let shell = user_shell();
-        if shell.ends_with("/sh") {
+        // On Windows every program already has the user's environment.
+        if shell.ends_with("/sh") || cfg!(windows) {
             return None;
         }
-        let mut child = Command::new(&shell)
-            .args(["-l", "-i", "-c", "printf '\\0WHISPENV\\0'; env -0"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .process_group(0)
-            .spawn()
-            .ok()?;
+        let mut cmd = Command::new(&shell);
+        cmd.args(["-l", "-i", "-c", "printf '\\0WHISPENV\\0'; env -0"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let mut child = os::on_its_own(&mut cmd).spawn().ok()?;
         let mut out = child.stdout.take()?;
         let reader = std::thread::spawn(move || {
             let mut buf = Vec::new();
@@ -94,20 +101,14 @@ pub fn command(line: &str, cwd: Option<&Path>) -> Command {
     }
     // Tools that would open a pager or ask a question get no terminal to do it in.
     cmd.env("PAGER", "cat").env("GIT_PAGER", "cat").env("GIT_TERMINAL_PROMPT", "0").env("CI", "1").env("NO_COLOR", "1");
-    cmd.stdin(Stdio::null()).process_group(0);
+    os::on_its_own(cmd.stdin(Stdio::null()));
     cmd
 }
 
-/// Stops a process group started by [`command`].
-pub fn kill_group(pid: u32, signal: &str) {
-    let _ = Command::new("/bin/kill")
-        .args([&format!("-{signal}"), "--", &format!("-{pid}")])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
-}
-
 pub fn alive(pid: u32) -> bool {
+    if cfg!(windows) {
+        return os::process_name(pid).is_some();
+    }
     Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
         .stdout(Stdio::null())
@@ -133,7 +134,7 @@ pub fn run(line: &str, cwd: Option<&Path>, timeout: Duration, cancel: &AtomicBoo
 /// The same for a program started directly (no shell in between).
 pub fn run_program(program: &str, args: &[&str], timeout: Duration, cancel: &AtomicBool) -> Result<Output> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).process_group(0);
+    os::on_its_own(cmd.args(args).stdin(Stdio::null()));
     if let Some(env) = login_env() {
         cmd.envs(env);
     }
@@ -159,9 +160,9 @@ fn run_command(mut cmd: Command, timeout: Duration, cancel: &AtomicBool) -> Resu
             Some(status) => break status.code(),
             None if cancel.load(Ordering::Relaxed) || started.elapsed() > timeout => {
                 timed_out = !cancel.load(Ordering::Relaxed);
-                kill_group(pid, "TERM");
+                os::stop_tree(pid, false);
                 std::thread::sleep(Duration::from_millis(150));
-                kill_group(pid, "KILL");
+                os::stop_tree(pid, true);
                 let _ = child.wait();
                 break None;
             }

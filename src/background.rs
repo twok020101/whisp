@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::config;
+use crate::{config, os};
 
 /// Set on the background whisp, so it logs to its day file and keeps its terminal output short.
 pub const CHILD_ENV: &str = "WHISP_BACKGROUND";
@@ -27,10 +27,8 @@ pub fn log_file() -> PathBuf {
 /// The background whisp's process id, if it is still running.
 fn running() -> Option<u32> {
     let pid: u32 = std::fs::read_to_string(pid_file()).ok()?.trim().parse().ok()?;
-    let out = Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm="]).output().ok()?;
-    let name = String::from_utf8_lossy(&out.stdout);
     // The id may have been reused by another program since.
-    name.trim().rsplit('/').next().is_some_and(|n| n.starts_with("whisp")).then_some(pid)
+    os::process_name(pid).is_some_and(|n| n.starts_with("whisp")).then_some(pid)
 }
 
 /// Whether `whisp start` left a whisp running.
@@ -52,12 +50,8 @@ pub fn start(config_file: Option<&Path>) -> Result<()> {
     }
     cmd.env(CHILD_ENV, "1");
     cmd.arg("run").stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log);
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Its own process group: closing the terminal or Ctrl+C there does not reach it.
-        cmd.process_group(0);
-    }
+    // Closing the terminal or Ctrl+C there does not reach it.
+    os::on_its_own(&mut cmd);
     let mut child = cmd.spawn().context("starting whisp in the background")?;
     std::fs::write(pid_file(), child.id().to_string())?;
     // Give it a moment: a missing model or a bad setting ends it at once.
@@ -79,7 +73,11 @@ pub fn stop() -> Result<()> {
         return Ok(());
     };
     // Like Ctrl+C: a meeting being recorded is saved first.
-    let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+    if cfg!(windows) {
+        crate::control::send("stop")?;
+    } else {
+        let _ = Command::new("kill").args(["-INT", &pid.to_string()]).status();
+    }
     for _ in 0..300 {
         std::thread::sleep(Duration::from_millis(100));
         if running().is_none() {

@@ -14,7 +14,6 @@
 //! no app is connected, and the state is only compared four times a second while one is.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -25,6 +24,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 
 use crate::config::{self, Config};
+use crate::os::{self, UnixListener, UnixStream};
 use crate::platform::KeyEvent;
 use crate::{agent, meeting, notes, overlay, permissions, stats, status};
 
@@ -142,10 +142,7 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
     std::fs::create_dir_all(config::data_dir())?;
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).with_context(|| format!("listening on {}", path.display()))?;
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    os::only_you(&path)?;
     SERVING.store(true, Ordering::Relaxed);
     crate::voice::on_progress(|step| {
         broadcast(&match step {

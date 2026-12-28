@@ -8,6 +8,7 @@ mod audio;
 mod background;
 mod calls;
 mod config;
+mod control;
 mod diarize;
 mod dictionary;
 mod dictation;
@@ -27,6 +28,7 @@ mod mention;
 mod models;
 mod notes;
 mod notes_mcp;
+mod os;
 mod overlay;
 mod permissions;
 mod platform;
@@ -266,6 +268,13 @@ enum Command {
     },
     /// Stop whisp running in the background.
     Stop,
+    /// Start dictating in the whisp that is running, or finish: for a keyboard shortcut of your
+    /// desktop's own, where whisp cannot see the keyboard.
+    #[cfg(not(target_os = "macos"))]
+    Dictate,
+    /// Start recording a meeting in the whisp that is running, or stop and write its notes.
+    #[cfg(not(target_os = "macos"))]
+    Record,
     /// The agent's natural voice: status, download, or say something.
     Voice {
         #[command(subcommand)]
@@ -660,6 +669,10 @@ fn real_main(cli: Cli) -> Result<()> {
             background::stop()
         }
         Command::Stop => background::stop(),
+        #[cfg(not(target_os = "macos"))]
+        Command::Dictate => control::send("dictate").map(|_| ()),
+        #[cfg(not(target_os = "macos"))]
+        Command::Record => control::send("meeting").map(|said| println!("{said}")),
         Command::Voice { action } => voice_command(action.unwrap_or(VoiceAction::Status)),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
@@ -814,6 +827,34 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
             }
         })?;
     }
+    let toggle_meeting = |manual: &meeting::Manual| {
+        manual.toggle(|r| match r {
+            Ok(_) => {} // the recorder logs where the note went
+            Err(e) => log::error!("meeting not saved: {e:#}"),
+        })
+    };
+    if !cfg!(target_os = "macos") {
+        let (manual, keys, quit) = (manual.clone(), key_tx.clone(), quit.clone());
+        let listening = control::listen(move |word| match word {
+            // A tap of the dictation key: starts hands-free dictation, or ends the one in progress.
+            "dictate" => {
+                keys.send(platform::KeyEvent::Down).and_then(|()| keys.send(platform::KeyEvent::Up)).context("dictation is not running")?;
+                Ok("listening, or finishing what you said".into())
+            }
+            "meeting" => Ok(match toggle_meeting(&manual)? {
+                meeting::Toggled::Started(t) => format!("recording \"{t}\". `whisp record` again stops it"),
+                _ => "finishing the meeting: writing its notes".into(),
+            }),
+            "stop" => {
+                quit.store(true, Ordering::Relaxed);
+                Ok("stopping".into())
+            }
+            other => anyhow::bail!("this whisp does not know \"{other}\""),
+        });
+        if let Err(e) = listening {
+            log::warn!("`whisp dictate` and `whisp record` will not reach this whisp: {e:#}");
+        }
+    }
     {
         let manual = manual.clone();
         std::thread::Builder::new().name("whisp-shortcuts".into()).spawn(move || {
@@ -822,10 +863,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
                     platform::Hit::Dictation(k) => {
                         let _ = key_tx.send(k);
                     }
-                    platform::Hit::Meeting => match manual.toggle(|r| match r {
-                        Ok(_) => {} // the recorder logs where the note went
-                        Err(e) => log::error!("meeting not saved: {e:#}"),
-                    }) {
+                    platform::Hit::Meeting => match toggle_meeting(&manual) {
                         Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop"),
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Ok(meeting::Toggled::Widened) => {} // `toggle` never widens
@@ -1000,9 +1038,9 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     // Started by Whisp.app: go when the app goes, even if it was killed without a word. An
     // engine left behind would lose the app as its "responsible" process, and macOS would then
     // judge Input Monitoring and the rest by the engine alone, which nobody can allow.
-    let app_parent = std::env::var_os("WHISP_APP").map(|_| std::os::unix::process::parent_id());
+    let app_parent = std::env::var_os("WHISP_APP").map(|_| os::parent_id());
     while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
-        if app_parent.is_some_and(|p| std::os::unix::process::parent_id() != p) {
+        if app_parent.is_some_and(|p| os::parent_id() != p) {
             log::info!("Whisp.app has gone; stopping");
             break;
         }

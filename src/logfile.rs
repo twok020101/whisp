@@ -203,12 +203,7 @@ fn make_bundle(dir: &Path, recordings: bool) -> Result<PathBuf> {
     std::fs::write(staging.join("version.txt"), format!("whisp {}\n{}\n", env!("CARGO_PKG_VERSION"), std::env::consts::ARCH))?;
     let out_dir = dirs::desktop_dir().filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
     let zip = out_dir.join(format!("{name}.zip"));
-    let status = if cfg!(target_os = "macos") {
-        std::process::Command::new("ditto").arg("-c").arg("-k").arg("--keepParent").arg(&staging).arg(&zip).status()
-    } else {
-        std::process::Command::new("zip").arg("-qr").arg(&zip).arg(&name).current_dir(std::env::temp_dir()).status()
-    }
-    .context("making the zip")?;
+    let status = crate::os::zip_folder(&staging, &zip).context("making the zip")?;
     let _ = std::fs::remove_dir_all(&staging);
     anyhow::ensure!(status.success(), "making the zip failed ({status})");
     Ok(zip)

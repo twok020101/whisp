@@ -198,7 +198,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => {
-                let _ = std::process::Command::new("open").arg("-R").arg(activity::log().path()).spawn();
+                crate::os::reveal(activity::log().path());
             }
             _ => {}
         }

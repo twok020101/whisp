@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -289,8 +289,8 @@ fn key_from_env(name: &str) -> Result<String> {
 
 /// Runs the user's own command and returns what it prints. Its output never goes in an error.
 fn key_from_command(command: &str) -> Result<String> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = crate::os::shell(command);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(env) = shell::login_env() {
         cmd.envs(env);
     }

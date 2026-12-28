@@ -1,0 +1,20 @@
+name: Windows try
+on:
+  push:
+    branches: ["claude/project-thread-31vo41"]
+permissions:
+  contents: read
+concurrency:
+  group: windows-try
+  cancel-in-progress: true
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - run: cargo test --locked --no-run
+      - run: cargo test --locked

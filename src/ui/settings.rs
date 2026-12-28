@@ -697,7 +697,7 @@ impl App {
             Act::NotesDir => {
                 let dir = self.cfg.meeting.notes_dir.clone();
                 let _ = std::fs::create_dir_all(&dir);
-                let _ = std::process::Command::new("open").arg(&dir).spawn();
+                crate::os::open(&dir);
             }
             Act::Voice(_) | Act::MyVoice => self.notify("x forgets this voice"),
             Act::OnlyMe => {
@@ -751,7 +751,7 @@ impl App {
                 if !path.exists() {
                     let _ = Config::write_default();
                 }
-                let _ = std::process::Command::new("open").arg("-t").arg(&path).spawn();
+                crate::os::edit(&path);
             }
             Act::Update => match status::snapshot().update {
                 Some(status::Update::Available(v)) => self.notify_tone(format!("Run  whisp update  in a terminal to install {v}"), Tone::Info),

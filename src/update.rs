@@ -100,7 +100,7 @@ pub async fn install(to: Version) -> Result<String> {
     match this_install()? {
         Install::Npm | Install::App => {
             let spec = format!("whisp-cli@{to}");
-            let out = tokio::task::spawn_blocking(move || std::process::Command::new("npm").args(["install", "-g", &spec]).output())
+            let out = tokio::task::spawn_blocking(move || crate::os::npm().args(["install", "-g", &spec]).output())
                 .await?
                 .context("running npm (is Node.js on your PATH?)")?;
             if !out.status.success() {
