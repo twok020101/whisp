@@ -26,6 +26,7 @@ pub(crate) enum Cmd {
     Toggle(Act),
     NameSpeakers,
     Rewrite,
+    RenameNote,
     EditNote,
     OpenNotesFolder,
     CopyLast,
@@ -113,6 +114,7 @@ impl App {
             item("Do", "☺", "Set your name", "for transcripts and name alerts", "", Cmd::SetName),
             item("Do", "◌", "Test how Whisper hears your name", "say it into the microphone", "", Cmd::TestName),
             item("Do", "❖", "Name the speakers in this note", "teaches whisp their voices", "s", Cmd::NameSpeakers),
+            item("Do", "✎", "Rename this meeting", "its title and file name", "t", Cmd::RenameNote),
             item("Do", "↻", "Rewrite this note's summary", "with the notes model", "r", Cmd::Rewrite),
             item("Do", "✎", "Edit this note", "in $EDITOR", "e", Cmd::EditNote),
             item("Do", "⌂", "Open the notes folder", "in Finder", "", Cmd::OpenNotesFolder),
@@ -276,6 +278,10 @@ impl App {
                 self.go(Screen::Notes);
                 self.load_preview();
                 self.start_naming();
+            }
+            Cmd::RenameNote => {
+                self.go(Screen::Notes);
+                self.start_renaming();
             }
             Cmd::Rewrite => {
                 self.go(Screen::Notes);

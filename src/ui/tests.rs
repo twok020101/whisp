@@ -590,3 +590,30 @@ fn the_agent_takes_a_model_and_a_thinking_setting_from_models() {
     assert_eq!(short_model("amazon.nova-lite-v1:0"), "nova-lite-v1:0");
     assert_eq!(short_model("haiku"), "haiku");
 }
+
+#[test]
+fn a_meeting_is_renamed_from_the_notes_screen() {
+    let dir = std::env::temp_dir().join(format!("whisp-ui-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (file, title) in [("2026-12-15 1000 Teams call 10 00.md", "Teams call 10:00"), ("2026-12-14 0900 Standup.md", "Standup")] {
+        std::fs::write(dir.join(file), transcript::note_markdown(title, "2026-12-15 10:00", 5, None, "[00:01] Asha: hi\n")).unwrap();
+    }
+    let mut cfg = Config::default();
+    cfg.meeting.notes_dir = dir.clone();
+    let _live = live_lock();
+    let (mut app, _, _) = app_with(cfg, None);
+    app.reload_notes();
+    app.go(Screen::Notes);
+    app.select_note(&dir.join("2026-12-15 1000 Teams call 10 00.md"));
+    app.start_renaming();
+    assert_eq!(app.buffer, "Teams call 10:00", "starts from the title it has");
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    let shown = draw(&mut app, &mut term, "rename");
+    assert!(shown.contains("Meeting title") && shown.contains("Teams call 10:00"), "{shown}");
+    app.buffer = "Pricing for Acme".into();
+    app.on_input_key(KeyEvent::from(KeyCode::Enter));
+    let now = dir.join("2026-12-15 1000 Pricing for Acme.md");
+    assert_eq!(app.selected_note(), Some(now), "still the one selected");
+    assert_eq!(app.notes.len(), 2);
+}

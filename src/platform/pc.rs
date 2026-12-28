@@ -214,6 +214,10 @@ pub fn teams_tiles() -> Option<Vec<String>> {
     None
 }
 
+pub fn teams_title() -> Option<String> {
+    None
+}
+
 pub fn automation_allowed(_bundle_id: &str, _ask: bool) -> Option<bool> {
     None
 }
