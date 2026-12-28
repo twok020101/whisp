@@ -29,6 +29,7 @@ mod models;
 mod notes;
 mod notes_mcp;
 mod overlay;
+mod peer;
 mod permissions;
 mod platform;
 mod prices;

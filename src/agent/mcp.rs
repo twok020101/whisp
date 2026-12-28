@@ -6,7 +6,8 @@
 //! same safety rules answer them as for the Bedrock brain. Claude Code's own shell and file
 //! tools are off, so nothing it does goes around those rules.
 //!
-//! The socket is in whisp's data folder and only this user can open it.
+//! The socket is in whisp's data folder and only this user can open it. Only a bridge that this
+//! whisp started, through its Claude Code, gets an answer.
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -68,6 +69,10 @@ pub fn serve(tools: Arc<Toolbox>, path: &Path) -> Result<Server> {
                     break;
                 }
                 let Ok(conn) = conn else { continue };
+                if !crate::peer::started_by_us(&conn) {
+                    log::warn!("another program tried to use the agent's tools and was turned away");
+                    continue;
+                }
                 let (tools, serial) = (tools.clone(), serial.clone());
                 std::thread::spawn(move || {
                     if let Err(e) = answer(conn, &tools, &serial) {

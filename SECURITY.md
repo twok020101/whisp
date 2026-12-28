@@ -20,6 +20,15 @@ Things that count:
 - A way for another local user or app to read notes, voiceprints or logs it should not reach.
 - Problems in the update path or the release build.
 
+## What protects your data
+
+- whisp's folders open for your account only, and the logs count words instead of holding them
+  ([privacy](docs/privacy.md)).
+- The engine behind Whisp.app, which has the macOS permissions, takes orders only from the app and
+  from the `whisp` it was released with. The agent's tools answer only what that engine started.
+- The voice agent's steps go through rules in whisp's own code, not in the model
+  ([voice agent](README.md#voice-agent)).
+
 ## Supported versions
 
 Fixes go into the latest release. whisp updates itself once a day unless `[update] auto` is set

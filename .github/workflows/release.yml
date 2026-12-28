@@ -184,6 +184,14 @@ jobs:
           echo "WHISP_SIGN_KEYCHAIN=$kc" >> "$GITHUB_ENV"
       - name: Whisp.app
         run: ARCH="${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" app/build.sh target/release/whisp target/app
+      - name: Sign the terminal's whisp like the app
+        # The app's engine takes orders only from a program with its own signature (src/peer.rs).
+        if: env.WHISP_SIGN_IDENTITY
+        run: |
+          codesign --force --sign "$WHISP_SIGN_IDENTITY" --keychain "$WHISP_SIGN_KEYCHAIN" --identifier dev.whisp.cli target/release/whisp
+          for f in target/release/whisp target/app/Whisp.app target/app/Whisp.app/Contents/Helpers/whisp; do
+            codesign --verify --strict -R "=certificate leaf = H\"$WHISP_SIGN_IDENTITY\"" "$f"
+          done
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"

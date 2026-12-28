@@ -156,6 +156,7 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             crate::voice::Progress::Failed(e) => json!({"event": "voice_progress", "error": e}),
         })
     });
+    crate::peer::remember_ours();
     let start: Arc<dyn Fn() -> Result<Engine> + Send + Sync> = Arc::new(start);
     if config::live().is_some_and(|c| c.models.whisper_path().exists()) {
         bring_up(&start);
@@ -166,6 +167,11 @@ pub fn listen(start: impl Fn() -> Result<Engine> + Send + Sync + 'static) -> Res
             let Ok(stream) = stream else { continue };
             let Ok(out) = stream.try_clone() else { continue };
             let client = Arc::new(Client { out: Mutex::new(out), alive: AtomicBool::new(true) });
+            if !crate::peer::may_command(&stream) {
+                log::warn!("another program tried to give whisp orders and was turned away");
+                client.send(&json!({"event": "refused"}));
+                continue;
+            }
             client.send(&json!({
                 "event": "hello",
                 "version": env!("CARGO_PKG_VERSION"),
