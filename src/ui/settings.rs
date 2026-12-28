@@ -97,6 +97,7 @@ pub(crate) enum Act {
     /// Your own voiceprint (x forgets it).
     MyVoice,
     UpdateMode,
+    ShareUsage,
     Speakers,
     Captions,
     AutoRecord,
@@ -454,7 +455,7 @@ impl App {
                     None => vec![theme::label("checked once a day"), theme::dim("   whisp update checks now")],
                 };
                 let cfg_path = self.cfg_path.clone().unwrap_or_else(crate::config::config_path);
-                vec![
+                let mut rows = vec![
                     Row::new(
                         "whisp",
                         vec![Span::styled(format!("v{}", env!("CARGO_PKG_VERSION")), theme::bold(ACCENT))],
@@ -511,7 +512,21 @@ impl App {
                         "Audio is transcribed here and never sent anywhere. Usage stats count words and times, never what you said. This session's history is kept in memory only.",
                         Act::Info,
                     ),
-                ]
+                ];
+                if crate::usage::available() {
+                    let value = match self.cfg.usage.share.trim() {
+                        "yes" => Span::styled("on", theme::bold(OK)),
+                        "no" => theme::label("off"),
+                        _ => Span::styled("off   not answered yet", theme::bold(theme::SKY)),
+                    };
+                    rows.push(Row::new(
+                        "Share how whisp does",
+                        vec![value],
+                        "Once a day, sends whisp's developer numbers: words you had to fix, crashes, which parts you use. Never what you said, wrote or asked, and no names. It shows them what to repair and what to build. whisp usage prints exactly what goes out.",
+                        Act::ShareUsage,
+                    ));
+                }
+                rows
             }
         }
     }
@@ -679,6 +694,11 @@ impl App {
                 let i = UPDATE_MODES.iter().position(|(m, _)| *m == cur).map(|i| i + 1).unwrap_or(0);
                 let (mode, name) = UPDATE_MODES[i % UPDATE_MODES.len()];
                 self.save_text("update", "auto", mode, &format!("New versions: {name}"), "when whisp next starts", |c| c.update.auto = mode.into());
+            }
+            Act::ShareUsage => {
+                let on = self.cfg.usage.share.trim() != "yes";
+                let (value, what) = if on { ("yes", "Sharing how whisp does: on") } else { ("no", "Sharing how whisp does: off") };
+                self.save_text("usage", "share", value, what, "from now on", |c| c.usage.share = value.into());
             }
             Act::Speakers => {
                 let on = !self.cfg.meeting.speakers;

@@ -35,6 +35,9 @@ pub enum Event {
         /// Languages heard, e.g. {"en": 120, "hi": 40} in lines.
         langs: BTreeMap<String, u32>,
         notes: bool,
+        /// How well the others were named (not in meetings saved before 2.10).
+        #[serde(default)]
+        who: Who,
     },
     Llm {
         at: DateTime<Local>,
@@ -46,14 +49,65 @@ pub enum Event {
         ms: u32,
         ok: bool,
     },
+    /// A dictation looked at again after it was pasted: how many of its words you changed.
+    Checked { at: DateTime<Local>, words: u32, changed: u32 },
+    /// Something you put right, or a part of whisp you used. Never what it was about.
+    Noted { at: DateTime<Local>, what: Noted },
+    /// A warning, an error or a crash: where in whisp's code, never the message.
+    Trouble { at: DateTime<Local>, level: Level, place: String },
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Noted {
+    /// A voice whisp had only numbered was given its name.
+    SpeakerNamed,
+    /// A name whisp had given was changed to another.
+    SpeakerRenamed,
+    /// "No, the other file" while the agent worked.
+    AgentCorrected,
+    RoomMeeting,
+    /// A coding agent read the meeting notes (`whisp mcp`).
+    NotesRead,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Warning,
+    Error,
+    Crash,
 }
 
 impl Event {
     pub fn at(&self) -> DateTime<Local> {
         match self {
-            Event::Dictation { at, .. } | Event::Meeting { at, .. } | Event::Llm { at, .. } => *at,
+            Event::Dictation { at, .. }
+            | Event::Meeting { at, .. }
+            | Event::Llm { at, .. }
+            | Event::Checked { at, .. }
+            | Event::Noted { at, .. }
+            | Event::Trouble { at, .. } => *at,
         }
     }
+}
+
+/// How the other people in a meeting came out: counts, no names.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Who {
+    /// The calling app ("Teams", "Zoom"), "room", or empty when it is none whisp knows.
+    pub app: String,
+    /// Voices with a name, voices with a name whisp wasn't sure of ("Asha?"), and voices left as
+    /// "Speaker 1" or "Others".
+    pub named: u32,
+    #[serde(default)]
+    pub unsure: u32,
+    pub unnamed: u32,
+    /// Words said by each of the three.
+    pub named_words: u32,
+    #[serde(default)]
+    pub unsure_words: u32,
+    pub unnamed_words: u32,
 }
 
 static WRITE: Mutex<()> = Mutex::new(());
@@ -76,6 +130,10 @@ pub fn record(event: Event) {
     if let Err(e) = result {
         log::debug!("stats not written: {e}");
     }
+}
+
+pub fn note(what: Noted) {
+    record(Event::Noted { at: Local::now(), what });
 }
 
 pub fn load() -> Vec<Event> {
@@ -171,6 +229,7 @@ pub fn summarize(events: &[Event], since: Option<DateTime<Local>>, prices: &BTre
                 m.output_tokens += u64::from(*output_tokens);
                 m.total_ms += u64::from(*ms);
             }
+            Event::Checked { .. } | Event::Noted { .. } | Event::Trouble { .. } => {}
         }
     }
     if conf_n > 0 {
@@ -206,7 +265,7 @@ pub fn daily(events: &[Event], days: usize, today: chrono::NaiveDate) -> Vec<(ch
         match e {
             Event::Dictation { words, .. } => slot.1 += u64::from(*words),
             Event::Meeting { minutes, .. } => slot.2 += u64::from(*minutes),
-            Event::Llm { .. } => {}
+            _ => {}
         }
     }
     out
@@ -216,24 +275,31 @@ pub fn since_days(days: i64) -> DateTime<Local> {
     Local::now() - Duration::days(days)
 }
 
-/// Share of the spoken words that the cleanup left in place, by longest common subsequence.
-pub fn kept_share(raw: &str, cleaned: &str) -> f32 {
-    let norm = |t: &str| -> Vec<String> {
-        t.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
-    };
-    let (a, b) = (norm(raw), norm(cleaned));
-    if a.is_empty() {
-        return 1.0;
-    }
-    let mut prev = vec![0u32; b.len() + 1];
-    for x in &a {
-        let mut cur = vec![0u32; b.len() + 1];
+/// The words of a text, lower-cased, without punctuation.
+pub fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
+}
+
+/// How many of the words of `a` are still in `b`, in order (longest common subsequence).
+pub fn kept_words(a: &[String], b: &[String]) -> usize {
+    let mut prev = vec![0usize; b.len() + 1];
+    for x in a {
+        let mut cur = vec![0usize; b.len() + 1];
         for (j, y) in b.iter().enumerate() {
             cur[j + 1] = if x == y { prev[j] + 1 } else { cur[j].max(prev[j + 1]) };
         }
         prev = cur;
     }
-    prev[b.len()] as f32 / a.len() as f32
+    prev[b.len()]
+}
+
+/// Share of the spoken words that the cleanup left in place.
+pub fn kept_share(raw: &str, cleaned: &str) -> f32 {
+    let a = words(raw);
+    if a.is_empty() {
+        return 1.0;
+    }
+    kept_words(&a, &words(cleaned)) as f32 / a.len() as f32
 }
 
 #[cfg(test)]
@@ -256,7 +322,7 @@ mod tests {
         let ev = vec![
             Event::Dictation { at: Local::now(), words: 10, audio_s: 4.0, stt_ms: 600, confidence: 0.9, kept: 0.8, cleaned: true },
             Event::Dictation { at: Local::now(), words: 20, audio_s: 6.0, stt_ms: 800, confidence: 0.7, kept: 1.0, cleaned: false },
-            Event::Meeting { at: Local::now(), minutes: 30, words_me: 100, words_others: 300, confidence: 0.0, langs: BTreeMap::from([("hi".into(), 5)]), notes: true },
+            Event::Meeting { at: Local::now(), minutes: 30, words_me: 100, words_others: 300, confidence: 0.0, langs: BTreeMap::from([("hi".into(), 5)]), notes: true, who: Who::default() },
             llm("global.anthropic.claude-haiku-5-5", 1_000_000, 0, true),
             llm("some.other-model", 10, 10, false),
         ];
@@ -296,7 +362,7 @@ mod tests {
         let events = vec![
             Event::Dictation { at: at(15), words: 10, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
             Event::Dictation { at: at(14), words: 5, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
-            Event::Meeting { at: at(15), minutes: 30, words_me: 1, words_others: 1, confidence: 0.9, langs: Default::default(), notes: true },
+            Event::Meeting { at: at(15), minutes: 30, words_me: 1, words_others: 1, confidence: 0.9, langs: Default::default(), notes: true, who: Who::default() },
             Event::Dictation { at: at(1), words: 99, audio_s: 1.0, stt_ms: 1, confidence: 0.9, kept: 1.0, cleaned: false },
         ];
         let d = daily(&events, 3, today);

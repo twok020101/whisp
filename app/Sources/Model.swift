@@ -176,6 +176,10 @@ final class AppModel: ObservableObject {
     @Published var config: [String: Any] = [:]
     @Published var screen: Screen = .home
     @Published var selectedMeeting: String?
+    /// Whether this build can send its numbers to whisp's developer at all (src/usage.rs).
+    @Published var canShare = false
+    /// Today's report, exactly as it would be sent.
+    @Published var shareReport = ""
     @Published var needsRestart = false
     @Published var lastError: String?
 
@@ -284,7 +288,7 @@ final class AppModel: ObservableObject {
     // MARK: requests
 
     func refreshAll() {
-        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice()
+        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice(); refreshSharing()
     }
 
     func refreshHistory() {
@@ -293,6 +297,18 @@ final class AppModel: ObservableObject {
     func refreshStats() {
         engine.call("stats", as: Stats.self) { if case .success(let s) = $0 { self.stats = s } }
     }
+    func refreshSharing() {
+        engine.request("usage") { r in
+            guard case .success(let v) = r, let v = v as? [String: Any] else { return }
+            self.canShare = v["available"] as? Bool ?? false
+            let today = v["today"] as? [Any] ?? []
+            let data = try? JSONSerialization.data(withJSONObject: today, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            self.shareReport = today.isEmpty ? "Nothing yet today." : data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        }
+    }
+    /// "yes", "no", or empty until the question is answered. Nothing is sent before a yes.
+    var sharing: String { (setting("usage", "share") as? String) ?? "" }
+    func share(_ yes: Bool) { set("usage", "share", yes ? "yes" : "no", restart: false) }
     func refreshMeetings() {
         engine.call("meetings", as: [MeetingInfo].self) { if case .success(let m) = $0 { self.meetings = m } }
     }

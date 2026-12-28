@@ -1,6 +1,7 @@
 mod ax;
 mod privacy;
 mod calls;
+mod field;
 mod hotkey;
 mod overlay;
 mod paste;
@@ -9,6 +10,7 @@ mod tap;
 mod teams;
 
 pub use calls::call_state;
+pub use field::{focused_field, Field};
 pub use hotkey::{keyboard_allowed, listen_shortcuts};
 pub use privacy::{ask_system_audio, automation_allowed, mic_allowed, open_privacy_pane, screen_recording_allowed, system_audio_allowed};
 pub use overlay::run_overlay;

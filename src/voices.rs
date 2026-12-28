@@ -8,6 +8,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 use crate::room::ROOM;
+use crate::stats::{self, Noted};
 use crate::transcript::{Line, OTHERS};
 
 /// Cosine similarity at which two voices count as the same person (CAM++ embeddings).
@@ -213,7 +214,9 @@ pub fn load_sidecar(note: &Path) -> BTreeMap<String, Vec<f32>> {
 
 /// Renames a speaker in a note and remembers the voice under the new name.
 pub fn name_speaker(note: &Path, from: &str, to: &str) -> Result<bool> {
-    name_speaker_in(note, from, to, &path())
+    let known = name_speaker_in(note, from, to, &path())?;
+    stats::note(if is_placeholder(from) || is_unnamed(from) { Noted::SpeakerNamed } else { Noted::SpeakerRenamed });
+    Ok(known)
 }
 
 fn name_speaker_in(note: &Path, from: &str, to: &str, store: &Path) -> Result<bool> {

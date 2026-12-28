@@ -98,6 +98,10 @@ impl AppAudio {
         self.app == TEAMS
     }
 
+    pub fn source(&self) -> Source {
+        Source { objects: self.objects.clone(), teams: self.is_teams(), may_ring: false, app: self.app.clone() }
+    }
+
     /// A call may be starting. Teams uses the microphone only in calls; elsewhere the other side
     /// must be playing too, since a voice note or a call's preview screen is microphone only.
     pub fn starting(&self) -> bool {
@@ -131,12 +135,13 @@ impl CallState {
     /// What a recording started by hand should capture besides the microphone.
     pub fn source(&self) -> Source {
         match self.on_call() {
-            Some(a) => Source { objects: a.objects.clone(), teams: a.is_teams(), may_ring: false },
+            Some(a) => a.source(),
             // A Teams call may still be joined: its window says nothing until then.
             None => Source {
                 objects: self.apps.iter().find(|a| a.is_teams()).map(|a| a.objects.clone()).unwrap_or_default(),
                 teams: true,
                 may_ring: false,
+                app: String::new(),
             },
         }
     }
@@ -153,6 +158,8 @@ pub struct Source {
     /// A Teams call whisp noticed on its own, which may still be ringing (see `ringing`). A
     /// recording asked for by hand is kept whatever happens.
     pub may_ring: bool,
+    /// Which app or site it is, as the call is titled; empty when no call was seen.
+    pub app: String,
 }
 
 /// How long a browser's call is remembered after its microphone and sound stop.
@@ -329,7 +336,7 @@ mod tests {
     fn another_call_wins_over_teams_holding_the_microphone() {
         let s = state(&[p(1, "com.microsoft.teams2", true, false), p(2, "us.zoom.xos", true, true)]);
         assert_eq!(s.on_call().unwrap().app, "Zoom");
-        assert_eq!(s.source(), Source { objects: vec![2], teams: false, may_ring: false });
+        assert_eq!(s.source(), Source { objects: vec![2], teams: false, may_ring: false, app: "Zoom".into() });
     }
 
     #[test]

@@ -18,6 +18,7 @@ pub struct Config {
     pub update: Update,
     pub agent: Agent,
     pub sync: Sync,
+    pub usage: Usage,
     /// USD per million tokens, keyed by (part of) a model ID, for the cost estimates. Models
     /// without an entry here are priced from LiteLLM's list, the way `ccusage` does.
     pub prices: BTreeMap<String, Price>,
@@ -38,6 +39,15 @@ impl Default for Update {
     fn default() -> Self {
         Self { auto: "install".into(), check_hours: 24 }
     }
+}
+
+/// Sharing how whisp is doing with its developer: numbers only, once a day (also `whisp usage`).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Usage {
+    /// "yes": send the day's counts (docs/privacy.md lists every one of them). "no": never.
+    /// Empty (default): not asked yet, and nothing is sent.
+    pub share: String,
 }
 
 /// The same setup on your other Macs, through a folder you choose (also `whisp sync <folder>`).
@@ -740,8 +750,9 @@ mod tests {
         ]
         .concat();
         let v = serde_json::to_value(Config::default()).unwrap();
-        // Set through their own requests: the Agent switch (`agent`) and the model choosers (`agent_model`).
-        let own = ["agent.enabled", "agent.model"];
+        // Set through their own requests: the Agent switch (`agent`) and the model choosers (`agent_model`),
+        // and the sharing switch (Model.swift).
+        let own = ["agent.enabled", "agent.model", "usage.share"];
         let mut missing = Vec::new();
         for (section, keys) in v.as_object().unwrap() {
             let Some(keys) = keys.as_object() else { continue };

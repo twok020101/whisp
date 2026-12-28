@@ -1,6 +1,7 @@
 # What leaves your Mac
 
-whisp has no account, no server of its own and no analytics. This page lists everything it sends
+whisp has no account and no server of its own. It tells its developer nothing unless you
+[say yes to that](#sharing-how-whisp-is-doing), and then only numbers. This page lists everything it sends
 and every host it contacts, so you can check it with a network monitor such as Little Snitch or
 LuLu. If you see a connection that is not on this page, that is a bug: please
 [report it](../SECURITY.md).
@@ -13,6 +14,7 @@ LuLu. If you see a connection that is not on this page, that is a bug: please
 | A meeting's transcript | Your model | Once, when the call ends, to write the notes |
 | What you ask the voice agent, and what it reads from app windows as text | Your model | Only while the agent is on and you talk to it |
 | Screenshots | Your model | Only while the agent is on and `[agent] screenshots` is on (the default; set it to `false` to stop them) |
+| Numbers about how whisp did that day ([all of them](#sharing-how-whisp-is-doing)) | whisp's developer, through PostHog in the EU | Once a day, only after you said yes. This version has nowhere to send them yet, so it neither asks nor sends |
 
 Audio is never sent anywhere. Speech is turned into text on the Mac. While a meeting is recorded,
 its audio is kept in a temporary file on the Mac (`~/Library/Application Support/whisp/tmp`) to tell
@@ -43,8 +45,54 @@ happens the next time it starts. The last ten requests to the voice agent are ke
 | `github.com` (and the hosts its downloads redirect to) | Downloads [whisp's speech model](speech-model.md) and, once your meetings have Hindi in them, the one for Hindi, the speaker models, the GPU library for the natural voice, and updates for a copy that was not installed through npm | Same as above; `[update] auto = "off"` |
 | `raw.githubusercontent.com` | Once a day, LiteLLM's public model price list (the one `ccusage` reads), for the cost estimates | `[update] auto = "off"`; the price list built into whisp is used |
 | `registry.npmjs.org` | Once a day, asks which version is the latest. A newer one is installed through `npm` | `[update] auto = "off"` |
+| `eu.i.posthog.com` | Once a day, the numbers below, if you said yes to sharing them | Say no, or `whisp usage off`. It is off until you say yes |
 
-These requests carry no identifier and nothing about you or your use of whisp.
+Apart from the last one, these requests carry no identifier and nothing about you or your use of
+whisp. The last one carries what the next section lists.
+
+## Sharing how whisp is doing
+
+To repair what whisp gets wrong, and to know which parts are worth building, its developer needs to
+see more than their own Mac. So whisp asks once whether it may send numbers. Until you say yes
+nothing is sent, and days before the yes never are. You can change your mind under Settings,
+Privacy (in the terminal, Settings, About), or with `whisp usage on` and `whisp usage off`.
+`[usage] share` in the config holds the answer, and `whisp sync` does not carry it to your other
+Macs. **`whisp usage` prints today's report exactly as it would be sent.**
+
+What you said, wrote, corrected or asked is never in it, nor the name of a person, meeting, file,
+app or model. Only numbers, yes or no, and words from fixed lists in
+[`src/usage.rs`](../src/usage.rs) can be, and a test fills every text whisp keeps with a marker and
+checks that it comes out nowhere. A report has a new random id each day: whisp sends nothing that
+links your days. PostHog sees the internet address a report comes from, as any server does; whisp asks it
+not to look up a place for it, and the project is set to throw the address away.
+
+| Event | Field | What it is |
+|---|---|---|
+| all | `version` | whisp's version |
+| `whisp day` | `dictations`, `dictated_words` | How many |
+| | `unsure_dictations`, `mean_confidence` | How sure the speech model was of itself |
+| | `checked_dictations`, `checked_words`, `changed_words`, `fixed_dictations` | How many dictated words you changed in the minute after (below) |
+| | `mean_kept_by_cleanup`, `mean_transcribe_ms` | How much of the text the cleanup left as heard, and how long the speech model took |
+| | `dictionary_words_added` | How many words and replacements were added to your dictionary |
+| | `meetings`, `meeting_minutes`, `meetings_without_notes`, `room_meetings` | How many, how long, and how many ended without notes |
+| | `lines_english`, `lines_hindi`, `lines_other` | Transcript lines by language |
+| | `speakers_named`, `speakers_renamed` | How often you named a speaker, and how often whisp had the wrong name |
+| | `agent_requests`, `agent_failed`, `agent_stopped`, `agent_corrected` | Requests to the voice agent, and how many failed, were stopped by you, or were followed by a correction |
+| | `notes_read_by_agents` | How often a coding agent read your notes through `whisp mcp` |
+| | `model_calls`, `model_failures` | Calls to your text model, and how many failed |
+| | `warnings`, `errors`, `crashes` | How many |
+| | `days_used_of_28`, `dictation_days_of_28`, `meeting_days_of_28`, `agent_days_of_28` | On how many of the last 28 days each was used, as a range ("2 to 5") |
+| | `first_use_this_week`, `first_use_this_month`, `using_whisp_for` | To count people per week and month, and "under a week", "1 to 4 weeks", "1 to 3 months" or "over 3 months" |
+| | `cleanup_on`, `agent_on`, `wake_word_on`, `sync_on`, `team_dictionary_on` | Whether each is switched on |
+| | `text_model_from`, `agent_brain_from` | The kind of provider: `auto`, `bedrock`, `claude-code`, `openai`, `none`. Never the model or its address |
+| `whisp meetings` | `app`, `times`, `minutes`, `speakers_with_name`, `speakers_unsure`, `speakers_without_name`, `words_with_name`, `words_unsure`, `words_without_name` | One line for each calling app, from a fixed list (Teams, Zoom, Google Meet and so on; any other is "other"): how many speakers whisp could name, was unsure of, and could not name. Never a name |
+| `whisp task` | `about`, `came_by`, `times`, `failed`, `stopped` | One line for each kind of request to the agent: "mail or calendar", "chat", "browser" and so on, from a fixed list of well-known apps (any other is "another app"), and whether it came by key, wake word or typing |
+| `whisp trouble` | `place`, `level`, `times` | Where in whisp's code a warning, error or crash came from, like `src/stt.rs:120`. Never its message |
+
+**How changed words are counted.** While sharing is on, whisp looks at the text field a dictation
+went into for one minute, compares it with what it pasted, and keeps two numbers: words dictated and
+words changed. The text itself is not kept, logged or sent. Password fields are never read, and an app that
+does not show its text to Accessibility is not counted.
 
 ## What the voice agent can reach
 
@@ -64,7 +112,8 @@ server or opening a web page). Every step goes through whisp's own rules first; 
 | The words each named colleague uses (counts, never sentences) | `people.json`, same folder |
 | The names of your apps and command-line tools, so whisp hears them right. They go to your organization's cleanup model with your dictionary, as spellings; `mac_words = false` stops that | `agent/app-map.json`, same folder |
 | What the agent was taught | `agent-memory.json`, same folder |
-| Usage counts and timings (never text) | `stats.jsonl`, same folder |
+| Usage counts and timings, and where in the code something went wrong (never text) | `stats.jsonl`, same folder |
+| The day of the last report and the size of your dictionary then, if you share numbers | `usage.json`, same folder |
 | Logs, which hold what you dictated | `logs/`, same folder; kept for 14 days |
 
 The MCP server (`whisp mcp`) is a local process that a coding agent starts. It reads the notes
@@ -73,7 +122,8 @@ what it reads to its own model, so connect only agents your organization allows.
 
 ## Promises
 
-- No analytics or telemetry in the app.
+- Nothing about how you use whisp is sent before you say yes, and never any text, name or sound.
+  Each number is on this page.
 - No account and no whisp-run server. [Sync](several-macs.md) is off until you choose a folder,
   and then only reads and writes files in it.
 - A new host is added to this page in the same change that adds it to the code.
