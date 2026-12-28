@@ -215,7 +215,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked
-      - run: cargo build --release --locked
+      - run: .github/vulkan-sdk.sh
+      - run: cargo build --release --locked --features vulkan
       - name: Package
         run: |
           v="${VERSION:-0.0.0-dev}"
@@ -243,13 +244,14 @@ jobs:
       VERSION: ${{ needs.prepare.outputs.version }}
       GGML_NATIVE: "OFF"   # as in `windows`
     steps:
-      - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config xz-utils
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.prepare.outputs.ref }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release --locked
+      - run: .github/vulkan-sdk.sh
+      - run: cargo build --release --locked --features vulkan
       - uses: actions/setup-node@v7
         with:
           node-version: 24

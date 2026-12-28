@@ -6,7 +6,7 @@
 # 2. whisp_set_lang_audio_ctx gives language detection a short window too. whisper_full's
 #    audio_ctx is set only after the language has been found.
 #
-# Linux and Windows get two more changes, for speed without a GPU, and Linux one that keeps it from
+# Linux and Windows get more changes, for speed without a GPU, and Linux one that keeps it from
 # crashing: see below.
 #
 # whisp calls whisp_set_lang_audio_ctx, so a build that skipped this file does not link. After
@@ -166,6 +166,87 @@ whisp_replace(
     const whisp_may_give_up may_give_up(abort_callback, abort_callback_data);
 
     // conv
+]==])
+
+# Listening is nearly all of the work there, and asking for the language is listening too. The same
+# sound in the same window is listened to once: what the encoder made of it is still in the state.
+whisp_replace(
+[==[    int32_t exp_n_audio_ctx = 0; // 0 - use default
+]==]
+[==[    int32_t exp_n_audio_ctx = 0; // 0 - use default
+    bool whisp_listened = false; // the encoder has read inp_mel to the end
+]==])
+whisp_replace(
+[==[            wstate.inp_mel.resize(ggml_nelements(mel));
+
+            float * dst = wstate.inp_mel.data();
+            memset(dst, 0, ggml_nbytes(mel));
+]==]
+[==[            std::vector<float> before(ggml_nelements(mel));
+            before.swap(wstate.inp_mel);
+
+            float * dst = wstate.inp_mel.data();
+]==])
+whisp_replace(
+[==[            ggml_backend_tensor_set(mel, wstate.inp_mel.data(), 0, ggml_nelements(mel)*sizeof(float));
+]==]
+[==[            if (wstate.whisp_listened && before == wstate.inp_mel) {
+                ggml_backend_sched_reset(sched);
+                return true;
+            }
+            wstate.whisp_listened = false;
+
+            ggml_backend_tensor_set(mel, wstate.inp_mel.data(), 0, ggml_nelements(mel)*sizeof(float));
+]==])
+whisp_replace(
+[==[    wstate.t_encode_us += ggml_time_us() - t_start_us;
+    wstate.n_encode++;
+]==]
+[==[    wstate.t_encode_us += ggml_time_us() - t_start_us;
+    wstate.n_encode++;
+    wstate.whisp_listened = true;
+]==])
+
+# With a short window the model still writes its time marks as if it were 30 seconds, so a meeting
+# read that way would have its lines at the wrong times, and whisper.cpp would take the end of a
+# sentence for the end of the clip. These count a mark for what it is in the window there is.
+whisp_replace(
+[==[static void whisper_process_logits(
+              struct whisper_context & ctx,
+]==]
+[==[// Steps of 20 ms in the window, to one step of the model's marks.
+static double whisp_mark(const struct whisper_context & ctx, const struct whisper_state & state) {
+    const double whole = ctx.model.hparams.n_audio_ctx;
+    return state.exp_n_audio_ctx > 0 ? state.exp_n_audio_ctx/whole : 1.0;
+}
+
+static void whisper_process_logits(
+              struct whisper_context & ctx,
+]==])
+whisp_replace(
+[==[            const float precision = float(WHISPER_CHUNK_SIZE)/ctx.model.hparams.n_audio_ctx;
+]==]
+[==[            const float precision = float(WHISPER_CHUNK_SIZE)/ctx.model.hparams.n_audio_ctx*whisp_mark(ctx, state);
+]==])
+whisp_replace(
+[==[            const int tid0 = decoder.seek_delta/2;
+]==]
+[==[            const int tid0 = std::ceil(decoder.seek_delta/2/whisp_mark(ctx, state));
+]==])
+whisp_replace(
+[==[                            const int seek_delta_new = 2*(token.id - whisper_token_beg(ctx));
+]==]
+[==[                            const int seek_delta_new = 2*int((token.id - whisper_token_beg(ctx))*whisp_mark(*ctx, *state));
+]==])
+whisp_replace(
+[==[                auto t0 = seek + 2*(tokens_cur.front().tid - whisper_token_beg(ctx));
+]==]
+[==[                auto t0 = seek + 2*int((tokens_cur.front().tid - whisper_token_beg(ctx))*whisp_mark(*ctx, *state));
+]==])
+whisp_replace(
+[==[                        const auto t1 = seek + 2*(tokens_cur[i].tid - whisper_token_beg(ctx));
+]==]
+[==[                        const auto t1 = seek + 2*int((tokens_cur[i].tid - whisper_token_beg(ctx))*whisp_mark(*ctx, *state));
 ]==])
 endif()
 

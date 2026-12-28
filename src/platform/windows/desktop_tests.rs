@@ -100,7 +100,7 @@ fn desktop_what_the_computer_plays_is_recorded_and_keeps_time() {
         // Started by Windows, not by this program: whisp leaves out what the programs it started play.
         let play = format!(
             "$p = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{{CommandLine = \"powershell -NoProfile -Command (New-Object Media.SoundPlayer '{tone}').PlaySync()\"}}; \
-             Wait-Process $p.ProcessId"
+             Wait-Process -Id $p.ProcessId"
         );
         assert!(Command::new("powershell").args(powershell(&play)).status().unwrap().success());
     });

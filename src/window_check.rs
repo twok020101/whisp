@@ -129,3 +129,48 @@ fn a_short_window_squeezes_the_position_table() {
     assert!(apart(&short, &cut_off) > 1e-3, "{}", apart(&short, &cut_off));
     assert!(apart(&short, &all) > 1e-3, "{}", apart(&short, &all));
 }
+
+/// Every word and time the model gives for five seconds of a made-up sound in a short window, asked
+/// for its language before or not.
+#[cfg(not(target_os = "macos"))]
+fn read(ctx: &WhisperContext, language_first: bool) -> Vec<(i64, i64, Vec<i32>)> {
+    use whisper_rs::{FullParams, SamplingStrategy};
+    let clip: Vec<f32> = Numbers(5).take(5 * 16_000, 0.2);
+    let mut state = ctx.create_state().unwrap();
+    if language_first {
+        // Another sound before it, so there is something to mistake it for.
+        for sound in [&clip[..2 * 16_000], &clip] {
+            state.pcm_to_mel(sound, 1).unwrap();
+            // SAFETY: it only sets a number for this thread.
+            unsafe { crate::stt::whisp_set_lang_audio_ctx(SHORT as i32) };
+            state.lang_detect(0, 1).unwrap();
+        }
+    }
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some("en"));
+    params.set_audio_ctx(SHORT as i32);
+    params.set_temperature_inc(0.0);
+    params.set_print_progress(false);
+    params.set_suppress_blank(false); // it looks for the word " ", which this model lacks
+    state.full(params, &clip).unwrap();
+    let words = |s: &whisper_rs::WhisperSegment| (0..s.n_tokens()).filter_map(|i| s.get_token(i)).map(|t| t.token_id()).collect();
+    state.as_iter().map(|s| (s.start_timestamp(), s.end_timestamp(), words(&s))).collect()
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_sound_listened_to_for_its_language_reads_the_same_and_its_times_fit_the_window() {
+    let path = std::env::temp_dir().join(format!("whisp-tiny-once-{}.bin", std::process::id()));
+    write_model(&path, &Numbers(9).take(WHOLE * STATE, 1.0));
+    let mut params = WhisperContextParameters::default();
+    params.use_gpu(false);
+    params.flash_attn(true);
+    let ctx = WhisperContext::new_with_params(path.to_str().unwrap(), params).unwrap();
+    let _ = std::fs::remove_file(&path);
+    let fresh = read(&ctx, false);
+    println!("{fresh:?}");
+    assert!(!fresh.is_empty());
+    assert_eq!(read(&ctx, true), fresh);
+    let window = SHORT as i64 * 2; // hundredths of a second
+    assert!(fresh.iter().all(|(from, to, _)| from <= to && *to <= window), "{fresh:?}");
+}

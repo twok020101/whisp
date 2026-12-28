@@ -83,9 +83,15 @@ call >/dev/null 2>&1 &
 background+=($!)
 until_true sh -c '"$1" calls | grep -q "doesn.t know"' - "$whisp" || { "$whisp" calls; false; }
 "$whisp" record
+start=$(now)
 until_true has_words "$work"/notes/*.live.txt
+echo "✓ the first text of the meeting $(since "$start") after it began"
+sleep "${LONGER:-0}"  # seconds of meeting after that, to see whether the text keeps up
+cat "$work"/notes/*.live.txt
 "$whisp" record
+start=$(now)
 until_true ls "$work"/notes/*.md
+echo "✓ its note $(since "$start") after its end"
 cat "$work"/notes/*.md
 has_words "$work"/notes/*.md
 echo "✓ a meeting"

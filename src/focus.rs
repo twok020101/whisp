@@ -294,10 +294,30 @@ fn quietest(levels: &[f32]) -> Option<usize> {
 
 /// `samples` cut into phrases of 2 to 5 seconds, each cut at the quietest moment there is.
 pub fn phrases(samples: &[f32]) -> Vec<Range<usize>> {
+    cut_in_pauses(samples, PHRASE_FRAMES)
+}
+
+/// `samples` cut into as few pieces of up to `most_s` seconds as leave a second and a half to find a
+/// pause for each cut in.
+pub fn clips(samples: &[f32], most_s: f32) -> Vec<Range<usize>> {
+    let most = (most_s * WHISPER_RATE as f32) as usize / FRAME;
+    let len = samples.len() / FRAME;
+    let choice = (1.5 * WHISPER_RATE as f32) as usize / FRAME;
+    // How much shorter than the most each piece may be, for the rest to fit still.
+    let spare = |pieces: usize| (pieces * most - len) / (pieces - 1).max(1);
+    let mut pieces = len.div_ceil(most).max(1);
+    if pieces > 1 && spare(pieces) < choice {
+        pieces += 1;
+    }
+    cut_in_pauses(samples, most - spare(pieces).min(most * 3 / 4)..most)
+}
+
+/// `samples` in pieces that are so many frames long, each cut at the quietest moment there is.
+fn cut_in_pauses(samples: &[f32], frames: Range<usize>) -> Vec<Range<usize>> {
     let levels = smoothed(&frame_levels(samples));
     let (mut out, mut from) = (Vec::new(), 0);
-    while levels.len() - from > PHRASE_FRAMES.end {
-        let window = from + PHRASE_FRAMES.start..from + PHRASE_FRAMES.end;
+    while levels.len() - from > frames.end {
+        let window = from + frames.start..from + frames.end;
         let cut = window.start + quietest(&levels[window]).unwrap_or(0);
         out.push(from * FRAME..cut * FRAME);
         from = cut;
@@ -492,6 +512,20 @@ pub(crate) mod tests {
         assert!(got.windows(2).all(|w| w[0].end == w[1].start), "nothing is lost: {got:?}");
         assert_eq!(phrases(&audio[..s(4.0)]), vec![0..s(4.0)], "too short to cut");
         assert_eq!(phrases(&[]), vec![0..0]);
+    }
+
+    #[test]
+    fn clips_are_few_and_full() {
+        for (talk, pieces) in [(3.0, 1), (7.9, 1), (9.0, 2), (14.0, 2), (15.5, 3), (22.0, 3), (40.0, 6)] {
+            let audio = voice(talk, 0.3, 0);
+            let got = clips(&audio, 8.0);
+            assert_eq!(got.len(), pieces, "{talk} s: {got:?}");
+            assert!(got.iter().all(|r| r.len() <= s(8.0)), "{talk} s: {got:?}");
+            assert_eq!((got[0].start, got[pieces - 1].end), (0, audio.len()));
+        }
+        let audio = [voice(7.0, 0.3, 0), vec![0.0; s(0.5)], voice(6.5, 0.3, 2)].concat();
+        assert!((s(7.0)..s(7.5)).contains(&clips(&audio, 8.0)[0].end), "cut in the pause");
+        assert_eq!(clips(&[], 8.0), vec![0..0]);
     }
 
     #[test]

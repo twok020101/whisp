@@ -123,7 +123,7 @@ pub fn windows() -> Result<Vec<(String, String)>> {
         };
         // Two names, each ended by a zero: the window's own, and the program's.
         let class = text(AtomEnum::WM_CLASS.into(), AtomEnum::STRING.into()).unwrap_or_default();
-        let program = class.split('\0').filter(|c| !c.is_empty()).last().unwrap_or_default().to_owned();
+        let program = class.split('\0').filter(|c| !c.is_empty()).next_back().unwrap_or_default().to_owned();
         let title = text(name, utf8).filter(|t| !t.is_empty()).or_else(|| text(AtomEnum::WM_NAME.into(), AtomEnum::STRING.into()));
         all.push((program, title.unwrap_or_default()));
     }

@@ -109,10 +109,10 @@ strip = true
 # whisper.cpp it built before. A setting of its own gives the changed one a new build folder; the
 # crate is only bindings, so the value itself does nothing.
 [profile.release.package.whisper-rs-sys]
-opt-level = 2
+opt-level = 1
 
 [profile.dev.package.whisper-rs-sys]
-opt-level = 2
+opt-level = 1
 
 # The tests listen to minutes of sound. Without this they take four times as long, and those with a
 # clock in them fail on a slow Mac.

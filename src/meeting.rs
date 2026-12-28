@@ -110,6 +110,9 @@ const NO_CALL_SOUND: &str = if cfg!(target_os = "macos") {
     the call is not muted and plays on this computer."
 };
 
+const BEHIND: &str = "This computer needs longer to listen than people need to talk. Everything is recorded, and the \
+    note comes once all of it is read. A graphics card or a smaller speech model makes whisp quicker.";
+
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
         return None;
@@ -260,8 +263,13 @@ fn record(
     let people = PeopleWatch::start(started);
     let mut dropped_muted = 0usize;
 
+    // The chunk that was read last has been waiting since then.
+    let mut taken = Instant::now();
+    let mut told_behind = false;
+
     loop {
-        let deadline = Instant::now() + chunk;
+        // Where reading takes long the next chunk is ready by now, and a wait would only add to it.
+        let deadline = (taken + chunk).max(Instant::now() + LOOK_AROUND);
         let mut next_preview = Instant::now() + PREVIEW_EVERY;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
@@ -282,6 +290,7 @@ fn record(
         }
         let stopping = stop.load(Ordering::Relaxed);
 
+        taken = Instant::now();
         pending_mic.extend(take(&tracks.mic.buffer));
         if let Some(tap) = &tracks.app {
             pending_app.extend(take(&tap.buffer));
@@ -412,6 +421,11 @@ fn record(
         }
         captions.partial = None;
         captions.publish();
+        if !told_behind && !stopping && taken.elapsed() > FAR_BEHIND {
+            told_behind = true;
+            log::warn!("the text is {} s behind the meeting", taken.elapsed().as_secs());
+            status::push_alert("The meeting's text comes later".to_owned(), BEHIND.to_owned());
+        }
         if cfg.meeting.alert_on_name && !names.is_empty() {
             for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name && l.speaker != ROOM) {
                 if mention::find(&line.text, &names).is_none() {
@@ -596,6 +610,10 @@ const NAMED_SHARE: f32 = 0.8;
 
 /// How often the live captions re-read the words being said, and how much of them.
 const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+/// Between two chunks there is at least this long to see who is in the call and what is said.
+const LOOK_AROUND: Duration = Duration::from_millis(400);
+/// A chunk that takes longer than this to read: the text is that far behind the talk.
+const FAR_BEHIND: Duration = Duration::from_secs(60);
 const PREVIEW_SECONDS: usize = 6;
 /// How much of the end of a chunk may wait for the next one, to end in a pause.
 const WAIT_FOR_PAUSE_S: f32 = 5.0;

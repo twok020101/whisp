@@ -97,6 +97,13 @@ pub fn quick() -> bool {
     graphics_card().is_some()
 }
 
+/// A meeting is read in stretches that fit the shortest window, and each is listened to once, for its
+/// language and its words together (patches/whisper.cmake). Only without a graphics card: with one,
+/// a longer stretch and the voice detector's cut are worth listening twice.
+fn listens_once(own: bool) -> bool {
+    own && !quick()
+}
+
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -330,13 +337,23 @@ impl Transcriber {
         let mut state =
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let once = opts.vad && listens_once(loaded.own);
+        if once && has_voice(&self.vad_model, samples) == Some(false) {
+            return Ok(Some(Vec::new()));
+        }
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples, loaded.own, false).to_owned()
+            self.pick_language(&mut state, samples, loaded.own, once).to_owned()
         } else {
             opts.language.to_owned()
         };
         if stop.load(Ordering::Relaxed) {
             return Ok(None); // finding the language takes as long as listening does
+        }
+        if once && opts.language == "auto" && lang == "hi" {
+            let hindi = self.for_hindi(samples.len());
+            if !std::ptr::eq(hindi, self) {
+                return hindi.read(samples, &Options { language: "hi", ..*opts }, prompted, stop);
+            }
         }
         params.set_language(Some(&lang));
         params.set_detect_language(false);
@@ -347,13 +364,15 @@ impl Transcriber {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
-        params.set_n_threads(threads());
-        let short = if loaded.own && !opts.vad { window(samples.len()) } else { 0 };
+        params.set_n_threads(if once { threads_beside_a_call() } else { threads() });
+        let short = if loaded.own && (!opts.vad || once) { window(samples.len()) } else { 0 };
+        let timed = short == 0 || once;
         if short > 0 {
             params.set_audio_ctx(short);
             // The model writes its times as if the window were 30 seconds, so a sentence that ends
-            // half way looked like the end of the clip, and Whisper left out the rest.
-            params.set_no_timestamps(true);
+            // half way looked like the end of the clip, and Whisper left out the rest. Only the
+            // builds that listen once put them right (patches/whisper.cmake).
+            params.set_no_timestamps(!timed);
         }
         let written = |w: &[String]| {
             let lead = if loaded.own && opts.i_use && lang == "en" { lead_in(w) } else { "" };
@@ -369,7 +388,7 @@ impl Transcriber {
             params.set_initial_prompt(&prompt);
         }
         let vad_path = self.vad_model.to_str().map(str::to_owned);
-        if opts.vad {
+        if opts.vad && !once {
             if let Some(path) = vad_path.as_deref().filter(|_| self.vad_model.exists()) {
                 params.set_vad_model_path(Some(path));
                 let mut vad = WhisperVadParams::new();
@@ -418,7 +437,7 @@ impl Transcriber {
             if opts.i_use && is_sentence_echo(&text, opts.words) {
                 continue;
             }
-            let (start_ms, end_ms) = if short > 0 {
+            let (start_ms, end_ms) = if !timed {
                 (0, samples.len() as u64 * 1000 / u64::from(WHISPER_RATE)) // one piece, no times
             } else {
                 (seg.start_timestamp().max(0) as u64 * 10, seg.end_timestamp().max(0) as u64 * 10)
@@ -431,6 +450,7 @@ impl Transcriber {
                 lang: lang.clone(),
             });
         }
+        log::debug!("read {:.1} s of sound in {:.1} s", samples.len() as f32 / WHISPER_RATE as f32, loaded.last_used.elapsed().as_secs_f32());
         loaded.last_used = Instant::now();
         Ok(Some(without_repeats(pieces)))
     }
@@ -454,11 +474,14 @@ impl Transcriber {
         Ok(out)
     }
 
-    /// The stretches of `samples` in one language each.
+    /// The stretches of `samples` in one language each, or in "auto" where `read` finds it.
     fn languages(&self, samples: &[f32]) -> Result<Vec<(Range<usize>, &'static str)>> {
         let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
         let loaded = self.ensure_loaded(&mut guard)?;
         loaded.last_used = Instant::now();
+        if listens_once(loaded.own) {
+            return Ok(crate::focus::clips(samples, WINDOWS[0].0).into_iter().map(|r| (r, "auto")).collect());
+        }
         let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.
         // So is any model without a graphics card.
@@ -506,6 +529,12 @@ fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| n.get().min(8) as i32).unwrap_or(4)
 }
 
+/// Leaves the call a core of its own. whisper.cpp's threads wait for the slowest of them: with one
+/// of four cores taken by something else, four needed 13.5 seconds where three needed 9.
+fn threads_beside_a_call() -> i32 {
+    std::thread::available_parallelism().map(|n| (n.get() - 1).clamp(1, 8) as i32).unwrap_or(4)
+}
+
 /// How long a clip's speech must be, and how far ahead one language must be, for "auto" to trust
 /// its pick. "हाँ ये ठीक है" alone (one second) came out as Chinese, then as English.
 const SURE_SECONDS: f32 = 2.0;
@@ -547,11 +576,15 @@ impl Transcriber {
     fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool, phrase: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
+        // On a processor the clip as it is, unless most of it is silence: then reading it needs no
+        // second listening.
+        let threads = if listens_once(own) && phrase { threads_beside_a_call() } else { threads() } as usize;
+        let heard = if !quick() && 2 * speech.len() > samples.len() { samples } else { &speech };
         // SAFETY: it only sets a number for this thread.
-        unsafe { whisp_set_lang_audio_ctx(if own { window(speech.len()) } else { 0 }) };
+        unsafe { whisp_set_lang_audio_ctx(if own { window(heard.len()) } else { 0 }) };
         let probs = state
-            .pcm_to_mel(&speech, threads() as usize)
-            .and_then(|_| state.lang_detect(0, threads() as usize))
+            .pcm_to_mel(heard, threads)
+            .and_then(|_| state.lang_detect(0, threads))
             .map(|(_, p)| p);
         let p = match probs {
             Ok(p) => p,

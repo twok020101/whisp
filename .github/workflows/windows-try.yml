@@ -21,7 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          prefix-key: static-crt-2
+          prefix-key: static-crt-3
       - run: cargo test --locked --no-run
       - run: cargo test --locked
         timeout-minutes: 10
@@ -48,12 +48,12 @@ jobs:
       - if: runner.os == 'Linux'
         run: |
           echo "flags=$(grep -m1 '^flags' /proc/cpuinfo | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-          sudo apt-get update && sudo apt-get install -y libasound2-dev xvfb openbox xterm pulseaudio pulseaudio-utils
+          sudo apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 update && sudo timeout 300 apt-get -o Acquire::http::Timeout=20 -o Acquire::Retries=3 install -y libasound2-dev xvfb openbox xterm pulseaudio pulseaudio-utils
         id: cpu
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          prefix-key: whole-2
+          prefix-key: whole-3
           key: ${{ steps.cpu.outputs.flags }}
       - run: cargo build --release --locked
       - uses: actions/cache@v5
@@ -63,27 +63,75 @@ jobs:
       - run: curl -fsSL -o speech.wav https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
       - name: One dictation and one meeting
         timeout-minutes: 15
+        env:
+          LONGER: 60
         run: |
           mkdir -p models
           args=(tests/end-to-end.sh target/release/whisp "$PWD/speech.wav" "ask not what your country can do for you" "$PWD/models")
           if [ "$RUNNER_OS" = Linux ]; then tests/linux-desktop.sh "${args[@]}"; else "${args[@]}"; fi
 
-  sdk:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+  windows:
+    runs-on: windows-latest
     defaults:
       run:
         shell: bash
+    env:
+      VERSION: ""
+      # Without this whisper.cpp is made for the very processor of the runner. This way it needs
+      # AVX2, which src/stt.rs checks before it loads a model.
+      GGML_NATIVE: "OFF"
     steps:
-      - run: |
-          for v in 1.4.328.1 1.4.321.1; do for f in linux/vulkansdk-linux-x86_64-$v.tar.xz windows/vulkansdk-windows-X64-$v.exe; do
-            echo "== $f"; curl -sS --max-time 20 https://sdk.lunarg.com/sdk/sha/$v/$f.txt; echo; curl -sS --max-time 20 https://vulkan.lunarg.com/sdk/sha/$v/${f%%/*}/${f#*/}.json; echo
-          done; done
-          curl -sS https://vulkan.lunarg.com/sdk/latest.json; echo
-      - run: |
-          v=1.4.328.1
-          if [ "$RUNNER_OS" = Windows ]; then f=windows/vulkansdk-windows-X64-$v.exe; else f=linux/vulkansdk-linux-x86_64-$v.tar.xz; fi
-          curl -fsSL -o sdk "https://sdk.lunarg.com/sdk/download/$v/$f"; ls -la sdk; sha256sum sdk
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: release-1
+      - run: .github/vulkan-sdk.sh
+      - run: cargo build --release --locked --features vulkan
+      - name: Package
+        run: |
+          v="${VERSION:-0.0.0-dev}"
+          npm/make-platform-package.sh "$v" win32-x64 target/release/whisp.exe dist/npm-win32-x64
+          # Windows' own tar writes the zip. Git's, which comes first here, can't.
+          "$SYSTEMROOT/System32/tar.exe" -a -cf "dist/whisp-$v-windows-x64.zip" -C target/release whisp.exe
+      - name: Installs through npm and starts
+        run: npm/try-install.sh dist/npm-win32-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisp-windows
+          path: dist/
+
+  linux-build:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ""
+      GGML_NATIVE: "OFF"   # as in `windows`
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config xz-utils
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          prefix-key: release-1
+      - run: .github/vulkan-sdk.sh
+      - run: cargo build --release --locked --features vulkan
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Package
+        run: |
+          v="${VERSION:-0.0.0-dev}"
+          npm/make-platform-package.sh "$v" linux-x64 target/release/whisp dist/npm-linux-x64
+          tar -czf "dist/whisp-$v-linux-x64.tar.gz" -C target/release whisp
+      - name: Installs through npm and starts
+        run: npm/try-install.sh dist/npm-linux-x64
+      - uses: actions/upload-artifact@v7
+        with:
+          name: whisp-linux
+          path: dist/
