@@ -97,6 +97,8 @@ impl Session {
     pub(super) fn take_up_early(&mut self, mut input: Input) -> Option<Input> {
         let Some(early) = self.early.take() else { return Some(input) };
         if let Input::Heard(Request { kind, text, call: None, over: None, doubt: None, resumes: None, goes_on: false, by }) = &mut input {
+            // (What waits is judged by what they said.)
+            self.core.tools.policy.seen.heard(text);
             let taken = !self.by_rule(text)
                 && self.core.tools.meanwhile.all_said(early.id, text, |kept| {
                     log::info!("agent: had begun on it {:.1} s ago, {} looked up", early.began.elapsed().as_secs_f32(), kept.len());

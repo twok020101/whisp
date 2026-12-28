@@ -80,8 +80,10 @@ fn it_looks_while_they_speak_and_changes_nothing_before_they_have_finished() {
     assert_eq!(e.looks(), "step: found it");
     e.changes();
     e.d.told_nothing();
-    assert!(!e.changed());
+    let said = |e: &Early| e.d.s.core.tools.policy.seen.named("notes");
+    assert!(!e.changed() && !said(&e));
     e.finish("Save the notes from today.");
+    assert!(said(&e), "the safety rules know what they asked for");
     let step = e.d.told();
     assert!(step.contains("They have finished: what you have is all they asked"), "{step}");
     assert!(e.changed() && !e.began());
