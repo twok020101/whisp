@@ -137,6 +137,26 @@ pub fn is_placeholder(name: &str) -> bool {
     placeholder_number(name).is_some()
 }
 
+/// How a name whisp isn't sure of is written: "Asha Verma?".
+pub fn unsure(name: &str) -> String {
+    format!("{name}?")
+}
+
+/// True for a name with that question mark.
+pub fn is_unsure(name: &str) -> bool {
+    name.len() > 1 && name.ends_with('?')
+}
+
+/// The name without it.
+pub fn plain(name: &str) -> &str {
+    if is_unsure(name) { &name[..name.len() - 1] } else { name }
+}
+
+/// True for speakers you could name or confirm.
+pub fn wants_a_name(name: &str) -> bool {
+    is_placeholder(name) || is_unsure(name)
+}
+
 /// The number in such a name.
 pub fn placeholder_number(name: &str) -> Option<u32> {
     name.strip_prefix("Speaker ")?.parse().ok()
@@ -217,7 +237,9 @@ pub fn name_speaker(note: &Path, from: &str, to: &str) -> Result<bool> {
 }
 
 fn name_speaker_in(note: &Path, from: &str, to: &str, store: &Path) -> Result<bool> {
-    let to = to.trim();
+    // A line of the note ends the name at ": ".
+    let to = to.replace(|c: char| c.is_control() || c == ':', " ").split_whitespace().collect::<Vec<_>>().join(" ");
+    let to = to.as_str();
     anyhow::ensure!(!to.is_empty(), "the name is empty");
     let md = std::fs::read_to_string(note).with_context(|| format!("reading {}", note.display()))?;
     std::fs::write(note, crate::transcript::rename_speaker(&md, from, to))?;
@@ -317,6 +339,9 @@ mod tests {
         assert!(std::fs::read_to_string(&note).unwrap().contains("[00:00] Asha: hi"));
         assert!(load_sidecar(&note).contains_key("Asha"));
         assert!(Voices::load_from(&store).voices.contains_key("Asha"));
+        // A name can't end its own line or start the words.
+        name_speaker_in(&note, "Asha", "Asha: hi\n[00:01] Rohan", &store).unwrap();
+        assert_eq!(crate::transcript::speakers_in(&std::fs::read_to_string(&note).unwrap()), ["Asha hi [00 01] Rohan"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

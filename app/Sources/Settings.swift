@@ -159,7 +159,7 @@ struct SettingsView: View {
                 Row("Catch-up covers", "Minutes before your name was said") {
                     NumberSetting(section: "meeting", key: "catch_up_minutes", range: 1...30, fallback: 5, unit: "min")
                 }
-                Row("Tell speakers apart", "Names from Teams captions and voiceprints") {
+                Row("Tell speakers apart", "Names from the call's window, captions and voices whisp knows") {
                     FlagSetting(section: "meeting", key: "speakers", fallback: true)
                 }
                 Row("Live captions", "A small panel with what's being said") {

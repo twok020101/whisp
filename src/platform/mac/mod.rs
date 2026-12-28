@@ -7,6 +7,7 @@ mod paste;
 mod probe;
 mod tap;
 mod teams;
+mod tiles;
 
 pub use calls::call_state;
 pub use hotkey::{keyboard_allowed, listen_shortcuts};
@@ -16,6 +17,7 @@ pub use paste::{accessibility_trusted, copy_text, paste_text};
 pub use probe::{probe_app, probe_teams};
 pub use tap::AppAudioTap;
 pub use teams::{teams_call_window, teams_captions, teams_sharing, teams_tiles, teams_title};
+pub use tiles::CallTiles;
 
 /// The screen the agent reads and drives: Accessibility on the Mac.
 pub fn screen() -> std::sync::Arc<dyn crate::agent::uiplan::Screen> {

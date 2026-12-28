@@ -401,7 +401,9 @@ const NOTES_SYSTEM: &str = "You write meeting notes from a transcript. Lines loo
 \"[mm:ss] Speaker (lang): text\". Speech may be English or Hindi (sometimes mixed); write the \
 notes in English. \"Others\" means one or more remote participants whose names are not known, \
 \"Room\" means people in the room with the note taker, not told apart, and \"Speaker 1\", \
-\"Speaker 2\"… are distinct voices whose names are not known; never invent names. \
+\"Speaker 2\"… are distinct voices whose names are not known; never invent names. A name with a \
+question mark (\"Asha Verma?\") is likely but not certain: keep the question mark wherever you \
+write that name. \
 Use only what the transcript says. The first line is \"Title: …\": what the meeting was about in \
 3 to 8 English words, specific enough to find it again among many (the project, client or \
 decision), without the date, the app or the word \"meeting\". Then Markdown with these sections: \

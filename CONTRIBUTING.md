@@ -37,9 +37,9 @@ would rewrite every file. Match the style of the code around your change.
 
 ## Good places to start
 
-- **Speaker names for another call app.** The Teams reader is in `src/roster.rs` and
-  `src/platform/mac/`. The first step for any app needs no Rust: during a call, run
-  `whisp probe-app zoom.us --seconds 60` (or `Slack`, `Webex`, `"Google Chrome"`). It writes down
+- **Speaker names for another call app.** `src/callview.rs` says which parts of a call's
+  window are people, app by app; its tests are windows written as text. The first step for any app needs no Rust: during a call, run
+  `whisp probe-app zoom.us --seconds 60` (or `WhatsApp`, `Discord`, `"Google Chrome"`). It writes down
   what the window tells a screen reader, with every name and sentence turned into `Xxxxx`, so you
   can attach it to the issue for that app.
 - **A model provider.** Most servers already work through `provider = "openai"`

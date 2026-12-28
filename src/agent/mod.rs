@@ -192,7 +192,7 @@ fn known_people(profiles: &crate::profiles::Profiles, voices: &crate::voices::Vo
     let mut out: Vec<String> = Vec::new();
     for name in by_meetings.into_iter().map(|(n, _)| n).chain(voices.voices.keys()) {
         let name = name.split(" (").next().unwrap_or(name).trim();
-        if name.is_empty() || crate::voices::is_placeholder(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+        if name.is_empty() || crate::voices::wants_a_name(name) || out.iter().any(|o| o.eq_ignore_ascii_case(name)) {
             continue;
         }
         out.push(name.to_owned());

@@ -45,7 +45,7 @@ pub fn current() -> Vec<Permission> {
         },
         Permission {
             name: "Accessibility",
-            why: "pasting, and the agent pressing buttons",
+            why: "pasting, names of the people on a call, and the agent pressing buttons",
             pane: "Privacy_Accessibility",
             allowed: Some(platform::accessibility_trusted(false)),
         },

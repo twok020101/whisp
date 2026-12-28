@@ -5,7 +5,7 @@ to take one of these on, open an issue.
 
 ## Next
 
-- **Speaker names beyond Teams** (below).
+- **Speaker names in more call apps** (below).
 - **The voice agent on other models.** Cleanup and notes work with any OpenAI-compatible server
   ([how](docs/models.md)); the agent still needs Bedrock or Claude Code.
 - **Encrypted voiceprints in a [sync folder](docs/several-macs.md).** They stay on the Mac unless
@@ -13,13 +13,12 @@ to take one of these on, open an issue.
 
 ## Wanted: speaker names for more call apps
 
-Real names work on Teams today. Each of these is a self-contained piece of work with the Teams
-reader as a model (see [CONTRIBUTING.md](CONTRIBUTING.md)):
+whisp reads names from the windows of Teams, Zoom, Google Meet, Slack and Webex. Teaching it another
+app means telling it which parts of the window are people (see [CONTRIBUTING.md](CONTRIBUTING.md));
+it finds out by itself how that app shows who speaks. Wanted:
 
-- Zoom
-- Google Meet (in Chrome)
-- Slack huddles
-- Webex
+- WhatsApp and FaceTime
+- Discord
 
 ## Later
 

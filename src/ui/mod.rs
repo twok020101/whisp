@@ -944,8 +944,8 @@ impl App {
             return;
         }
         let with_voice = voices::load_sidecar(&note).into_keys().collect();
-        // Unnamed voices first: those are the ones to name.
-        let first = speakers.iter().position(|s| s.starts_with("Speaker ")).unwrap_or(0);
+        // Unnamed voices first, and names whisp isn't sure of: those are the ones to name.
+        let first = speakers.iter().position(|s| voices::wants_a_name(s)).unwrap_or(0);
         self.naming = Some(Naming { note, speakers, with_voice, sel: first });
     }
 
@@ -956,7 +956,9 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => n.sel = (n.sel + 1).min(n.speakers.len() - 1),
             KeyCode::Up | KeyCode::Char('k') => n.sel = n.sel.saturating_sub(1),
             KeyCode::Enter => {
-                self.buffer.clear();
+                // A name whisp isn't sure of only needs Enter again.
+                let from = &n.speakers[n.sel];
+                self.buffer = if voices::is_unsure(from) { voices::plain(from).to_owned() } else { String::new() };
                 self.input = Input::SpeakerName;
             }
             _ => {}
@@ -971,7 +973,7 @@ impl App {
             return;
         }
         match voices::name_speaker(&n.note, &from, name) {
-            Ok(true) => self.notify_tone(format!("✓ {from} is {name}. whisp will know this voice next time"), Tone::Good),
+            Ok(true) => self.notify_tone(format!("✓ {} is {name}. whisp will know this voice next time", voices::plain(&from)), Tone::Good),
             Ok(false) => self.notify_tone(format!("✓ {from} is {name} in this note (no voice saved for them)"), Tone::Good),
             Err(e) => self.notify_tone(format!("Could not rename: {e:#}"), Tone::Bad),
         }
@@ -985,10 +987,10 @@ impl App {
         again.sel = again
             .speakers
             .iter()
-            .position(|s| s.starts_with("Speaker "))
+            .position(|s| voices::wants_a_name(s))
             .unwrap_or(again.sel.min(again.speakers.len().saturating_sub(1)));
         // Keep the window open while unnamed voices are left.
-        if again.speakers.iter().any(|s| s.starts_with("Speaker ")) {
+        if again.speakers.iter().any(|s| voices::wants_a_name(s)) {
             self.naming = Some(again);
         }
     }

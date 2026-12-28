@@ -96,7 +96,7 @@ pub fn from_teams_windows(seen: &BTreeMap<String, u32>, people: &[String]) -> Op
 fn from_speakers<'a>(placeholder: &str, speakers: impl Iterator<Item = &'a str>, me: &str) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for s in speakers {
-        let unnamed = s == me || s == OTHERS || s == room::ROOM || s.strip_prefix("Speaker ").is_some_and(|n| n.parse::<u32>().is_ok());
+        let unnamed = s == me || s == OTHERS || s == room::ROOM || voices::wants_a_name(s);
         if !unnamed && !names.contains(&s) {
             names.push(s);
         }

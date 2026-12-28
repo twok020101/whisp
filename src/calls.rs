@@ -7,6 +7,8 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use crate::callview::App;
+
 pub const TEAMS: &str = "Teams";
 
 /// What `[meeting] apps` holds unless changed: bundle ID prefixes, and sites for calls in a
@@ -131,11 +133,12 @@ impl CallState {
     /// What a recording started by hand should capture besides the microphone.
     pub fn source(&self) -> Source {
         match self.on_call() {
-            Some(a) => Source { objects: a.objects.clone(), teams: a.is_teams() },
+            Some(a) => Source { objects: a.objects.clone(), teams: a.is_teams(), app: App::named(&a.app) },
             // A Teams call may still be joined: its window says nothing until then.
             None => Source {
                 objects: self.apps.iter().find(|a| a.is_teams()).map(|a| a.objects.clone()).unwrap_or_default(),
                 teams: true,
+                app: App::Teams,
             },
         }
     }
@@ -149,6 +152,13 @@ pub struct Source {
     /// The call is (or may come to be) in the Teams app, whose window says who is there and who
     /// is muted. False during another app's call.
     pub teams: bool,
+    /// Whose window shows the people on the call.
+    pub app: App,
+}
+
+/// What the browsers' processes with windows are called.
+pub fn browser_processes() -> impl Iterator<Item = &'static str> {
+    BROWSERS.iter().flat_map(|b| b.processes).copied()
 }
 
 /// How long a browser's call is remembered after its microphone and sound stop.
@@ -243,7 +253,7 @@ fn app_name(id: &str, entry: &str) -> String {
 }
 
 /// Whether a browser window's title is that of a call page on `site`.
-fn shows_call(title: &str, site: &str) -> bool {
+pub fn shows_call(title: &str, site: &str) -> bool {
     // WhatsApp starts its title with an invisible direction mark; both count unread messages.
     let t = title.replace(['\u{200e}', '\u{200f}'], "").replace(['–', '—'], "-").to_lowercase();
     let mut t = t.trim();
@@ -325,7 +335,7 @@ mod tests {
     fn another_call_wins_over_teams_holding_the_microphone() {
         let s = state(&[p(1, "com.microsoft.teams2", true, false), p(2, "us.zoom.xos", true, true)]);
         assert_eq!(s.on_call().unwrap().app, "Zoom");
-        assert_eq!(s.source(), Source { objects: vec![2], teams: false });
+        assert_eq!(s.source(), Source { objects: vec![2], teams: false, app: App::Zoom });
     }
 
     #[test]
