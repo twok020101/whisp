@@ -295,7 +295,7 @@ fn a_name_read_wrong_ends_no_recording_and_what_follows_decides() {
         let busy = Arc::new(AtomicBool::new(false));
         let metered = {
             let (mic, listen, stop, free, spoke, busy) = (o.mic.clone(), listen.clone(), stop.0.clone(), free.clone(), spoke.clone(), busy.clone());
-            std::thread::spawn(move || meter(1, &listen, &mic, &stop, &free, (&spoke, &busy), false, &tx))
+            std::thread::spawn(move || meter(1, &listen, &mic, &stop, &free, (&spoke, &busy), None, false, &tx))
         };
         o.mic.push(&room(1.5));
         let started = Instant::now();

@@ -533,7 +533,8 @@ fn wake_test(cfg: &Config) -> Result<()> {
     let busy = Arc::new(AtomicBool::new(false));
     wake::SHOW_CHECKS.store(true, Ordering::Relaxed);
     let checker = wake::checker(&cfg.models.dir, 0);
-    let _listener = wake::start(checker.clone(), &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, None, heard_tx)?;
+    let ears = wake::Ears { checker: checker.clone(), bigger: stt.clone() };
+    let _listener = wake::start(ears, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, None, heard_tx)?;
     let (_meter_stream, meter) = crate::audio::open_input(Some(&cfg.agent.wake_mic))?;
     let end = Instant::now() + Duration::from_secs(SECS);
     let (mut peak, mut tick, mut second) = (0f32, Instant::now(), 0);
@@ -1720,15 +1721,15 @@ pub fn start(cfg: Arc<Config>, stt: Arc<Transcriber>, rt: &'static Runtime) -> R
     let wake = if !cfg.agent.wake_word {
         None
     } else if wake::installed(&cfg.models.dir) {
-        start_wake(&cfg, busy.clone(), aside, tx.clone())
+        start_wake(&cfg, &stt, busy.clone(), aside, tx.clone())
     } else {
         // The first time: fetch the small model in the background, then start listening.
-        let (cfg, busy, tx) = (cfg.clone(), busy.clone(), tx.clone());
+        let (cfg, stt, busy, tx) = (cfg.clone(), stt.clone(), busy.clone(), tx.clone());
         std::thread::Builder::new().name("whisp-wake-fetch".into()).spawn(move || {
             log::info!("agent: downloading the wake word's model");
             match rt.block_on(crate::models::fetch_quietly(&cfg.models, &wake::model_file())) {
                 Ok(()) => {
-                    if let Some(listener) = start_wake(&cfg, busy, aside, tx.clone()) {
+                    if let Some(listener) = start_wake(&cfg, &stt, busy, aside, tx.clone()) {
                         let _ = tx.send(Event::WakeOn(listener));
                     }
                 }
@@ -1867,10 +1868,10 @@ impl Aside {
     }
 }
 
-fn start_wake(cfg: &Config, busy: Arc<AtomicBool>, aside: Aside, tx: Sender<Event>) -> Option<wake::Listener> {
+fn start_wake(cfg: &Config, stt: &Arc<Transcriber>, busy: Arc<AtomicBool>, aside: Aside, tx: Sender<Event>) -> Option<wake::Listener> {
     let (heard_tx, heard_rx) = mpsc::channel();
-    let checker = wake::checker(&cfg.models.dir, cfg.models.unload_after_minutes);
-    match wake::start(checker, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, Some(aside.listener(tx.clone())), heard_tx) {
+    let ears = wake::Ears { checker: wake::checker(&cfg.models.dir, cfg.models.unload_after_minutes), bigger: stt.clone() };
+    match wake::start(ears, &cfg.agent.wake_words, &cfg.agent.wake_mic, busy, Some(aside.listener(tx.clone())), heard_tx) {
         Ok(listener) => {
             std::thread::spawn(move || {
                 for capture in heard_rx {
@@ -2579,7 +2580,8 @@ impl Session {
     fn start_from(&mut self, kind: Kind, source: Source) {
         self.last_active = Instant::now();
         screen_names::look(self.cfg.agent.screen_names, &self.core.tools.policy);
-        if matches!(kind, Kind::Key | Kind::App) && self.cfg.dictation.sounds {
+        // The key may turn out to be another shortcut's: the meter chimes once it isn't.
+        if kind == Kind::App && self.cfg.dictation.sounds {
             platform::play_sound("Tink");
         }
         self.look_around(kind, &source);
@@ -2592,8 +2594,9 @@ impl Session {
         {
             let (mic, listen, stop, free, tx) = (source.buffer(), listen.clone(), meter_stop.clone(), free.clone(), self.tx.clone());
             let (spoke, busy) = (spoke.clone(), self.busy.clone());
-            let chime = self.cfg.dictation.sounds && kind == Kind::Wake;
-            std::thread::Builder::new().name("whisp-agent-meter".into()).spawn(move || meter(id, &listen, &mic, &stop, &free, (&spoke, &busy), chime, &tx)).ok();
+            let pressed = self.key.pressed().filter(|_| kind == Kind::Key);
+            let chime = self.cfg.dictation.sounds && (kind == Kind::Wake || pressed.is_some());
+            std::thread::Builder::new().name("whisp-agent-meter".into()).spawn(move || meter(id, &listen, &mic, &stop, &free, (&spoke, &busy), pressed, chime, &tx)).ok();
         }
         // Get the brain and the speech model ready while the user speaks.
         {
@@ -2822,7 +2825,9 @@ fn meter(
     free: &AtomicBool,
     // Set once something was said: for the key, and so that the name in it is not taken for one more call.
     (spoke, busy): (&AtomicBool, &AtomicBool),
-    // Sound a chime when only the name was said.
+    // The key that may turn out to be another shortcut's: nothing shows before it is whisp's.
+    mut pressed: Option<Instant>,
+    // Sound a chime once it is, or when only the name was said.
     mut chime: bool,
     tx: &Sender<Event>,
 ) {
@@ -2855,6 +2860,12 @@ fn meter(
             }
             _ => {}
         }
+        if pressed.is_some_and(|at| crate::dictation::alone(at, hands_free, Instant::now())) && !stop.load(Ordering::Relaxed) {
+            pressed = None;
+            if std::mem::take(&mut chime) {
+                platform::play_sound("Tink");
+            }
+        }
         spoke.store(listen.spoke(), Ordering::Relaxed);
         if listen.spoke() && !stop.load(Ordering::Relaxed) {
             busy.store(true, Ordering::Relaxed);
@@ -2862,7 +2873,7 @@ fn meter(
         crowded |= listen.crowded();
         push_level(&mut levels, display_level(listen.level()));
         drop(listen);
-        if overlay_on() {
+        if overlay_on() && pressed.is_none() {
             let seconds = started.elapsed().as_secs_f32();
             overlay::show_unless(stop, &pill::listening(pill::Listening { levels: levels.clone(), seconds, hands_free, words: &words, crowded, key: &key }));
         }

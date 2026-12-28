@@ -58,6 +58,17 @@ impl Modifier {
         }
     }
 
+    /// Its flag among `mods`, which doesn't tell right from left. Fn has none there.
+    pub fn flag(self) -> u64 {
+        match self {
+            Modifier::RightOption => mods::OPTION,
+            Modifier::RightCommand => mods::COMMAND,
+            Modifier::RightControl => mods::CONTROL,
+            Modifier::RightShift => mods::SHIFT,
+            Modifier::Fn => 0,
+        }
+    }
+
     /// The modifier whose key code this is, if it is one of the right-hand ones.
     pub fn from_keycode(code: u16) -> Option<Self> {
         Self::ALL.into_iter().find(|m| m.key_spec().0 == code)

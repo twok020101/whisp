@@ -22,6 +22,19 @@ Mac, with nothing sent anywhere.
 
 ## In an office
 
+**What starts it.** Only its name, the key, or the app's button.
+
+- **The name.** The small speech model that listens all day is told to expect "Hey Wisp", so it also
+  writes that for "Hey Vishesh", "Hi Vishwas" or "Hey, wish me luck". It says how sure it is of each word,
+  and of those it is seldom sure. When it isn't, the bigger model that reads your requests hears the same
+  second or two without being told what to expect, and it starts only if that one writes the name too
+  (`check` in `src/agent/wake.rs`). That takes it about half a second longer; what you say meanwhile is
+  kept. All of it stays on the Mac.
+- **The key.** Right ⌘ is also half of every shortcut you press with it. So nothing sounds or shows until
+  it has been down by itself for a quarter of a second, or was tapped. Another key pressed with it, or a
+  click within the first second, takes the whole thing back, and pressed while ⇧, ⌥ or ⌃ is down it is
+  part of a shortcut from the start. What you say from the moment you press it is still heard.
+
 **Whose words count.** The request belongs to whoever said the name or pressed the key. You need
 not teach it anything first.
 
