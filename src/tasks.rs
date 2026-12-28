@@ -306,7 +306,9 @@ impl Line {
     fn write(&self, old: &str) -> String {
         let indent = &old[..old.len() - old.trim_start().len()];
         let mut s = format!("{indent}- [{}] {}", if self.done { 'x' } else { ' ' }, self.text);
-        if self.owner.is_some() || self.said.is_some() || self.due.is_some() {
+        // A dash in the task itself would otherwise read as the one before an owner.
+        let dash = self.text.contains(" — ") || self.text.contains(" – ");
+        if dash || self.owner.is_some() || self.said.is_some() || self.due.is_some() {
             s.push_str(" — ");
             s.push_str(self.owner.as_deref().unwrap_or("no owner"));
             if let Some(said) = &self.said {
@@ -525,6 +527,10 @@ mod tests {
         let t = &list(&dir, 200, "Me")[0];
         assert_eq!(new.as_ref(), Some(&t.id));
         assert_eq!((t.owner.as_deref(), t.owner_sure, t.due.as_deref(), t.at.as_deref()), (Some("Asha"), true, Some("2027-01-04"), Some("05:00")));
+        // A dash typed into a task is no owner.
+        change(&dir, &id(0), &Change { text: Some("Ask — again".into()), owner: Some(String::new()), due: Some(String::new()), ..Change::default() }).unwrap();
+        let t = &list(&dir, 200, "Me")[0];
+        assert_eq!((t.text.as_str(), t.owner.as_deref(), t.due.as_deref(), t.due_said.as_deref()), ("Ask — again", None, None, None));
         // The second of two equal lines.
         change(&dir, &id(2), &Change { drop: true, ..Change::default() }).unwrap();
         let now = std::fs::read_to_string(&p).unwrap();
