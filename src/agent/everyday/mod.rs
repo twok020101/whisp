@@ -123,14 +123,9 @@ pub fn only_reads(input: &Value) -> bool {
 }
 
 /// Whether what an errand gave back may hold words others wrote. A file's name counts as the
-/// Mac's own, as it does for `ls`.
-pub fn from_outside(input: &Value, failed: bool) -> bool {
-    match input.get("action").and_then(Value::as_str).unwrap_or("") {
-        "file" | "search" | "player" | "volume" => false,
-        // Done, it says what the user asked for; stopped, it may show what is in the window.
-        "mail" | "message" => failed,
-        _ => true,
-    }
+/// Mac's own, as it does for `ls`; who a mail or a message went to is read off the window.
+pub fn from_outside(input: &Value) -> bool {
+    !matches!(input.get("action").and_then(Value::as_str), Some("file" | "search" | "player" | "volume"))
 }
 
 impl Toolbox {
@@ -349,15 +344,8 @@ mod tests {
         seen.forget();
         // The question which Asha is meant shows names from the window.
         assert!(b.tools.call("everyday", &json!({"action":"message","to":"Asha","text":"Hi","app":"teams"})).error && seen.outside());
-        for (input, failed, outside) in [
-            (json!({"action":"read","app":"teams"}), false, true),
-            (json!({"action":"play","what":"x"}), false, true),
-            (json!({"action":"mail"}), false, false),
-            (json!({"action":"mail"}), true, true),
-            (json!({"action":"file"}), true, false),
-            (json!({}), false, true),
-        ] {
-            assert_eq!(from_outside(&input, failed), outside, "{input} {failed}");
+        for (action, outside) in [("read", true), ("play", true), ("mail", true), ("message", true), ("file", false), ("volume", false), ("", true)] {
+            assert_eq!(from_outside(&json!({ "action": action })), outside, "{action}");
         }
         std::fs::remove_dir_all(&b.dir).unwrap();
     }

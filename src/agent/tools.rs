@@ -864,7 +864,7 @@ fn from_outside(tool: &str, input: &Value, failed: bool) -> bool {
         "run" => input.get("command").and_then(Value::as_str).is_some_and(commands::prints_outside),
         "look" => !is("what", "apps"),
         "task" => is("action", "output"),
-        "everyday" => super::everyday::from_outside(input, failed),
+        "everyday" => super::everyday::from_outside(input),
         // A plan that failed shows what is on screen instead.
         "ui" => failed || input.get("steps").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(|s| s.get("find").is_some() || s.get("do").and_then(Value::as_str) == Some("read"))),
         _ => true,
