@@ -23,6 +23,8 @@ struct MeetingsView: View {
     @State private var allSpeakers = false
     /// The title being typed, while the open meeting is renamed.
     @State private var newTitle: String?
+    /// The transcript line a task was opened at.
+    @State private var marked: Int?
     @FocusState private var typingTitle: Bool
     /// Speakers shown before "more": a big call's would push the notes off the page.
     private let someSpeakers = 12
@@ -54,6 +56,12 @@ struct MeetingsView: View {
                 } else if let now = all.first(where: { $0.date == shown.date }) ?? all.first { open(now.id) } // it got its title, and its id with it
             } else if let id = m.selectedMeeting ?? all.first?.id { open(id) }
         }
+        .onChange(of: m.selectedLine) { _, at in if at != nil, let id = m.selectedMeeting { open(id) } }
+        .onChange(of: m.tasks) { was, now in
+            // A ticked or changed task is a changed note.
+            guard let id = contents?.meeting.id, was.filter({ $0.meeting == id }) != now.filter({ $0.meeting == id }) else { return }
+            open(id)
+        }
     }
 
     private var folder: String {
@@ -84,7 +92,7 @@ struct MeetingsView: View {
                                 Spacer()
                                 if meet.live { Badge(text: "Live", kind: .live) }
                             }
-                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people"]
+                            Text([shortDate(meet.date), meet.minutes.map { "\($0) min" }, meet.speakers.isEmpty ? nil : "\(meet.speakers.count) people", tasksIn(meet.id)]
                                 .compactMap { $0 }.joined(separator: " · "))
                                 .font(Night.font(10)).foregroundStyle(Night.innerMeta)
                         }
@@ -132,16 +140,29 @@ struct MeetingsView: View {
                     }
                 }
                 Seg(options: [(0, "Notes"), (1, "Transcript")], selection: $tab)
+                let tasks = m.tasks.filter { $0.meeting == c.meeting.id }
+                if tab == 0, !tasks.isEmpty {
+                    VStack(alignment: .leading, spacing: 0) {
+                        SectionHead(title: "Tasks and deadlines", link: "See all") { m.screen = .tasks }
+                        TaskList(tasks: tasks, showMeeting: false)
+                    }
+                }
                 CardBox {
                     if tab == 0 {
                         if c.notes.isEmpty {
                             Text(c.meeting.live ? "Still recording. Notes are written when the meeting ends." : "No notes for this meeting: only the transcript was kept.").font(Night.font(12)).foregroundStyle(Night.innerMeta)
                         } else {
-                            Markdown(text: c.notes)
+                            Markdown(text: tasks.isEmpty ? c.notes : withoutTasks(c.notes))
                         }
                     } else {
                         LazyVStack(alignment: .leading, spacing: 8) {
-                            ForEach(Array(c.transcript.enumerated()), id: \.offset) { _, l in TranscriptLine(line: l) }
+                            ForEach(c.transcript.indices.map { (id: "line \($0)", n: $0) }, id: \.id) { row in
+                                TranscriptLine(line: c.transcript[row.n])
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 8).padding(.vertical, 3)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(row.n == marked ? Night.bubble : .clear))
+                                    .padding(.horizontal, -8).padding(.vertical, -3)
+                            }
                         }
                     }
                 }
@@ -150,6 +171,20 @@ struct MeetingsView: View {
         } else {
             CardBox { Text(problem.map { "This meeting can't be opened: \($0)" } ?? "Pick a meeting.").font(Night.font(12)).foregroundStyle(Night.innerMeta) }
         }
+    }
+
+    private func tasksIn(_ id: String) -> String? {
+        let n = m.tasks.filter { $0.meeting == id && !$0.done }.count
+        return n == 0 ? nil : n == 1 ? "1 task" : "\(n) tasks"
+    }
+
+    /// The notes without their "Action items", which have their own list above.
+    private func withoutTasks(_ notes: String) -> String {
+        var skipping = false
+        return notes.split(separator: "\n", omittingEmptySubsequences: false).filter { l in
+            if l.hasPrefix("#") { skipping = l.lowercased().contains("action item") }
+            return !skipping
+        }.joined(separator: "\n")
     }
 
     /// The open meeting's title, or the field to change it.
@@ -204,15 +239,33 @@ struct MeetingsView: View {
     }
 
     private func open(_ id: String) {
-        if contents?.meeting.id != id { allSpeakers = false; newTitle = nil }
+        if contents?.meeting.id != id { allSpeakers = false; newTitle = nil; marked = nil }
         m.selectedMeeting = id
         m.engine.call("meeting_read", ["meeting": id], as: MeetingContents.self) { r in
             guard m.selectedMeeting == id else { return } // another was picked meanwhile
             switch r {
-            case .success(let c): contents = c; problem = nil
+            case .success(let c): contents = c; problem = nil; showLine(c)
             case .failure(let e): contents = nil; problem = e.localizedDescription
             }
         }
+    }
+
+    /// Opens the transcript at the line a task was said in.
+    private func showLine(_ c: MeetingContents) {
+        guard let at = m.selectedLine.flatMap(seconds) else { return }
+        m.selectedLine = nil
+        let line = c.transcript.lastIndex { l in l.dropFirst().split(separator: "]").first.flatMap { seconds(String($0)) }.map { $0 <= at } ?? false }
+        guard let line else { return }
+        tab = 1
+        marked = line
+        // Once the transcript is laid out.
+        DispatchQueue.main.async { m.rowInView = "line \(line)" }
+    }
+
+    /// "12:40" → 760.
+    private func seconds(_ clock: String) -> Int? {
+        let parts = clock.split(separator: ":").map { Int($0) }
+        return parts.isEmpty || parts.contains(nil) ? nil : parts.reduce(0) { $0 * 60 + $1! }
     }
 
     private func search() {

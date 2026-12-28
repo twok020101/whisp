@@ -124,12 +124,13 @@ struct AgentRequest: Codable, Identifiable, Hashable {
 struct MemoryEntry: Hashable { var key: String; var kind: String; var value: String; var uses: Int }
 
 enum Screen: String, CaseIterable, Identifiable {
-    case home = "Home", meetings = "Meetings", dictation = "Dictation", agent = "Agent", dictionary = "Dictionary", settings = "Settings"
+    case home = "Home", meetings = "Meetings", tasks = "Tasks", dictation = "Dictation", agent = "Agent", dictionary = "Dictionary", settings = "Settings"
     var id: String { rawValue }
     var icon: String {
         switch self {
         case .home: "house"
         case .meetings: "calendar"
+        case .tasks: "checkmark.circle"
         case .dictation: "mic"
         case .agent: "sparkle"
         case .dictionary: "book.closed"
@@ -161,6 +162,9 @@ final class AppModel: ObservableObject {
     @Published var history: [Dictation] = []
     @Published var stats: Stats?
     @Published var meetings: [MeetingInfo] = []
+    @Published var tasks: [MeetingTask] = []
+    /// The task whose words are shown.
+    @Published var openTask: String?
     @Published var permissions: [Permission] = []
     @Published var llmModels: [LLMModel] = []
     @Published var llmModelsError: String?
@@ -180,6 +184,10 @@ final class AppModel: ObservableObject {
     @Published var canShare = false
     /// Today's report, exactly as it would be sent.
     @Published var shareReport = ""
+    /// The time ("12:40") of the line to show when that meeting opens.
+    @Published var selectedLine: String?
+    /// The transcript row the window should bring into view.
+    @Published var rowInView: String?
     @Published var needsRestart = false
     @Published var lastError: String?
 
@@ -209,6 +217,7 @@ final class AppModel: ObservableObject {
             applyStatus(e)
         case "meetings":
             refreshMeetings()
+            refreshTasks()
             refreshStats()
         case "overlay":
             applyOverlay(OverlayState(e))
@@ -288,7 +297,7 @@ final class AppModel: ObservableObject {
     // MARK: requests
 
     func refreshAll() {
-        refreshHistory(); refreshStats(); refreshMeetings(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice(); refreshSharing()
+        refreshHistory(); refreshStats(); refreshMeetings(); refreshTasks(); refreshPermissions(); refreshModels(); refreshConfig(); refreshVoice(); refreshSharing()
     }
 
     func refreshHistory() {
@@ -311,6 +320,28 @@ final class AppModel: ObservableObject {
     func share(_ yes: Bool) { set("usage", "share", yes ? "yes" : "no", restart: false) }
     func refreshMeetings() {
         engine.call("meetings", as: [MeetingInfo].self) { if case .success(let m) = $0 { self.meetings = m } }
+    }
+    func refreshTasks() {
+        engine.call("tasks", as: [MeetingTask].self) { if case .success(let t) = $0 { self.tasks = t } }
+    }
+    func setTask(_ t: MeetingTask, done: Bool) { changeTask(t, ["done": done]) }
+    func setTask(_ t: MeetingTask, owner: String) { changeTask(t, ["owner": owner]) }
+    func setTask(_ t: MeetingTask, _ change: [String: Any]) { changeTask(t, change) }
+    func dropTask(_ t: MeetingTask) { changeTask(t, ["drop": true]) }
+    private func changeTask(_ t: MeetingTask, _ change: [String: Any]) {
+        engine.request("task_set", change.merging(["task": t.id]) { a, _ in a }) { r in
+            self.report(r)
+            // Its id comes from its words, so an open task stays open under its new one.
+            if case .success(let v) = r, self.openTask == t.id { self.openTask = (v as? [String: Any])?["id"] as? String }
+            self.refreshTasks()
+        }
+    }
+    var myName: String { setting("meeting", "my_name") as? String ?? "Me" }
+    /// Shows a meeting, at the line said at `at` when there is one.
+    func openMeeting(_ id: String, at: String? = nil) {
+        selectedMeeting = id
+        selectedLine = at
+        screen = .meetings
     }
     func refreshPermissions() {
         engine.call("permissions", as: [Permission].self) {

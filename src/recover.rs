@@ -84,10 +84,10 @@ pub fn free_name(dir: &Path, base: &str) -> String {
 }
 
 /// Turns every live file in `dir` that nobody is recording into a note. The transcript is saved
-/// first, for all of them; then `write_notes` (transcript, title) adds the model's notes
+/// first, for all of them; then `write_notes` (transcript, title, date) adds the model's notes
 /// and, where the recording only had a placeholder, its title.
 /// `changed` is called whenever the folder's meetings changed. Returns the notes saved.
-pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &str) -> Result<Notes>, changed: impl Fn()) -> Vec<PathBuf> {
+pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &str, &str) -> Result<Notes>, changed: impl Fn()) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
     let mut saved = Vec::new();
     for path in entries.flatten().map(|e| e.path()) {
@@ -107,7 +107,7 @@ pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &
     log::info!("saved {} recording(s) that were cut off before their notes were written", saved.len());
     changed();
     for s in saved.iter_mut().filter(|s| !s.transcript.is_empty()) {
-        match write_notes(&s.transcript, &s.title) {
+        match write_notes(&s.transcript, &s.title, &s.date) {
             Ok(n) => {
                 // Only over the note as it was saved above: it may have been edited since.
                 let untouched = std::fs::read_to_string(&s.note).is_ok_and(|now| now == s.markdown);
@@ -131,6 +131,8 @@ pub fn finish_interrupted(dir: &Path, audio: &Path, write_notes: impl Fn(&str, &
 struct Saved {
     note: PathBuf,
     title: String,
+    /// "2026-12-17 10:30", or nothing when the file name has no date.
+    date: String,
     transcript: String,
     markdown: String,
 }
@@ -159,13 +161,14 @@ fn save(dir: &Path, live: &Path) -> Result<Option<Saved>> {
     let note = if note.exists() { dir.join(format!("{}.md", free_name(dir, base))) } else { note };
     let (date, title) = notes::split_stem(base);
     let title = title.unwrap_or(base).to_owned();
+    let date = date.unwrap_or_default();
     let minutes = lines.iter().filter_map(|l| notes::line_seconds(l)).max().unwrap_or(0) / 60;
     let transcript: String = lines.iter().map(|l| format!("{l}\n")).collect();
-    let markdown = note_markdown(&title, &date.unwrap_or_default(), minutes, None, &transcript);
+    let markdown = note_markdown(&title, &date, minutes, None, &transcript);
     let mut out = OpenOptions::new().write(true).create_new(true).open(&note).with_context(|| format!("creating {}", note.display()))?;
     out.write_all(markdown.as_bytes()).and_then(|()| out.sync_all()).with_context(|| format!("writing {}", note.display()))?;
     std::fs::remove_file(live)?;
-    Ok(Some(Saved { note, title, transcript, markdown }))
+    Ok(Some(Saved { note, title, date, transcript, markdown }))
 }
 
 /// A transcript line's words, without its time and speaker (which the finished note may change).
@@ -223,7 +226,7 @@ mod tests {
         assert!(a.join("other.txt").exists());
     }
 
-    fn no_notes(_: &str, _: &str) -> Result<Notes> {
+    fn no_notes(_: &str, _: &str, _: &str) -> Result<Notes> {
         anyhow::bail!("offline")
     }
 
@@ -241,9 +244,9 @@ mod tests {
         let saved = finish_interrupted(
             &d,
             &d,
-            |t, title| {
+            |t, title, date| {
                 assert!(t.contains("We ship on Friday") && !t.contains("Catch-up"));
-                assert_eq!(title, "Teams call 1500");
+                assert_eq!((title, date), ("Teams call 1500", "2026-12-17 15:00"));
                 // The transcript is safe before the model is asked.
                 assert!(!live.exists() && d.join("2026-12-17 1500 Teams call 1500.md").exists());
                 Ok(Notes { title: Some("Ship date".into()), text: "## Summary\n\n- Friday".into() })

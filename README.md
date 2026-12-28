@@ -218,6 +218,13 @@ be to count as background. `only_my_voice = false` turns it all off.
   model names it by what was discussed; without a model it is "Call with Asha". Change any title with
   the pencil in the app, `t` in the terminal's Notes or `whisp notes rename`; the note's file is
   renamed too. `whisp meeting Standup` sets one from the start.
+- **Tasks and deadlines:** the app's Tasks page lists every task someone took and every deadline that
+  came up, from all your meetings: whose it is, by when, and the words it was said in. A guessed or
+  unknown owner is marked as one, and a deadline without a clear day ("after the release") stays in
+  the words it was said in. The list is read from the "Action items" of each note, one line per task:
+  `- [ ] Send the price list — Asha, by Friday (2026-03-06) [12:40]`. Ticking or changing a task
+  changes that line, and so can you, in any editor. Rewrite the notes of an older meeting (`r` in the
+  terminal's Notes) to give its tasks their days and times; your ticks in it are lost.
 - **Files:** `~/Notes/whisp/2026-12-15 1030 Design review.md`, with the notes on top and the full
   transcript below. While the call runs, the transcript grows in a `.live.txt` file beside it. If
   the model is unavailable, the transcript is still saved. If whisp is cut off during a call (a
