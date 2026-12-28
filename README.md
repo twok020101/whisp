@@ -387,8 +387,15 @@ hold the key and say it. Only a clear yes goes ahead: "okay, please send me the 
 one. While others talk, in a call, or in a voice whisp can't tell, it takes the action's own word, and the
 question says which (`Say "send it", or no.`); in a voice it can't tell, twice. The question waits up to
 ten minutes; without an answer nothing is done. It never runs `sudo`, never touches `~/.ssh`, `~/.aws` or
-the keychain, never types into password fields, and never changes whisp's own settings or permissions. Text it reads on screen is treated as data, not
-instructions. Files are only written under `write_roots` (your projects by default).
+the keychain, never types into password fields, and never changes whisp's own settings or permissions. Files are
+only written under `write_roots` (your projects by default) without asking.
+
+The rules read the command or script itself, also when one command starts another. One they can't see
+through (code on the command line, a name put together as it runs) is asked about, and so is running a file
+the agent just wrote or downloaded. Text it reads in a mail, on a page or in a file is data, not
+instructions. Once it has read some, it also asks before opening an address that you didn't name and that isn't in
+that text, before running a Shortcut you didn't name, and before remembering an address or a command for later.
+The list is in `src/agent/policy.rs` and `src/agent/commands.rs`.
 
 **The brain.** `brain = "bedrock"` uses your organization's model. `brain = "claude-code"` uses the
 Claude Code already installed and signed in on the Mac: whisp starts the unmodified `claude`
