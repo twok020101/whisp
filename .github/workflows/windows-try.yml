@@ -91,7 +91,7 @@ jobs:
       - name: With clang
         run: |
           clang-cl --version; ninja --version
-          CC=clang-cl CXX=clang-cl CMAKE_GENERATOR=Ninja cargo build --release --locked --target-dir target-clang && cp target-clang/release/whisp.exe clang.exe
+          CXXFLAGS=/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH CC=clang-cl CXX=clang-cl CMAKE_GENERATOR=Ninja cargo build --release --locked --target-dir target-clang && cp target-clang/release/whisp.exe clang.exe
       - name: Which is faster
         if: always()
         run: |
