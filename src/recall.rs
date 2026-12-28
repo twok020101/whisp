@@ -96,6 +96,8 @@ pub struct Found {
     pub unknown_meetings: Vec<String>,
     /// Nothing was in the days asked for, so all meetings were searched.
     pub widened: bool,
+    /// None of the words asked for were there; these are the person's or the meeting's lines.
+    pub off_subject: bool,
 }
 
 /// All saved meetings, read once for one question.
@@ -149,6 +151,12 @@ impl Library {
                 found.widened = !found.passages.is_empty();
             }
         }
+        // The subject may have been called something else: a model reading what the person said,
+        // or what happened in the meeting, can still tell.
+        if found.passages.is_empty() && !q.words.is_empty() && found.unheard.is_empty() && found.unknown_meetings.is_empty() && !(q.people.is_empty() && q.meetings.is_empty()) {
+            found = self.search_once(&Query { words: Vec::new(), ..q.clone() }, my_name, max_chars);
+            found.off_subject = !found.passages.is_empty();
+        }
         found
     }
 
@@ -162,7 +170,8 @@ impl Library {
         let mut wanted: BTreeSet<String> = BTreeSet::new();
         for asked in &q.people {
             let me = ["me", "i", "myself"].contains(&asked.trim().to_lowercase().as_str());
-            let names = same_name(if me { my_name } else { asked }, &everyone);
+            // "Speaker 2" is somebody only within a meeting, but may be asked for as such.
+            let names = if who(asked.trim()).1 == Sure::Unnamed { vec![asked.trim().to_owned()] } else { same_name(if me { my_name } else { asked }, &everyone) };
             if names.is_empty() {
                 found.unheard.push(asked.clone());
             }
@@ -218,6 +227,18 @@ impl Library {
                 break;
             }
         }
+        // Room left goes to the rest of the meetings named, which may say it in other words.
+        if !named.is_empty() && !terms.phrases.is_empty() && q.people.is_empty() {
+            let rest = Asks { terms: &Terms::new(&[]), ..asks };
+            let all: Vec<usize> = named.iter().flatten().copied().collect::<BTreeSet<_>>().into_iter().collect();
+            let mut more = weigh(&in_days, &all, &rest);
+            more.sort_by(|a, b| b.score.total_cmp(&a.score));
+            for c in &more {
+                if picks.count >= MAX_PICKS || !picks.take(c) {
+                    break;
+                }
+            }
+        }
         found.passages = picks.passages(&asks);
         found
     }
@@ -258,6 +279,7 @@ struct Chunk {
 }
 
 /// What a chunk is weighed against.
+#[derive(Clone, Copy)]
 struct Asks<'a> {
     terms: &'a Terms,
     /// The names as asked, which may only be mentioned.
@@ -294,12 +316,11 @@ fn weigh(in_days: &[&Doc], docs: &[usize], asks: &Asks) -> Vec<Chunk> {
         })
         .collect();
     for c in &mut chunks {
-        let full = (c.chars as f32 / mean).min(1.5);
         c.score = if asks.terms.phrases.is_empty() {
             // No subject, only a person, a meeting or some days: the notes say most in the
             // fewest words, and the newest meetings are the ones meant.
             let kind = if c.transcript { 0.6 } else { 1.0 };
-            kind * (0.4 + 0.6 * full / 1.5) * (0.15 + 0.85 * (-ages[c.doc] / 21.0).exp()) * c.person
+            kind * (0.15 + 0.85 * (-ages[c.doc] / 21.0).exp()) * c.person
         } else {
             let mut sum = 0.0;
             let mut several = 0.0;
@@ -311,7 +332,37 @@ fn weigh(in_days: &[&Doc], docs: &[usize], asks: &Asks) -> Vec<Chunk> {
             sum * (1.0 + 0.15 * (several - 1.0f32).max(0.0)) * kind * (0.7 + 0.3 * (-ages[c.doc] / 60.0).exp()) * c.person
         };
     }
+    if asks.terms.phrases.is_empty() {
+        by_what_they_say(in_days, &mut chunks, asks);
+    }
     chunks
+}
+
+/// Without a subject to look for, "the audit slips to Friday" is still worth more than "okay,
+/// next point": chunks count by how many words they hold that are rare in the others.
+fn by_what_they_say(in_days: &[&Doc], chunks: &mut Vec<Chunk>, asks: &Asks) {
+    chunks.retain(|c| c.score > 0.0);
+    chunks.sort_by(|a, b| b.score.total_cmp(&a.score));
+    chunks.truncate(3000);
+    let words: Vec<BTreeSet<String>> = chunks
+        .iter()
+        .map(|c| {
+            let d = in_days[c.doc];
+            // In a stretch of talk with the person asked about, only what they said.
+            let own = |i: &usize| !c.transcript || c.person < 0.8 || asks.wanted.is_empty() || notes::line_speaker(&d.lines[*i]).is_some_and(|w| asks.wanted.contains(who(w).0));
+            (c.from..c.to).filter(own).flat_map(|i| tokens(spoken(d.line(c.transcript, i)))).filter(|w| !is_filler(w)).map(|w| stem(&w).to_owned()).collect()
+        })
+        .collect();
+    let mut with: HashMap<&str, f32> = HashMap::new();
+    for w in words.iter().flatten() {
+        *with.entry(w).or_default() += 1.0;
+    }
+    let total = chunks.len() as f32;
+    let telling: Vec<f32> = words.iter().map(|ws| ws.iter().map(|w| (total / with[w.as_str()]).ln()).sum()).collect();
+    let mean = (telling.iter().sum::<f32>() / total.max(1.0)).max(0.1);
+    for (c, t) in chunks.iter_mut().zip(telling) {
+        c.score *= 0.2 + t / (t + mean);
+    }
 }
 
 /// Cuts one meeting into chunks.
@@ -340,10 +391,17 @@ fn cut(doc: usize, d: &Doc, asks: &Asks, seen: &mut Seen, out: &mut Vec<Chunk>) 
             }
             // The meeting's name says what all of it is about.
             for (h, n) in hits.iter_mut().zip(&title) {
-                *h += n * if *h > 0.0 { 0.5 } else { 0.15 };
+                *h += n * 0.5;
             }
             let person = person_share(d, transcript, from, to, asks);
-            out.push(Chunk { doc, transcript, from, to, chars, hits, person, score: 0.0 });
+            // Everything somebody said lately: their own lines, not all the talk around them.
+            let own = |i: &usize| notes::line_speaker(&d.lines[*i]).is_some_and(|w| asks.wanted.contains(who(w).0));
+            let (mut first, mut last) = (from, to);
+            if transcript && asks.terms.phrases.is_empty() && !asks.wanted.is_empty() && person >= 0.8 {
+                first = (from..to).find(own).unwrap_or(from);
+                last = (from..to).rfind(own).map_or(to, |i| i + 1);
+            }
+            out.push(Chunk { doc, transcript, from: first, to: last, chars, hits, person, score: 0.0 });
             from = to;
         }
     }
@@ -373,19 +431,20 @@ fn person_share(d: &Doc, transcript: bool, from: usize, to: usize, asks: &Asks) 
         return if mentioned { 0.9 } else { 0.2 };
     }
     let mut share: f32 = if mentioned { 0.35 } else { 0.0 };
-    let mut me = false;
     for label in (from..to).filter_map(|i| notes::line_speaker(&d.lines[i])) {
         let (name, sure) = who(label);
-        me |= name == asks.my_name;
         share = share.max(match sure {
-            Sure::Unnamed => 0.12,
-            Sure::Named if asks.wanted.contains(name) => 1.0,
+            // Theirs or not cannot be known; worth reading only when it is on the subject.
+            Sure::Unnamed if !asks.wanted.contains(name) => if asks.terms.phrases.is_empty() { 0.02 } else { 0.12 },
+            Sure::Named | Sure::Unnamed if asks.wanted.contains(name) => 1.0,
             Sure::Guessed if asks.wanted.contains(name) => 0.8,
             _ => 0.0,
         });
     }
-    // "Told me": said while you were talking with them.
-    if share >= 0.8 && me { share * 1.15 } else { share }
+    // "Told me": said right before or after something of yours.
+    let is = |i: usize, f: &dyn Fn(&str) -> bool| d.lines.get(i).and_then(|l| notes::line_speaker(l)).is_some_and(|w| f(who(w).0));
+    let to_me = share >= 0.8 && (from..to).any(|i| is(i, &|w| asks.wanted.contains(w)) && (is(i + 1, &|w| w == asks.my_name) || (i > 0 && is(i - 1, &|w| w == asks.my_name))));
+    if to_me { share * 1.3 } else { share }
 }
 
 /// The lines chosen so far.
@@ -602,7 +661,7 @@ impl<'a> Seen<'a> {
 }
 
 /// How far a word in a meeting is the word asked for, 0 to 1.
-fn alike(asked: &str, met: &str) -> f32 {
+pub fn alike(asked: &str, met: &str) -> f32 {
     if asked == met {
         return 1.0;
     }
@@ -789,6 +848,9 @@ pub fn remarks(found: &Found, heard: &[String]) -> Vec<String> {
     }
     for m in &found.unknown_meetings {
         out.push(format!("No meeting is titled \"{m}\"; these passages come from meetings that speak of it."));
+    }
+    if found.off_subject {
+        out.push("None of the words searched for were said there; these passages are what was said instead.".into());
     }
     if found.widened {
         out.push("Nothing was found in the days asked for; these passages are from other days.".into());

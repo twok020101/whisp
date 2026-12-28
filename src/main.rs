@@ -324,6 +324,9 @@ enum NotesAction {
     Ask {
         /// e.g. what did Asha tell me about the release
         question: Vec<String>,
+        /// Show the passages an answer would be made from, and ask for none.
+        #[arg(long)]
+        passages: bool,
         /// JSON, for scripts and agents.
         #[arg(long)]
         json: bool,
@@ -674,7 +677,7 @@ fn real_main(cli: Cli) -> Result<()> {
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
         Command::Mcp { action: Some(McpAction::Setup { agent, print }) } => notes_mcp::setup(agent.as_deref(), print),
-        Command::Notes { action: NotesAction::Ask { question, json } } => notes_ask(&cfg, &question.join(" "), json),
+        Command::Notes { action: NotesAction::Ask { question, passages, json } } => notes_ask(&cfg, &question.join(" "), passages, json),
         Command::Notes { action } => notes_command(&cfg.meeting.notes_dir, action),
         Command::Overlay => overlay::run(),
         Command::Update { check } => runtime().block_on(update::command(check)),
@@ -935,11 +938,15 @@ fn run(cfg: Arc<Config>, config_file: Option<PathBuf>, meetings: bool) -> Result
     Ok(())
 }
 
-fn notes_ask(cfg: &Config, question: &str, json: bool) -> Result<()> {
+fn notes_ask(cfg: &Config, question: &str, passages: bool, json: bool) -> Result<()> {
     if question.trim().is_empty() {
         anyhow::bail!("ask something, for example: whisp notes ask what did Asha say about the release");
     }
     let llm = llm::from_config(&cfg.llm, runtime())?;
+    if passages {
+        print!("{}", ask::passages(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question));
+        return Ok(());
+    }
     let a = ask::ask(&cfg.meeting.notes_dir, &*llm, &cfg.meeting.my_name, question, &[])?;
     if json {
         println!("{}", serde_json::to_string(&a)?);

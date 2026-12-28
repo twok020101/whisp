@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::llm::{Provider, Role, Runs};
 use crate::notes;
-use crate::recall::{self, Library, Passage, Query, Sure};
+use crate::recall::{self, Found, Library, Passage, Query, Sure};
 
 /// How much of the meetings one question may send to the model.
 const MAX_CHARS: usize = 40_000;
@@ -76,18 +76,32 @@ pub fn ask(dir: &Path, llm: &dyn Provider, my_name: &str, question: &str, earlie
     answer(&library, llm, my_name, question, earlier, chrono::Local::now().date_naive())
 }
 
-fn answer(library: &Library, llm: &dyn Provider, my_name: &str, question: &str, earlier: &[Earlier], today: NaiveDate) -> Result<Answer> {
-    let runs = llm.runs();
-    let earlier = &earlier[earlier.len().saturating_sub(MAX_EARLIER)..];
+/// The passages an answer would be made from, as the model would get them.
+pub fn passages(dir: &Path, llm: &dyn Provider, my_name: &str, question: &str) -> String {
+    let library = Library::read(dir);
+    let found = look(&library, llm, my_name, question, &[], chrono::Local::now().date_naive());
+    let remarks: String = recall::remarks(&found, &library.people()).iter().map(|r| format!("{r}\n")).collect();
+    format!("{remarks}{}", recall::render(&found))
+}
+
+/// Works out what a question is after and looks for it.
+fn look(library: &Library, llm: &dyn Provider, my_name: &str, question: &str, earlier: &[Earlier], today: NaiveDate) -> Found {
     let people = library.people();
-    let query = match runs {
+    let query = match llm.runs() {
         Runs::Nowhere => plan_by_rules(question, &people, &library.titles(), today),
         _ => plan(library, llm, my_name, question, earlier, today).unwrap_or_else(|e| {
             log::warn!("could not plan the search for a question, using its words: {e:#}");
             plan_by_rules(question, &people, &library.titles(), today)
         }),
     };
-    let found = library.search(&query, my_name, if runs == Runs::ThisMac { MAX_CHARS_HERE } else { MAX_CHARS });
+    library.search(&query, my_name, if llm.runs() == Runs::ThisMac { MAX_CHARS_HERE } else { MAX_CHARS })
+}
+
+fn answer(library: &Library, llm: &dyn Provider, my_name: &str, question: &str, earlier: &[Earlier], today: NaiveDate) -> Result<Answer> {
+    let runs = llm.runs();
+    let earlier = &earlier[earlier.len().saturating_sub(MAX_EARLIER)..];
+    let people = library.people();
+    let found = look(library, llm, my_name, question, earlier, today);
     let mut out = Answer { looked_at: found.looked_at, ..Default::default() };
     if found.passages.is_empty() {
         out.text = "Nothing in your meetings answers this.".into();
@@ -291,7 +305,9 @@ fn plan_by_rules(question: &str, people: &[String], titles: &[(&str, &str)], tod
     }
     for (title, _) in titles {
         let telling = recall::telling_words(title);
-        if !telling.is_empty() && telling.iter().all(|t| words.contains(t)) && !q.meetings.iter().any(|m| m == title) {
+        // "1:1 with Asha" is not named by every question about Asha.
+        let own = telling.iter().any(|t| !used.contains(t));
+        if own && telling.iter().all(|t| words.iter().any(|w| recall::alike(w, t) >= 0.8)) && !q.meetings.iter().any(|m| m == title) {
             q.meetings.push((*title).to_owned());
             used.extend(telling);
         }
