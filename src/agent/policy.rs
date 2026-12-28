@@ -109,6 +109,12 @@ impl Policy {
         }
     }
 
+    /// One of whisp's own ready-made errands. `asks`: it reaches other people, so they are asked
+    /// first; anything else only when they want to be asked about everything.
+    pub fn errand(&self, what: &str, asks: bool) -> Verdict {
+        if asks || self.mode == Mode::All { self.settle(Verdict::Ask(what.to_owned())) } else { Verdict::Allow }
+    }
+
     /// A shell command line, run somewhere not known.
     pub fn shell(&self, command: &str) -> Verdict {
         self.shell_in(command, None)

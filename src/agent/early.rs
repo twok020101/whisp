@@ -88,9 +88,9 @@ impl Session {
         idle && silent && !self.by_rule(text) && matches!(meant(), Meant::Request { sure: true })
     }
 
-    /// "Open Chrome", "next tab": no model is needed, nor any time.
+    /// "Open Chrome", "next tab", "play Tum Hi Ho": no model is needed, nor any time.
     fn by_rule(&self, text: &str) -> bool {
-        self.cfg.agent.instant && matches!(instant::parse(text), Some(instant::Quick::Open(_) | instant::Quick::Keys { .. }))
+        self.cfg.agent.instant && matches!(instant::parse(text), Some(instant::Quick::Open(_) | instant::Quick::Keys { .. } | instant::Quick::Errand(_)))
     }
 
     /// They have finished, and this is what comes of it. None: that is what whisp works on already.
@@ -196,12 +196,20 @@ impl Worker {
             let mut held = Held::default();
             // Turns it was given, and those of them after they had finished.
             let (mut turns, mut whole) = (0, 0);
+            // What the request is about may only be clear from more of its words. It goes along once.
+            let mut ready = None;
             while let Some((text, over, cut)) = meanwhile.next_turn(self.id) {
+                let ready = if ready.is_none() {
+                    ready = everyday::head_start(&text, &self.core.tools);
+                    ready.as_deref().unwrap_or_default()
+                } else {
+                    ""
+                };
                 let message = match (turns, over) {
-                    (0, false) => format!("{context}<speaking>{text}</speaking>\n{NOTE}"),
-                    (0, true) => format!("{context}<heard>{text}</heard>"),
-                    (_, false) => more_of_it(&text),
-                    (_, true) => finished(&text),
+                    (0, false) => format!("{context}{ready}<speaking>{text}</speaking>\n{NOTE}"),
+                    (0, true) => format!("{context}{ready}<heard>{text}</heard>"),
+                    (_, false) => format!("{ready}{}", more_of_it(&text)),
+                    (_, true) => format!("{ready}{}", finished(&text)),
                 };
                 turns += 1;
                 whole += usize::from(over);

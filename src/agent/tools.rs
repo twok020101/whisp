@@ -98,6 +98,9 @@ pub struct Toolbox {
     pub my_name: String,
 }
 
+/// How a step that was turned down by the user begins its answer.
+pub(super) const DECLINED: &str = "The user did not say yes to: ";
+
 impl Toolbox {
     pub fn specs(&self) -> Vec<Spec> {
         let mut specs = vec![
@@ -203,6 +206,7 @@ impl Toolbox {
                     "required":["action"]}),
             },
             super::meetings::spec(),
+            super::everyday::spec(),
         ];
         if self.screenshots {
             specs.push(Spec {
@@ -260,6 +264,7 @@ impl Toolbox {
             // (To read more rows it scrolls.)
             "look" => input.get("rows").is_none_or(Value::is_null),
             "document" | "screenshot" => true,
+            "everyday" => super::everyday::only_reads(input),
             "project" => action(&["find", "list"]),
             "memory" => action(&["list"]),
             "task" => action(&["list", "output"]),
@@ -284,6 +289,7 @@ impl Toolbox {
             "project" => self.project(input),
             "document" => self.document(input),
             "memory" => self.remember(input),
+            "everyday" => self.everyday(input),
             "screenshot" if self.screenshots => self.screenshot(),
             other => Err(anyhow!("there is no tool called {other}")),
         };
@@ -325,13 +331,13 @@ impl Toolbox {
     }
 
     /// Applies the policy to something about to happen. `Ok(())` means go ahead.
-    fn allow(&self, verdict: Verdict) -> Result<()> {
+    pub(super) fn allow(&self, verdict: Verdict) -> Result<()> {
         match verdict {
             Verdict::Allow => Ok(()),
             Verdict::Deny(why) => bail!("Not allowed: {why}. This is a fixed safety rule; tell the user, and do not look for another way to do it."),
             Verdict::Ask(what) => match self.confirm(&what) {
                 Answer::Yes => Ok(()),
-                Answer::No => bail!("The user did not say yes to: {what}. It was not done."),
+                Answer::No => bail!("{DECLINED}{what}. It was not done."),
                 Answer::Unclear => bail!("{}", question::not_answered(&what)),
             },
         }
@@ -397,7 +403,7 @@ impl Toolbox {
         }
     }
 
-    fn open(&self, input: &Value) -> Result<ToolOutput> {
+    pub(super) fn open(&self, input: &Value) -> Result<ToolOutput> {
         let mut target = text(input, "target")?;
         let with = opt(input, "with");
         let mut swapped = String::new();
@@ -552,7 +558,7 @@ impl Toolbox {
 
     /// The app to use when the model names a job ("mail") or the Mac's own app for one ("Mail"):
     /// the app this user has open for that job, and a line saying so when it is another.
-    fn app_for(&self, asked: &str) -> (String, String) {
+    pub(super) fn app_for(&self, asked: &str) -> (String, String) {
         let open = super::open_apps();
         let installed = |name: &str| self.apps.read().map(|a| a.find(name).iter().any(|x| x.name.eq_ignore_ascii_case(name))).unwrap_or(false);
         match app_for_job(asked, &open, &installed) {
@@ -844,7 +850,7 @@ impl Toolbox {
     }
 
     /// Where people keep documents: the usual folders and whatever cloud drives are synced.
-    fn document_folders(&self) -> Vec<PathBuf> {
+    pub(super) fn document_folders(&self) -> Vec<PathBuf> {
         let mut folders: Vec<PathBuf> = ["Downloads", "Desktop", "Documents"].iter().map(|f| self.home.join(f)).collect();
         if let Ok(cloud) = std::fs::read_dir(self.home.join("Library/CloudStorage")) {
             folders.extend(cloud.flatten().map(|c| c.path()).filter(|p| p.is_dir()));
@@ -901,6 +907,7 @@ fn from_outside(tool: &str, input: &Value, failed: bool) -> bool {
         "run" => input.get("command").and_then(Value::as_str).is_some_and(commands::prints_outside),
         "look" => !is("what", "apps"),
         "task" => is("action", "output"),
+        "everyday" => super::everyday::from_outside(input),
         // A plan that failed shows what is on screen instead.
         "ui" => failed || input.get("steps").and_then(Value::as_array).is_some_and(|steps| steps.iter().any(|s| s.get("find").is_some() || s.get("do").and_then(Value::as_str) == Some("read"))),
         _ => true,
@@ -1038,7 +1045,7 @@ fn short(s: &str, max: usize) -> String {
 }
 
 /// macOS refuses scripts until the terminal app is allowed to control the target app.
-fn automation_hint(error: &str) -> &'static str {
+pub(super) fn automation_hint(error: &str) -> &'static str {
     if error.contains("-1743") || error.contains("Not authorized to send Apple events") {
         "\n(macOS blocked this: the user must allow their terminal app under System Settings → Privacy & Security → Automation.)"
     } else if error.contains("assistive access") || error.contains("-25211") || error.contains("-1719") {
@@ -1150,6 +1157,7 @@ mod tests {
             ("screenshot", json!({})),
             ("project", json!({"action": "find", "what": "budget"})),
             ("memory", json!({"action": "list"})),
+            ("everyday", json!({"action": "read", "app": "teams"})),
             ("task", json!({"action": "output", "id": 1})),
             ("run", json!({"command": "ls ~/Projects | head -5"})),
         ] {
@@ -1169,6 +1177,8 @@ mod tests {
             ("run", json!({"command": "open -a Mail"})),
             ("run", json!({"command": "ls\ntouch x"})),
             ("run", json!({})),
+            ("everyday", json!({"action": "read", "app": "teams", "from": "Asha"})),
+            ("everyday", json!({"action": "message", "to": "Asha", "text": "Hi"})),
             ("something_new", json!({})),
         ] {
             assert!(!looks(name, input.clone()), "{name} {input}");
@@ -1447,7 +1457,7 @@ mod tests {
         let b = bench("shots", true, Arc::new(NoScreen));
         assert!(!b.tools.specs().iter().any(|s| s.name == "screenshot"));
         assert!(b.tools.call("screenshot", &json!({})).error);
-        assert_eq!(b.tools.specs().len(), 11);
+        assert_eq!(b.tools.specs().len(), 12);
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 }

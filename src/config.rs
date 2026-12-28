@@ -122,9 +122,9 @@ pub struct Agent {
     /// During a call: answer in the overlay only, never aloud. (The wake word still works, and
     /// what you say to the agent is left out of the meeting notes.)
     pub quiet_in_calls: bool,
-    /// Do plain commands ("open Chrome", "next tab", "scroll down", a menu command by its exact
-    /// name) at once by rule, without asking the model. Nothing that sends or deletes is done
-    /// this way. `false` sends every request to the model.
+    /// Do plain commands ("open Chrome", "play Tum Hi Ho", "next tab", a menu command by its exact
+    /// name) at once by rule, without asking the model. A message is written this way too, and
+    /// sent only after a yes. `false` sends every request to the model.
     pub instant: bool,
     /// Hands-free: how long a silence means you have finished speaking. Shorter answers sooner
     /// but may cut in when you stop to think. Between 0.5 and 3.

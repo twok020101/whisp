@@ -46,11 +46,12 @@ happens the next time it starts. The last ten requests to the voice agent are ke
 | `huggingface.co` | Downloads the voice activity model, the wake-word model, the natural voice and any other Whisper model you choose, the first time each is needed | Copy the files in with `whisp models pull --from <folder>` |
 | `github.com` (and the hosts its downloads redirect to) | Downloads [whisp's speech model](speech-model.md) and, once your meetings have Hindi in them, the one for Hindi, the speaker models, the GPU library for the natural voice, and updates for a copy that was not installed through npm | Same as above; `[update] auto = "off"` |
 | `raw.githubusercontent.com` | Once a day, LiteLLM's public model price list (the one `ccusage` reads), for the cost estimates | `[update] auto = "off"`; the price list built into whisp is used |
+| `music.youtube.com`, `itunes.apple.com` | When you ask the agent to play something: the song's name, sent to the search of the player that will play it (YouTube Music's own, or Apple's for Apple Music, which also gets the country set on the Mac, for its store). Nothing else goes along, and nothing is sent for Spotify | Name Spotify, or don't ask the agent for music |
 | `registry.npmjs.org` | Once a day, asks which version is the latest. A newer one is installed through `npm` | `[update] auto = "off"` |
 | `eu.i.posthog.com` | Once a day, the numbers below, if you said yes to sharing them | Say no, or `whisp usage off`. It is off until you say yes |
 
-Apart from the last one, these requests carry no identifier and nothing about you or your use of
-whisp. The last one carries what the next section lists.
+Apart from the name of a song you ask for and the last one, these requests carry no identifier and
+nothing about you or your use of whisp. The last one carries what the next section lists.
 
 ## Sharing how whisp is doing
 
