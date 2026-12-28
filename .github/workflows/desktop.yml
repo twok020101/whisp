@@ -5,8 +5,6 @@ name: Linux and Windows desktops
 # parts, and by hand (Actions → this → Run workflow).
 
 on:
-  push:
-    branches: ["claude/project-thread-31vo41"]
   workflow_dispatch:
   pull_request:
     paths: ["src/platform/**", "src/audio.rs", "src/calls.rs", "src/meeting.rs", "src/stt.rs", "patches/**", "tests/**", ".github/workflows/desktop.yml"]
@@ -50,7 +48,7 @@ jobs:
       - name: One dictation and one meeting
         timeout-minutes: 15
         run: |
-          curl -fsSL -o speech.wav --retry 3 https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
-          mkdir models
-          args=(tests/end-to-end.sh target/release/whisp "$PWD/speech.wav" "ask not what your country can do for you" "$PWD/models")
+          models=$(mktemp -d)
+          curl -fsSL -o "$models/speech.wav" --retry 3 https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
+          args=(tests/end-to-end.sh target/release/whisp "$models/speech.wav" "ask not what your country can do for you" "$models")
           if [ "$RUNNER_OS" = Linux ]; then tests/linux-desktop.sh "${args[@]}"; else "${args[@]}"; fi
