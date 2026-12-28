@@ -38,18 +38,14 @@ pub(super) struct Early {
     hushed: Arc<AtomicBool>,
 }
 
-/// The words that were heard whole. In the middle of a sentence the last one may be half of one ("the dev" of "the
-/// development plan"), and then Whisper makes something else of it.
-pub(super) fn sure(text: &str, paused: bool) -> &str {
-    let text = text.trim();
-    if paused {
-        return text;
-    }
-    text.rsplit_once(char::is_whitespace).map_or("", |(sure, _)| sure.trim_end())
+/// All but the last word, which was cut in two ("the dev" of "the development plan"): Whisper makes something else of
+/// half a word.
+pub(super) fn whole_words(text: &str) -> &str {
+    text.trim().rsplit_once(char::is_whitespace).map_or("", |(whole, _)| whole.trim_end())
 }
 
 /// Whether these words are enough to begin on.
-pub(super) fn enough(text: &str, paused: bool) -> bool {
+fn enough(text: &str, paused: bool) -> bool {
     let words: Vec<&str> = text.split_whitespace().collect();
     if !turn::stops_short(text) {
         return words.len() >= if paused { PAUSED } else { MID_SENTENCE };
@@ -60,9 +56,8 @@ pub(super) fn enough(text: &str, paused: bool) -> bool {
 }
 
 impl Session {
-    /// What they have said so far in a recording.
+    /// What they have said so far in a recording. `paused`: and nothing since.
     pub(super) fn so_far(&mut self, recording: u64, text: &str, paused: bool) {
-        let text = sure(text, paused);
         if let Some(early) = self.early.as_ref().filter(|e| e.recording == recording) {
             self.core.tools.meanwhile.so_far(early.id, text, paused);
             return;

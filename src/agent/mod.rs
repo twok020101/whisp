@@ -2866,8 +2866,9 @@ fn meter(
             Step::Read(asked) => {
                 let only_named = asked.as_deref() == Some("") && !listen.spoke();
                 words = asked.unwrap_or_default();
-                if !words.is_empty() {
-                    let _ = tx.send(Event::SoFar(id, words.clone(), listen.all_read()));
+                let sure = if listen.cuts_a_word() { early::whole_words(&words) } else { &words };
+                if !sure.is_empty() {
+                    let _ = tx.send(Event::SoFar(id, sure.to_owned(), listen.all_read()));
                 }
                 if only_named && std::mem::take(&mut chime) {
                     platform::play_sound("Tink");

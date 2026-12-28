@@ -209,15 +209,21 @@ fn thrown_away_it_never_happened() {
 }
 
 #[test]
+fn half_a_word_is_left_out() {
+    assert_eq!(super::early::whole_words("show me the dev"), "show me the");
+    assert_eq!(super::early::whole_words(" find "), "");
+}
+
+#[test]
 fn it_begins_only_on_what_is_surely_a_request_and_enough_of_one() {
     for (said, paused, begins) in [
         ("find the budget", true, true),
         ("find the budget", false, false),
         ("find the budget for March and", true, false),
         ("find the budget for March in my mail and", true, true),
-        ("find the budget for March in my mail", false, false),
-        ("find the budget for March in my mail from Ap", false, true),
-        ("find the budget for March and Ap", false, false),
+        ("find the budget for March in", false, false),
+        ("find the budget for March in my", false, false),
+        ("find the budget for March in my mail", false, true),
         ("find the", true, false),
         ("open Chrome", true, false),
         ("next tab please", true, false),
