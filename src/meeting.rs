@@ -25,6 +25,7 @@ use crate::profiles::Profiles;
 use crate::calls::{Source, TEAMS};
 use crate::watch::{Action, Watches};
 use crate::roster::{self, Basis, Clues, Timeline, TEAMS_SURE_MS};
+use crate::ringing::Ringing;
 use crate::room::{self, ROOM};
 use crate::{mention, recover, stats, status};
 use crate::transcript::{format_line, note_markdown, safe_file_name, Line, Transcript, OTHERS};
@@ -34,7 +35,7 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     retap: Arc<Mutex<Option<Vec<u32>>>>,
     room: Arc<AtomicBool>,
-    thread: Option<JoinHandle<Result<PathBuf>>>,
+    thread: Option<JoinHandle<Result<Option<PathBuf>>>>,
 }
 
 impl Session {
@@ -77,8 +78,9 @@ impl Session {
         }
     }
 
-    /// Ends the recording, writes the note and returns its path.
-    pub fn stop(mut self) -> Result<PathBuf> {
+    /// Ends the recording, writes the note and returns its path: `None` for a call nobody answered,
+    /// which leaves nothing.
+    pub fn stop(mut self) -> Result<Option<PathBuf>> {
         self.stop.store(true, Ordering::Relaxed);
         self.thread.take().expect("joined once").join().map_err(|_| anyhow::anyhow!("meeting thread panicked"))?
     }
@@ -160,7 +162,7 @@ fn record(
     retap: Arc<Mutex<Option<Vec<u32>>>>,
     room: Arc<AtomicBool>,
     ready: std::sync::mpsc::Sender<Result<()>>,
-) -> Result<PathBuf> {
+) -> Result<Option<PathBuf>> {
     // When the recording became one of a room, on its own clock. It stays one.
     let mut room_from_ms = room.load(Ordering::Relaxed).then_some(0u64);
     let mic = match if room_from_ms.is_some() { open_room_mic() } else { MicRecorder::start() } {
@@ -247,7 +249,7 @@ fn record(
     }
     let mut captions = Captions::new(&title, cfg.meeting.captions);
     // Who is in the call and who is muted, from the Teams window.
-    let people = PeopleWatch::start(started);
+    let people = PeopleWatch::start(started, source.may_ring);
     let mut dropped_muted = 0usize;
 
     loop {
@@ -263,7 +265,9 @@ fn record(
                 continue;
             }
             captions.level(&tracks);
-            if Instant::now() >= next_preview {
+            if room_from_ms.is_none() && people.unanswered(started) {
+                captions.partial = Some(RINGING.to_owned());
+            } else if Instant::now() >= next_preview {
                 let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: false };
                 captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, room_from_ms.is_some(), &preview_opts);
                 next_preview = Instant::now() + PREVIEW_EVERY;
@@ -290,6 +294,34 @@ fn record(
             pending_app.resize(len, 0.0);
         }
         pending_mic.resize(len, 0.0);
+
+        // Ringing: what is heard waits for the answer.
+        if !in_room && !becomes_room && people.unanswered(started) {
+            if stopping {
+                drop(tracks);
+                drop(captions);
+                people.finish();
+                drop(tracks_on_disk);
+                recover::discard(&live_path, &tmp, &base);
+                drop(live);
+                log::info!("■ nobody answered: \"{title}\" is not saved");
+                return Ok(None);
+            }
+            continue;
+        }
+        if let Some(until) = people.take_rang_until().filter(|_| !in_room && !becomes_room) {
+            // The call begins with the answer. The tracks keep their clock.
+            let rang = ms_index(until.saturating_sub(chunk_start_ms)).min(len);
+            pending_mic.drain(..rang);
+            pending_app.drain(..rang.min(pending_app.len()));
+            if let Some((app_file, mic_file)) = tracks_on_disk.as_mut() {
+                let silence = vec![0.0; rang];
+                app_file.append(&silence);
+                mic_file.append(&silence);
+            }
+            chunk_start_ms += (rang as u64) * 1000 / u64::from(WHISPER_RATE);
+        }
+        let len = pending_mic.len();
 
         if !app_heard_anything && rms(&pending_app) > 1e-5 {
             app_heard_anything = true;
@@ -538,7 +570,7 @@ fn record(
     drop(shown);
     platform::play_sound("Glass");
     log::info!("■ saved {}", note_path.display());
-    Ok(note_path)
+    Ok(Some(note_path))
 }
 
 /// The meeting shown as being recorded. Gone when dropped, so however the recording ends (even
@@ -560,6 +592,8 @@ impl Drop for Shown {
     }
 }
 
+/// Shown in the captions while a call rings.
+const RINGING: &str = "Waiting for an answer…";
 /// How often the Teams window is read for who is in the call and who is muted.
 const PEOPLE_EVERY: Duration = Duration::from_secs(3);
 /// How often to look whether you started sharing your screen (Teams is read at most every 2 s).
@@ -714,19 +748,22 @@ struct PeopleWatch {
     timeline: Arc<Mutex<Timeline>>,
     /// Teams' live captions, when they are on: who said what.
     heard: Arc<Mutex<Heard>>,
+    /// Whether the call was answered, for a call that may start by ringing.
+    ringing: Arc<Mutex<Ringing>>,
     on_call: Arc<AtomicBool>,
     done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl PeopleWatch {
-    fn start(started: Instant) -> Self {
+    fn start(started: Instant, may_ring: bool) -> Self {
         let timeline = Arc::new(Mutex::new(Timeline::default()));
         let heard = Arc::new(Mutex::new(Heard::default()));
+        let ringing = Arc::new(Mutex::new(Ringing::default()));
         let on_call = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (timeline, heard, on_call, done) = (timeline.clone(), heard.clone(), on_call.clone(), done.clone());
+            let (timeline, heard, ringing, on_call, done) = (timeline.clone(), heard.clone(), ringing.clone(), on_call.clone(), done.clone());
             std::thread::Builder::new()
                 .name("teams-people".into())
                 .spawn(move || {
@@ -736,8 +773,18 @@ impl PeopleWatch {
                         let next = Instant::now() + SHARING_EVERY;
                         // Captions never show on a shared screen.
                         overlay::set_sharing(platform::teams_sharing());
+                        if may_ring {
+                            let clock = platform::teams_clock();
+                            let mut r = ringing.lock().unwrap_or_else(|e| e.into_inner());
+                            if r.observe(started.elapsed().as_millis() as u64, clock) {
+                                log::info!("Teams' call clock runs: the call is on");
+                            }
+                        }
                         if on_call.load(Ordering::Relaxed) {
                             if let Some(shown) = platform::teams_captions() {
+                                if may_ring && !shown.is_empty() {
+                                    ringing.lock().unwrap_or_else(|e| e.into_inner()).spoke();
+                                }
                                 let mut h = heard.lock().unwrap_or_else(|e| e.into_inner());
                                 if h.is_empty() && !shown.is_empty() {
                                     log::info!("naming speakers from Teams' live captions");
@@ -769,12 +816,25 @@ impl PeopleWatch {
                 .map_err(|e| log::warn!("who is unmuted in Teams won't be read: {e}"))
                 .ok()
         };
-        Self { timeline, heard, on_call, done, thread }
+        Self { timeline, heard, ringing, on_call, done, thread }
     }
 
     /// Reads the window only while the call's own audio is being recorded.
     fn on_call(&self, on: bool) {
         self.on_call.store(on, Ordering::Relaxed);
+    }
+
+    /// Nobody has answered the call yet.
+    fn unanswered(&self, started: Instant) -> bool {
+        self.ringing().unanswered(started.elapsed().as_millis() as u64)
+    }
+
+    fn take_rang_until(&self) -> Option<u64> {
+        self.ringing().take_rang_until()
+    }
+
+    fn ringing(&self) -> std::sync::MutexGuard<'_, Ringing> {
+        self.ringing.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn heard(&self) -> std::sync::MutexGuard<'_, Heard> {
@@ -1001,7 +1061,7 @@ impl Manual {
     }
 
     /// Starts a recording, or stops the one in progress (writing its notes on another thread).
-    pub fn toggle(&self, on_saved: impl FnOnce(Result<PathBuf>) + Send + 'static) -> Result<Toggled> {
+    pub fn toggle(&self, on_saved: impl FnOnce(Result<Option<PathBuf>>) + Send + 'static) -> Result<Toggled> {
         let mut slot = self.session.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = slot.take() {
             ROOM_BY_HAND.store(false, Ordering::Relaxed);
@@ -1049,14 +1109,14 @@ impl Manual {
     }
 
     /// Stops a recording in progress and waits for its notes (when whisp quits).
-    pub fn finish(&self) -> Option<Result<PathBuf>> {
+    pub fn finish(&self) -> Option<Result<Option<PathBuf>>> {
         let s = self.session.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         ROOM_BY_HAND.store(false, Ordering::Relaxed);
         Some(s.stop())
     }
 }
 
-type OnSaved = Box<dyn FnOnce(Result<PathBuf>) + Send>;
+type OnSaved = Box<dyn FnOnce(Result<Option<PathBuf>>) + Send>;
 
 /// True while the call watcher is recording a call it started.
 static WATCHED: AtomicBool = AtomicBool::new(false);
@@ -1128,7 +1188,7 @@ pub fn watch_calls(cfg: Arc<Config>, stt: Arc<Transcriber>, llm: Arc<dyn Provide
         match watch.step(&state, recording.as_deref(), window, Instant::now()) {
             Action::Start(call) => {
                 let title = format!("{} call {}", call.app, chrono::Local::now().format("%H:%M"));
-                let source = Source { objects: call.objects.clone(), teams: call.is_teams() };
+                let source = Source { objects: call.objects.clone(), teams: call.is_teams(), may_ring: call.is_teams() };
                 match Session::start(crate::config::live_or(&cfg), stt.clone(), llm.clone(), title, source, false) {
                     Ok(s) => {
                         session = Some((s, call.app, call.objects));

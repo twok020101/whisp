@@ -33,6 +33,7 @@ mod platform;
 mod prices;
 mod profiles;
 mod recover;
+mod ringing;
 mod room;
 mod roster;
 mod samples;

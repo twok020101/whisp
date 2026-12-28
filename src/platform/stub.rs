@@ -101,6 +101,10 @@ pub fn teams_call_window() -> Option<bool> {
     None
 }
 
+pub fn teams_clock() -> Option<crate::ringing::Clock> {
+    None
+}
+
 pub fn teams_tiles() -> Option<Vec<String>> {
     None
 }

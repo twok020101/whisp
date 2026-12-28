@@ -9,10 +9,13 @@ use std::time::{Duration, Instant};
 use accessibility_sys::{AXUIElementCreateApplication, AXUIElementSetMessagingTimeout};
 
 use super::probe::{as_text, children, copy_attr, elements, enable_tree, teams_pids, Element};
+use crate::ringing::{self, Clock};
 
 /// Controls only a meeting window has, by their ids in new Teams: Leave, the microphone
 /// button and the call clock (also in the small window Teams shows when you look elsewhere).
-const CALL_IDS: &[&str] = &["hangup-button", "microphone-button", "call-duration-custom"];
+const CALL_IDS: &[&str] = &["hangup-button", "microphone-button", CLOCK_ID];
+/// The call clock. Its own title keeps the time you joined; the text inside it runs.
+const CLOCK_ID: &str = "call-duration-custom";
 /// While you share your screen, Teams offers to stop it: its Share button changes and a small
 /// sharing bar appears. Matched at the start of a button's title or description, any case.
 const SHARING_MARKS: &[&str] = &["stop sharing", "stop presenting"];
@@ -36,6 +39,8 @@ static LAST: Mutex<Option<(Instant, View)>> = Mutex::new(None);
 struct View {
     /// A window shows a meeting; `None` when that could not be told.
     in_call: Option<bool>,
+    /// The call's clock; `None` when that could not be told.
+    clock: Option<Clock>,
     /// The meeting's participant tiles, when the meeting window was read to the end.
     tiles: Option<Vec<String>>,
     /// You are sharing your screen in Teams.
@@ -75,6 +80,12 @@ pub fn teams_call_window() -> Option<bool> {
     view().in_call
 }
 
+/// The call's clock, which runs once someone has answered. `None` when no meeting window could be
+/// read to the end, or the clock's text is not a time.
+pub fn teams_clock() -> Option<Clock> {
+    view().clock
+}
+
 /// Whether you are sharing your screen in Teams (false when that can't be read).
 pub fn teams_sharing() -> bool {
     view().sharing
@@ -92,6 +103,8 @@ pub fn teams_tiles() -> Option<Vec<String>> {
 
 struct Scan {
     call: bool,
+    /// The clock's texts, when it was seen.
+    clock: Option<Vec<String>>,
     sharing: bool,
     captions: Option<Vec<(String, String)>>,
     tiles: Vec<String>,
@@ -100,7 +113,7 @@ struct Scan {
 
 fn scan(window: Element) -> Scan {
     let started = Instant::now();
-    let mut out = Scan { call: false, sharing: false, captions: None, tiles: Vec::new(), complete: false };
+    let mut out = Scan { call: false, clock: None, sharing: false, captions: None, tiles: Vec::new(), complete: false };
     let mut stack = vec![(window, 0usize)];
     let mut nodes = 0;
     while let Some((el, depth)) = stack.pop() {
@@ -111,6 +124,10 @@ fn scan(window: Element) -> Scan {
         let id = copy_attr(el.0, "AXDOMIdentifier").as_ref().and_then(as_text);
         if !out.call {
             out.call = id.as_deref().is_some_and(|id| CALL_IDS.contains(&id));
+        }
+        if id.as_deref() == Some(CLOCK_ID) {
+            out.clock = Some(texts_in(el));
+            continue;
         }
         let title = copy_attr(el.0, "AXTitle").as_ref().and_then(as_text);
         if !out.sharing {
@@ -137,6 +154,29 @@ fn scan(window: Element) -> Scan {
         }
     }
     out.complete = true;
+    out
+}
+
+impl Scan {
+    fn clock(&self) -> Option<Clock> {
+        match &self.clock {
+            Some(texts) => ringing::read_clock(texts),
+            None => self.complete.then_some(Clock::NotYet),
+        }
+    }
+}
+
+/// The texts inside a small element.
+fn texts_in(el: Element) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![el];
+    for _ in 0..30 {
+        let Some(el) = stack.pop() else { break };
+        if role(&el).as_deref() == Some("AXStaticText") {
+            out.extend(copy_attr(el.0, "AXValue").as_ref().and_then(as_text));
+        }
+        stack.extend(children(el.0));
+    }
     out
 }
 
@@ -182,6 +222,7 @@ fn read() -> View {
     let mut all_complete = true;
     let mut call = false;
     let mut call_complete = true;
+    let mut clocks = Vec::new();
     let mut tiles = Vec::new();
     let mut sharing = false;
     let mut captions = None;
@@ -201,6 +242,7 @@ fn read() -> View {
             if s.call {
                 call = true;
                 call_complete &= s.complete;
+                clocks.push(s.clock());
                 tiles.extend(s.tiles);
             }
         }
@@ -212,5 +254,5 @@ fn read() -> View {
     } else {
         None
     };
-    View { in_call, tiles: (call && call_complete).then_some(tiles), sharing, captions }
+    View { in_call, clock: ringing::over_windows(&clocks), tiles: (call && call_complete).then_some(tiles), sharing, captions }
 }

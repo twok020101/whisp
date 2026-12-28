@@ -85,7 +85,8 @@ enum Msg {
     Models(Result<Vec<ModelInfo>, String>),
     Tested(String, Result<(String, u32), String>),
     Regenerated(PathBuf, Result<(), String>),
-    MeetingSaved(Result<PathBuf, String>),
+    /// A recording ended (no note: a call nobody answered).
+    MeetingSaved(Result<Option<PathBuf>, String>),
     /// The shortcut pressed while recording one (None: cancelled with Escape).
     Captured(Action, Option<Shortcut>),
     /// What Whisper heard when you said your name.
@@ -459,7 +460,8 @@ impl App {
             }
             Msg::MeetingSaved(r) => {
                 match r {
-                    Ok(p) => self.notify_tone(format!("Saved: {}", note_title(&p)), Tone::Good),
+                    Ok(Some(p)) => self.notify_tone(format!("Saved: {}", note_title(&p)), Tone::Good),
+                    Ok(None) => self.notify_tone("Nobody answered, so nothing was saved", Tone::Info),
                     Err(e) => self.notify_tone(format!("Meeting not saved: {e}"), Tone::Bad),
                 }
                 self.reload_notes();
