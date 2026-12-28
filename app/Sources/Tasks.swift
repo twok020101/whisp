@@ -49,6 +49,13 @@ struct MeetingTask: Codable, Identifiable, Hashable {
         return f.string(from: d)
     }
 
+    /// Long past, or without a day and from weeks ago: kept out of the way.
+    var old: Bool {
+        if let left = daysLeft { return left < -7 }
+        guard let met = Self.day.date(from: String(meetingDate.prefix(10))) else { return false }
+        return Date().timeIntervalSince(met) > 15 * 86400
+    }
+
     enum Group: String, CaseIterable { case overdue = "Overdue", today = "Today", week = "Next 7 days", later = "Later", none = "No exact date" }
     var group: Group {
         guard let left = daysLeft else { return .none }
@@ -65,6 +72,7 @@ struct TasksView: View {
     /// A day picked in the strip.
     @State private var day: String?
     @State private var showDone = false
+    @State private var showOld = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -74,16 +82,23 @@ struct TasksView: View {
                 Seg(options: [(false, "Everyone"), (true, "Mine")], selection: $mineOnly)
                 Seg(options: [(false, "By date"), (true, "By meeting")], selection: $byMeeting)
             }
+            if let e = m.lastError {
+                Text(e).font(Night.font(11)).foregroundStyle(Night.live).onTapGesture { m.lastError = nil }
+            }
             WeekStrip(tasks: open, day: $day)
             if shown.isEmpty {
                 CardBox {
-                    Text(m.tasks.isEmpty
+                    Text(all.isEmpty
                          ? "Nothing yet. When someone takes a task or names a deadline in a meeting, it shows up here once the call ends."
                          : "Nothing due here.")
                         .font(Night.font(12)).foregroundStyle(Night.innerMeta)
                 }
             }
             if byMeeting { meetings } else { dates }
+            if !old.isEmpty {
+                Button(showOld ? "Hide older" : "Show \(old.count) older") { showOld.toggle() }.buttonStyle(GhostButton())
+                if showOld { TaskList(tasks: old) }
+            }
             if !finished.isEmpty {
                 Button(showDone ? "Hide done" : "Show \(finished.count) done") { showDone.toggle() }.buttonStyle(GhostButton())
                 if showDone { TaskList(tasks: finished) }
@@ -93,7 +108,8 @@ struct TasksView: View {
     }
 
     private var all: [MeetingTask] { m.tasks.filter { !mineOnly || $0.mine } }
-    private var open: [MeetingTask] { all.filter { !$0.done } }
+    private var open: [MeetingTask] { all.filter { !$0.done && !$0.old } }
+    private var old: [MeetingTask] { day == nil ? all.filter { !$0.done && $0.old } : [] }
     private var finished: [MeetingTask] { day == nil ? all.filter(\.done) : [] }
     private var shown: [MeetingTask] {
         open.filter { day == nil || $0.due == day }.sorted { ($0.due ?? "9", $0.meetingDate) < ($1.due ?? "9", $1.meetingDate) }
@@ -126,7 +142,7 @@ struct TasksView: View {
                     Text(rows[0].meetingTitle).font(Night.font(13)).foregroundStyle(Night.innerTitle).lineLimit(1)
                     Text(shortDate(rows[0].meetingDate)).font(Night.font(11)).foregroundStyle(Night.innerMeta)
                     Spacer()
-                    Button("Open meeting") { m.selectedMeeting = id; m.screen = .meetings }
+                    Button("Open meeting") { m.openMeeting(id) }
                         .buttonStyle(.plain).font(Night.font(11)).foregroundStyle(Night.innerMeta)
                 }.padding(.bottom, 10)
                 TaskList(tasks: rows, showMeeting: false)
@@ -208,6 +224,7 @@ struct TaskRow: View {
     var task: MeetingTask
     var showMeeting = true
     @State private var hover = false
+    @State private var changing = false
 
     private var expanded: Bool { m.openTask == task.id }
 
@@ -247,30 +264,104 @@ struct TaskRow: View {
             .compactMap { $0 }.joined(separator: " · ")
     }
 
+    private var unsure: String {
+        guard let who = task.owner else { return "Nobody took this. Give it to" }
+        return task.people.contains(who) ? "whisp isn't sure this is \(who). Pick" : "whisp doesn't know who \(who) is. Pick"
+    }
+
     private var evidence: some View {
         VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 7) {
-                ForEach(Array(task.said.enumerated()), id: \.offset) { _, l in TranscriptLine(line: l) }
+            if !task.said.isEmpty {
+                VStack(alignment: .leading, spacing: 7) {
+                    ForEach(Array(task.said.enumerated()), id: \.offset) { _, l in TranscriptLine(line: l) }
+                }
+                .padding(.horizontal, 12).padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Night.innerCard))
             }
-            .padding(.horizontal, 12).padding(.vertical, 10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8).fill(Night.innerCard))
-            if !task.ownerSure {
+            if changing {
+                TaskEditor(task: task) { changing = false }
+            } else if !task.ownerSure, !task.people.isEmpty {
                 HStack(spacing: 6) {
-                    Text(task.owner == nil ? "Nobody took this. Give it to" : "whisp doesn't know who \(task.owner!) is. Pick")
+                    Text(unsure)
                         .font(Night.font(11)).foregroundStyle(Night.innerMeta)
                     ForEach(task.people.prefix(4), id: \.self) { p in
-                        Button(p == "Me" ? "You" : p) { m.setTask(task, owner: p) }.buttonStyle(GhostButton())
+                        Button(p == m.myName ? "You" : p) { m.setTask(task, owner: p) }.buttonStyle(GhostButton())
                     }
                 }
             }
             HStack(spacing: 6) {
-                Button("Open meeting\(task.at.map { " at \($0)" } ?? "")") { m.selectedMeeting = task.meeting; m.screen = .meetings }.buttonStyle(GhostButton())
-                Button("Change") {}.buttonStyle(GhostButton()).help("Change the task, its owner or its date")
+                Button("Open meeting\(task.at.map { " at \($0)" } ?? "")") { m.openMeeting(task.meeting, at: task.at) }.buttonStyle(GhostButton())
+                Button("Change") { changing.toggle() }.buttonStyle(GhostButton()).help("Change the task, its owner or its date")
                 Spacer()
                 Button("Not a task") { m.dropTask(task) }.buttonStyle(.plain).font(Night.font(11)).foregroundStyle(Night.innerMeta)
             }
         }
+    }
+}
+
+/// A task's words, owner and day, to put right by hand.
+struct TaskEditor: View {
+    @EnvironmentObject var m: AppModel
+    var task: MeetingTask
+    var close: () -> Void
+    @State private var text: String
+    @State private var owner: String
+    @State private var dated: Bool
+    @State private var date: Date
+
+    init(task: MeetingTask, close: @escaping () -> Void) {
+        self.task = task
+        self.close = close
+        _text = State(initialValue: task.text)
+        _owner = State(initialValue: task.owner ?? "")
+        _dated = State(initialValue: task.due != nil)
+        _date = State(initialValue: task.due.flatMap { MeetingTask.day.date(from: $0) } ?? Date())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            field("Task", $text)
+            HStack(spacing: 8) {
+                field("Owner (empty: nobody)", $owner).frame(width: 200)
+                ForEach(task.people.filter { $0 != owner }.prefix(3), id: \.self) { p in
+                    Button(p == m.myName ? "You" : p) { owner = p }.buttonStyle(GhostButton())
+                }
+            }
+            HStack(spacing: 8) {
+                Toggle("Due", isOn: $dated).toggleStyle(.checkbox).font(Night.font(11)).foregroundStyle(Night.innerTitle)
+                if dated { DatePicker("", selection: $date, displayedComponents: .date).labelsHidden() }
+                Spacer()
+                Button("Cancel", action: close).buttonStyle(GhostButton())
+                Button("Save", action: save).buttonStyle(PrimaryButton()).disabled(words.isEmpty)
+            }
+        }
+        // A click between the fields is not one on the row.
+        .contentShape(Rectangle()).onTapGesture {}
+    }
+
+    private var words: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func field(_ name: String, _ value: Binding<String>) -> some View {
+        TextField(name, text: value)
+            .textFieldStyle(.plain).font(Night.font(12)).foregroundStyle(Night.head)
+            .padding(.horizontal, 10).padding(.vertical, 7)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Night.innerCard))
+            .onSubmit(save)
+    }
+
+    /// Only what was changed, so a deadline's own words stay when just the owner is new.
+    private func save() {
+        guard !words.isEmpty else { return }
+        var change: [String: Any] = [:]
+        if words != task.text { change["text"] = words }
+        let who = owner.trimmingCharacters(in: .whitespaces)
+        if who != task.owner ?? "" { change["owner"] = who }
+        let day = dated ? MeetingTask.day.string(from: date) : ""
+        // Without a day the deadline's words stay, unless the day was taken away here.
+        if day != task.due ?? "" { change["due"] = day }
+        if !change.isEmpty { m.setTask(task, change) }
+        close()
     }
 }
 

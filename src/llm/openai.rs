@@ -18,7 +18,7 @@ use reqwest::Url;
 use serde_json::{json, Value};
 use tokio::runtime::Runtime;
 
-use super::{accept_cleanup, cleanup_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
+use super::{accept_cleanup, cleanup_request, notes_request, ModelInfo, Provider, Role, CATCH_UP_SYSTEM, CLEANUP_SYSTEM, NOTES_SYSTEM};
 use crate::agent::shell;
 use crate::config::Llm as LlmConfig;
 use crate::stats;
@@ -470,10 +470,8 @@ impl Provider for OpenAi {
         accept_cleanup(text, &out)
     }
 
-    fn notes_with(&self, model: &str, transcript: &str, title: &str, my_name: &str) -> Result<String> {
-        let user = format!(
-            "Meeting: {title}\nThe person taking these notes is \"{my_name}\" (lines labelled {my_name}).\n\n<transcript>\n{transcript}\n</transcript>"
-        );
+    fn notes_with(&self, model: &str, transcript: &str, title: &str, date: &str, my_name: &str) -> Result<String> {
+        let user = notes_request(transcript, title, date, my_name);
         // Room for a model that thinks first, and time for one running on this Mac.
         let timeout = Duration::from_secs(if self.inner.local() { 600 } else { 240 });
         self.inner.ask("notes", model, NOTES_SYSTEM, &user, 8192, timeout).context("writing meeting notes")

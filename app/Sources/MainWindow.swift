@@ -16,12 +16,19 @@ struct MainWindow: View {
                 HStack(spacing: 0) {
                     Sidebar()
                     Rectangle().fill(Night.rule).frame(width: 1)
-                    ScrollView {
-                        screen
-                            .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 26)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                    ScrollViewReader { page in
+                        ScrollView {
+                            screen
+                                .padding(.horizontal, 44).padding(.top, 28).padding(.bottom, 26)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .scrollIndicators(.never)
+                        .onChange(of: m.rowInView) { _, row in
+                            guard let row else { return }
+                            page.scrollTo(row, anchor: .center)
+                            m.rowInView = nil
+                        }
                     }
-                    .scrollIndicators(.never)
                 }
             }
         }
@@ -119,7 +126,7 @@ struct NavItem: View {
     var action: () -> Void
     @EnvironmentObject var m: AppModel
     @State private var hover = false
-    private var pressing: Int { m.tasks.filter { $0.mine && !$0.done && ($0.daysLeft ?? 1) <= 0 }.count }
+    private var pressing: Int { m.tasks.filter { $0.mine && !$0.done && !$0.old && ($0.daysLeft ?? 1) <= 0 }.count }
     var body: some View {
         Button(action: action) {
             HStack(spacing: 10) {
@@ -252,7 +259,7 @@ struct HomeView: View {
 
     /// The three nearest deadlines, overdue ones first.
     private var dueSoon: [MeetingTask] {
-        Array(m.tasks.filter { !$0.done && ($0.daysLeft ?? 99) < 7 }
+        Array(m.tasks.filter { !$0.done && !$0.old && ($0.daysLeft ?? 99) < 7 }
             .sorted { ($0.due ?? "", $0.mine ? 0 : 1) < ($1.due ?? "", $1.mine ? 0 : 1) }.prefix(3))
     }
 

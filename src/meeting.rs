@@ -503,7 +503,7 @@ fn record(
         None
     } else {
         log::info!("writing notes…");
-        match llm.notes(&rendered, from_teams.as_deref().unwrap_or(&title), &cfg.meeting.my_name) {
+        match llm.notes(&rendered, from_teams.as_deref().unwrap_or(&title), &started_wall.format("%Y-%m-%d %H:%M").to_string(), &cfg.meeting.my_name) {
             Ok(n) => {
                 from_model = n.title;
                 Some(n.text)

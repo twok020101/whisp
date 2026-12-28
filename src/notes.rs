@@ -149,7 +149,7 @@ pub fn split_stem(id: &str) -> (Option<String>, Option<&str>) {
 }
 
 /// The byline `_2026-12-17 10:30 · 42 min · recorded by whisp_`.
-fn byline(md: &str) -> Option<(String, Option<u64>)> {
+pub fn byline(md: &str) -> Option<(String, Option<u64>)> {
     let line = md.lines().take(5).find(|l| l.starts_with('_') && l.contains(" · "))?;
     let inner = line.trim().trim_matches('_');
     let mut parts = inner.split(" · ");

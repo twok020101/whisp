@@ -180,6 +180,10 @@ final class AppModel: ObservableObject {
     @Published var config: [String: Any] = [:]
     @Published var screen: Screen = .home
     @Published var selectedMeeting: String?
+    /// The time ("12:40") of the line to show when that meeting opens.
+    @Published var selectedLine: String?
+    /// The transcript row the window should bring into view.
+    @Published var rowInView: String?
     @Published var needsRestart = false
     @Published var lastError: String?
 
@@ -306,12 +310,22 @@ final class AppModel: ObservableObject {
     }
     func setTask(_ t: MeetingTask, done: Bool) { changeTask(t, ["done": done]) }
     func setTask(_ t: MeetingTask, owner: String) { changeTask(t, ["owner": owner]) }
+    func setTask(_ t: MeetingTask, _ change: [String: Any]) { changeTask(t, change) }
     func dropTask(_ t: MeetingTask) { changeTask(t, ["drop": true]) }
     private func changeTask(_ t: MeetingTask, _ change: [String: Any]) {
         engine.request("task_set", change.merging(["task": t.id]) { a, _ in a }) { r in
             self.report(r)
+            // Its id comes from its words, so an open task stays open under its new one.
+            if case .success(let v) = r, self.openTask == t.id { self.openTask = (v as? [String: Any])?["id"] as? String }
             self.refreshTasks()
         }
+    }
+    var myName: String { setting("meeting", "my_name") as? String ?? "Me" }
+    /// Shows a meeting, at the line said at `at` when there is one.
+    func openMeeting(_ id: String, at: String? = nil) {
+        selectedMeeting = id
+        selectedLine = at
+        screen = .meetings
     }
     func refreshPermissions() {
         engine.call("permissions", as: [Permission].self) {

@@ -44,6 +44,7 @@ mod snapshot;
 mod stats;
 mod status;
 mod stt;
+mod tasks;
 mod theme;
 mod title;
 mod transcript;
@@ -808,7 +809,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
         // A recording cut off last time (a crash, an update) still gets its note.
         let (cfg, llm) = (cfg.clone(), llm.clone());
         std::thread::Builder::new().name("whisp-recover".into()).spawn(move || {
-            recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title| llm.notes(transcript, title, &cfg.meeting.my_name), serve::meetings_changed);
+            recover::finish_interrupted(&cfg.meeting.notes_dir, &recover::audio_dir(), |transcript, title, date| llm.notes(transcript, title, date, &cfg.meeting.my_name), serve::meetings_changed);
         })?;
     }
     let switch = agent.clone();
@@ -1062,7 +1063,7 @@ fn transcribe_file(cfg: &Config, file: &std::path::Path, language: &str, notes: 
     print!("{rendered}");
     if notes {
         let title = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        println!("\n{}", llm.notes(&rendered, &title, &cfg.meeting.my_name)?.text);
+        println!("\n{}", llm.notes(&rendered, &title, "", &cfg.meeting.my_name)?.text);
     }
     Ok(())
 }

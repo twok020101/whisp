@@ -1006,7 +1006,8 @@ impl App {
             let r = (|| -> Result<PathBuf, String> {
                 let md = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
                 let (title, text) = transcript::parse_note(&md).ok_or("not a whisp note (no transcript)")?;
-                let notes = llm.notes(&text, &title, &me).map_err(|e| short_error(&format!("{e:#}")))?;
+                let date = crate::notes::byline(&md).map(|(date, _)| date).unwrap_or_default();
+                let notes = llm.notes(&text, &title, &date, &me).map_err(|e| short_error(&format!("{e:#}")))?;
                 let updated = transcript::replace_notes(&md, &notes.text).ok_or("could not find the notes section")?;
                 std::fs::write(&path, updated).map_err(|e| e.to_string())?;
                 // A note from before meetings got titles ("Teams call 15:00") gets one now.

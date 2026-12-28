@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Config};
 use crate::platform::KeyEvent;
-use crate::{agent, meeting, notes, overlay, permissions, stats, status};
+use crate::{agent, meeting, notes, overlay, permissions, stats, status, tasks};
 
 pub fn socket_path() -> PathBuf {
     config::data_dir().join("engine.sock")
@@ -484,6 +484,23 @@ fn handle(req: &Value, client: &Arc<Client>, start: &Arc<dyn Fn() -> Result<Engi
             let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
             let c = notes::read(&m)?;
             json!({"meeting": m, "notes": c.notes, "transcript": c.transcript, "path": m.path})
+        }
+        "tasks" => {
+            let c = cfg();
+            serde_json::to_value(tasks::list(&c.meeting.notes_dir, 200, &c.meeting.my_name))?
+        }
+        "task_set" => {
+            let text = |key: &str| req.get(key).and_then(Value::as_str).map(str::to_owned);
+            let change = tasks::Change {
+                done: req.get("done").and_then(Value::as_bool),
+                text: text("text"),
+                owner: text("owner"),
+                due: text("due"),
+                drop: req.get("drop").and_then(Value::as_bool).unwrap_or(false),
+            };
+            let id = tasks::change(&cfg().meeting.notes_dir, str_arg(req, "task")?, &change)?;
+            meetings_changed();
+            json!({ "id": id })
         }
         "meeting_rename" => {
             let m = notes::find(&cfg().meeting.notes_dir, str_arg(req, "meeting")?)?;
