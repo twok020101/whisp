@@ -70,6 +70,39 @@ jobs:
           args=(tests/end-to-end.sh target/release/whisp "$PWD/speech.wav" "ask not what your country can do for you" "$PWD/models")
           if [ "$RUNNER_OS" = Linux ]; then tests/linux-desktop.sh "${args[@]}"; else "${args[@]}"; fi
 
+  compilers:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+          prefix-key: compilers-1
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: cargo build --release --locked && cp target/release/whisp.exe msvc.exe
+      - uses: actions/cache@v5
+        with:
+          path: models
+          key: models-1
+      - name: With clang
+        run: |
+          clang-cl --version; ninja --version
+          CC=clang-cl CXX=clang-cl CMAKE_GENERATOR=Ninja cargo build --release --locked --target-dir target-clang && cp target-clang/release/whisp.exe clang.exe
+      - name: Which is faster
+        if: always()
+        run: |
+          curl -fsSL -o speech.wav https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
+          powershell -Command "(Get-CimInstance Win32_Processor).Name"
+          mkdir -p models
+          printf '[models]\ndir = "%s"\n[llm]\nprovider = "none"\n' "$(cygpath -m "$PWD/models")" > c.toml
+          ./msvc.exe --config c.toml models pull
+          for i in 1 2 3; do for x in msvc clang; do
+            echo "== $x"; time RUST_LOG=debug ./$x.exe --config c.toml transcribe speech.wav 2>&1 | grep -v "whisper_\|ggml_" | tail -6
+          done; done
+
   windows:
     runs-on: windows-latest
     defaults:
@@ -81,9 +114,9 @@ jobs:
       # AVX2, which src/stt.rs checks before it loads a model.
       GGML_NATIVE: "OFF"
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           prefix-key: release-1
@@ -97,11 +130,13 @@ jobs:
           "$SYSTEMROOT/System32/tar.exe" -a -cf "dist/whisp-$v-windows-x64.zip" -C target/release whisp.exe
       - name: Installs through npm and starts
         run: npm/try-install.sh dist/npm-win32-x64
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: whisp-windows
           path: dist/
 
+  # The tests run in `linux`. This is the build people download, made on Ubuntu 22.04 so that it
+  # starts there and on anything newer.
   linux-build:
     runs-on: ubuntu-latest
     container: ubuntu:22.04
@@ -113,15 +148,21 @@ jobs:
       GGML_NATIVE: "OFF"   # as in `windows`
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends build-essential ca-certificates clang cmake curl git libasound2-dev libclang-dev pkg-config xz-utils
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust
+        # The runner has rustup, this container doesn't.
+        run: |
+          curl -fsSO --retry 3 https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init
+          echo "dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init" | sha256sum -c -
+          chmod +x rustup-init && ./rustup-init -y --profile minimal --default-toolchain stable && rm rustup-init
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           cache-on-failure: true
           prefix-key: release-1
       - run: .github/vulkan-sdk.sh
       - run: cargo build --release --locked --features vulkan
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
       - name: Package
@@ -131,7 +172,7 @@ jobs:
           tar -czf "dist/whisp-$v-linux-x64.tar.gz" -C target/release whisp
       - name: Installs through npm and starts
         run: npm/try-install.sh dist/npm-linux-x64
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: whisp-linux
           path: dist/

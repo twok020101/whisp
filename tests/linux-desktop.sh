@@ -11,7 +11,7 @@ work=$(mktemp -d)
 sound= screen= windows=
 trap 'kill $windows $sound $screen 2>/dev/null || true; rm -rf "$work"' EXIT
 mkdir "$work/home"
-export HOME="$work/home" XDG_RUNTIME_DIR="$work" XDG_SESSION_TYPE=x11 LC_ALL=C.UTF-8
+export HOME="$work/home" XDG_CONFIG_HOME="$work/settings" XDG_RUNTIME_DIR="$work" XDG_SESSION_TYPE=x11 LC_ALL=C.UTF-8
 unset WAYLAND_DISPLAY PULSE_SERVER DBUS_SESSION_BUS_ADDRESS XAUTHORITY 2>/dev/null || true
 
 Xvfb -displayfd 3 -nolisten tcp 3>"$work/display" >"$work/xvfb.log" 2>&1 &

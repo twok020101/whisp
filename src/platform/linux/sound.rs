@@ -6,6 +6,7 @@ use std::ffi::{CStr, CString};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
@@ -39,7 +40,7 @@ impl Server {
         let sock = UnixStream::connect(&path).with_context(|| format!("connecting to the sound server at {}", path.display()))?;
         sock.set_read_timeout(Some(PATIENCE))?;
         let mut server = Server { sock: BufReader::new(sock), version: protocol::MAX_VERSION, asked: 0 };
-        let cookie = pulseaudio::cookie_path_from_env().and_then(|p| std::fs::read(p).ok()).unwrap_or_default();
+        let cookie = cookie(|name| std::env::var_os(name).map(PathBuf::from));
         let auth: protocol::AuthReply =
             server.ask(&Command::Auth(protocol::AuthParams { version: protocol::MAX_VERSION, supports_shm: false, supports_memfd: false, cookie }))?;
         server.version = protocol::MAX_VERSION.min(auth.version);
@@ -56,6 +57,16 @@ impl Server {
         let (_, answer) = protocol::read_reply_message(&mut self.sock, self.version)?;
         Ok(answer)
     }
+}
+
+/// The key PulseAudio keeps for a user's own programs, looked for where its library does. It knows
+/// the user without one, but hangs up on a key of any other length: then one of zeros goes there.
+fn cookie(env: impl Fn(&str) -> Option<PathBuf>) -> Vec<u8> {
+    const LENGTH: usize = 256;
+    let home = env("HOME");
+    let settings = env("XDG_CONFIG_HOME").or_else(|| Some(home.as_ref()?.join(".config")));
+    let places = [env("PULSE_COOKIE"), settings.map(|s| s.join("pulse/cookie")), home.map(|h| h.join(".pulse-cookie"))];
+    places.into_iter().flatten().filter_map(|p| std::fs::read(p).ok()).find(|c| c.len() == LENGTH).unwrap_or_else(|| vec![0; LENGTH])
 }
 
 /// The conversation kept open between questions; a new one after the server restarted.
@@ -280,5 +291,28 @@ mod tests {
         assert_eq!(output_of_call(&[music, on("us.zoom.xos", 2)], &[on("us.zoom.xos", 9)], Some(1)), Some(2));
         assert_eq!(output_of_call(&[on("spotify", 3)], &[], Some(1)), Some(1), "nobody is on a call: what you hear");
         assert_eq!(output_of_call(&[], &[on("us.zoom.xos", 9)], None), None);
+    }
+    #[test]
+    fn the_sound_servers_key_is_found_where_its_library_keeps_it() {
+        let dir = std::env::temp_dir().join(format!("whisp-cookie-{}", std::process::id()));
+        let put = |file: &str, key: &[u8]| {
+            let file = dir.join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, key).unwrap();
+        };
+        let moved = |name: &str| match name {
+            "HOME" => Some(dir.clone()),
+            "XDG_CONFIG_HOME" => Some(dir.join("settings")),
+            _ => None,
+        };
+        let usual = |name: &str| moved(name).filter(|_| name == "HOME");
+        assert_eq!(cookie(moved), vec![0; 256], "none: still as long as one");
+        put(".config/pulse/cookie", &[1; 256]);
+        assert_eq!(cookie(usual), vec![1; 256]);
+        put("settings/pulse/cookie", &[2; 256]);
+        assert_eq!(cookie(moved), vec![2; 256]);
+        put("settings/pulse/cookie", b"cut short");
+        assert_eq!(cookie(moved), vec![0; 256]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
