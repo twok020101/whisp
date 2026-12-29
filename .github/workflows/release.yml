@@ -340,6 +340,7 @@ jobs:
           owners() { npm view "$1" maintainers --json; }
           ours="$(owners whisp-cli)"
           [ -n "$ours" ]
+          shown() { [ "$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/$1")" = 200 ]; }
           args=(); systems=(); sent=()
           for platform in darwin-arm64 darwin-x64 linux-x64 win32-x64; do
             dir="dist/npm-$platform"
@@ -362,15 +363,16 @@ jobs:
             sent+=("$package")
             [[ " ${systems[*]} " == *" \"$system\" "* ]] || systems+=("\"$system\"")
           done
-          # npm shows a new version only once it has checked it, which took more than five minutes for
-          # 2.11.0. With whisp-cli out before that, an update brings whisp without its program.
+          # npm hands a new version out only once it has checked it: with 2.11.0 that took more than
+          # five minutes. With whisp-cli out before the others, an update brings whisp without its
+          # program. (npm's servers can go on answering 404 for five minutes after it is there.)
           for package in "${sent[@]}"; do
             for _ in {1..180}; do
-              code="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/$package/$v")"
-              [ "$code" != 200 ] || break
+              ! shown "$package/$v" || ! shown "$package/-/${package##*/}-$v.tgz" || continue 2
               sleep 20
             done
-            [ "$code" = 200 ] || { echo "::error::npm doesn't show $package@$v after an hour. Run this job again once it does: whisp-cli is not out yet"; exit 1; }
+            echo "::error::npm doesn't show $package@$v after an hour. Run this job again once it does: whisp-cli is not out yet"
+            exit 1
           done
           cd npm/whisp-cli
           cp ../../README.md ../../LICENSE .
