@@ -4,7 +4,8 @@
 const { spawn } = require("child_process");
 const fs = require("fs");
 
-const pkg = `whisp-cli-${process.platform}-${process.arch}`;
+// The names are made in npm/make-platform-package.sh.
+const pkg = `${process.platform === "win32" ? "@twok211/" : ""}whisp-cli-${process.platform}-${process.arch}`;
 let bin;
 try {
   bin = require.resolve(`${pkg}/bin/whisp${process.platform === "win32" ? ".exe" : ""}`);
