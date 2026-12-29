@@ -1,5 +1,7 @@
 //! Who signed a program. whisp's releases are all signed with one certificate, so the engine can tell
 //! whisp's own programs from others (`peer.rs`), and an update from something else in its place.
+//! The archives of a release are signed with the same key, for the systems whose programs carry no
+//! signature inside.
 
 use std::path::Path;
 
@@ -56,6 +58,18 @@ pub fn check(new: &Path, old: &Path) -> Result<()> {
     let Some(before) = of_file(old).or_else(|| ours().cloned()) else { return Ok(()) };
     if of_file(new) != Some(before) {
         bail!("the new {} is not signed by whoever made the one you have, so it was not installed", new.file_name().unwrap_or_default().to_string_lossy());
+    }
+    Ok(())
+}
+
+/// The public half of the key in that certificate.
+const KEY: &[u8] = include_bytes!("signer/public-key.der");
+
+/// Refuses an archive of a release that whisp's release job (release.yml) didn't sign.
+pub fn check_archive(archive: &[u8], signature: &[u8]) -> Result<()> {
+    use ring::signature::{UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    if UnparsedPublicKey::new(&RSA_PKCS1_2048_8192_SHA256, KEY).verify(archive, signature).is_err() {
+        bail!("the new whisp is not signed by whoever makes whisp, so it was not installed");
     }
     Ok(())
 }
@@ -151,6 +165,21 @@ mod tests {
         let me = std::env::current_exe().unwrap();
         assert!(check(&me, &me).is_ok());
         assert!(check(&me, Path::new("/nowhere/whisp")).is_ok(), "installed for the first time");
+    }
+
+    /// The two files are from the signature inside the Mac program of whisp 2.11.0, so this is the
+    /// key releases are signed with.
+    #[test]
+    fn an_archive_needs_the_signature_of_a_release() {
+        let (signed, signature) = (include_bytes!("signer/test-signed"), include_bytes!("signer/test-signed.sig"));
+        assert!(check_archive(signed, signature).is_ok());
+        let mut changed = signed.to_vec();
+        changed[99] ^= 1;
+        assert!(check_archive(&changed, signature).is_err());
+        let mut other = signature.to_vec();
+        other[99] ^= 1;
+        assert!(check_archive(signed, &other).is_err());
+        assert!(check_archive(signed, b"").is_err() && check_archive(signed, b"Not Found").is_err());
     }
 
     /// Every program of macOS has Apple's certificate.

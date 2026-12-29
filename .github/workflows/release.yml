@@ -307,12 +307,19 @@ jobs:
         with:
           node-version: 24
           registry-url: https://registry.npmjs.org
+      - name: Sign the archives
+        # An update is installed only with this signature (src/signer.rs), so without it nothing goes
+        # out. The key is the one the Mac's programs are signed with.
+        env:
+          P12: ${{ secrets.WHISP_SIGN_P12 }}
+          P12_PASSWORD: ${{ secrets.WHISP_SIGN_P12_PASSWORD }}
+        run: npm/sign-archives.sh dist/*.tar.gz dist/*.zip
       - name: GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
-          gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.metallib.bz2 --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sig dist/*.metallib.bz2 --clobber
       - name: Publish to npm
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
         run: |
