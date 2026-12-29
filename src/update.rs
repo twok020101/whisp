@@ -198,8 +198,9 @@ fn tidy_in(dir: &Path) {
     }
 }
 
-/// Downloads the release archive for this computer, checks that the binary inside is signed by whoever
-/// signed this one, runs and reports the right version, then swaps it in place (a rename, so a running whisp keeps working).
+/// Downloads the release archive for this computer, checks that whisp's release job signed it, that the
+/// binary inside is signed by whoever signed this one (Mac), runs and reports the right version, then
+/// swaps it in place (a rename, so a running whisp keeps working).
 async fn replace_binary(path: &Path, to: Version) -> Result<()> {
     let name = archive(std::env::consts::OS, std::env::consts::ARCH, to)?;
     let url = format!("{RELEASES_URL}/v{to}/{name}");
@@ -212,6 +213,8 @@ async fn replace_binary(path: &Path, to: Version) -> Result<()> {
             bail!("the {to} release has no build for {} yet; try again later", crate::os::here("this Mac"));
         }
         let bytes = resp.error_for_status()?.bytes().await?;
+        let signature = reqwest::get(format!("{url}.sig")).await?.error_for_status().context("fetching the new whisp's signature")?.bytes().await?;
+        crate::signer::check_archive(&bytes, &signature)?;
         let archive = work.join(&name);
         std::fs::write(&archive, &bytes)?;
         let status = crate::os::tar().arg("-xf").arg(&archive).arg("-C").arg(&work).status()?;

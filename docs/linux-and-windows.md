@@ -11,7 +11,7 @@ and so are the parts that look inside other programs.
 | Voices told apart, summary and action items | yes | yes | yes | yes |
 | Everyone's real name, from the call's window | yes | no | no | no |
 | Notes: search, export, MCP | yes | yes | yes | yes |
-| Updates itself | yes, checking whisp's signature | yes | yes | yes |
+| Updates itself; the app and a downloaded whisp check whisp's signature first | yes | yes | yes | yes |
 | App window, menu bar, floating pill | yes | no | no | no |
 | Voice agent, natural voice | yes | no | no | no |
 
