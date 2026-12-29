@@ -39,9 +39,15 @@ whisp models pull     # about 575 MB, once
 whisp
 ```
 
+On Windows, type them in the Command Prompt. PowerShell, as Windows sets it up, refuses commands that
+npm installed ("running scripts is disabled on this system").
+
 Or take the archive for your system from the [releases](https://github.com/twok020101/whisp/releases).
 From source, `cargo build --release --features vulkan`; the comment beside `vulkan` in
 [Cargo.toml](../Cargo.toml) says what it needs.
+
+On a company network, whisp trusts the certificates your computer trusts, also where the company
+inspects traffic, and goes through the proxy named in `HTTPS_PROXY`.
 
 **Windows** may warn about a program from an unknown publisher when you start one downloaded with a
 browser: whisp's is not signed. Installed through npm it starts without. A company's computer may

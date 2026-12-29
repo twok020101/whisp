@@ -30,7 +30,8 @@ aws-smithy-types = "1"
 ratatui = "0.29"
 crossterm = "0.28"
 toml_edit = "0.22"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+# Native roots too: a company that inspects its traffic signs it with a certificate only its own computers know.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "stream"] }
 futures-util = "0.3"
 sha2 = "0.10"
 getrandom = { version = "0.3", features = ["std"] }
