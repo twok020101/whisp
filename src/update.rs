@@ -61,7 +61,7 @@ pub fn install_kind(exe: &Path) -> Install {
     let s = exe.to_string_lossy().replace('\\', "/");
     if s.contains(".app/Contents/") {
         Install::App
-    } else if s.contains("/node_modules/whisp-cli") {
+    } else if s.contains("/node_modules/whisp-cli") || s.contains("/node_modules/@twok211/whisp-cli") {
         Install::Npm
     } else if s.contains("/target/release/") || s.contains("/target/debug/") || s.contains("/target/aarch64-") || s.contains("/target/x86_64-") {
         Install::Dev(exe.to_path_buf())
@@ -374,8 +374,9 @@ mod tests {
         assert!(matches!(install_kind(Path::new("/Users/k/whisp/target/release/whisp")), Install::Dev(_)));
         assert!(matches!(install_kind(Path::new("/usr/local/bin/whisp")), Install::Binary(_)));
         assert_eq!(install_kind(Path::new("/Applications/Whisp.app/Contents/Helpers/whisp")), Install::App);
-        let npm = Path::new(r"\\?\C:\Users\k\AppData\Roaming\npm\node_modules\whisp-cli\node_modules\whisp-cli-win32-x64\bin\whisp.exe");
+        let npm = Path::new(r"\\?\C:\Users\k\AppData\Roaming\npm\node_modules\whisp-cli\node_modules\@twok211\whisp-cli-win32-x64\bin\whisp.exe");
         assert_eq!(install_kind(npm), Install::Npm);
+        assert_eq!(install_kind(Path::new(r"D:\tools\node_modules\@twok211\whisp-cli-win32-x64\bin\whisp.exe")), Install::Npm);
         assert!(matches!(install_kind(Path::new(r"D:\whisp\target\release\whisp.exe")), Install::Dev(_)));
     }
 

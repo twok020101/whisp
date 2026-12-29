@@ -11,9 +11,9 @@
   "os": ["darwin", "linux", "win32"],
   "engines": { "node": ">=18" },
   "optionalDependencies": {
+    "@twok211/whisp-cli-win32-x64": "0.0.0",
     "whisp-cli-darwin-arm64": "0.0.0",
     "whisp-cli-darwin-x64": "0.0.0",
-    "whisp-cli-linux-x64": "0.0.0",
-    "whisp-cli-win32-x64": "0.0.0"
+    "whisp-cli-linux-x64": "0.0.0"
   }
 }

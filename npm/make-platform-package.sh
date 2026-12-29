@@ -6,12 +6,13 @@
 set -euo pipefail
 version="$1"; platform="$2"; binary="$3"; out="$4"; app="${5:-}"
 os="${platform%-*}"; cpu="${platform##*-}"
-bin="bin/whisp"; libc=""
+name="whisp-cli-$platform"; bin="bin/whisp"; libc=""
 case "$os" in
   darwin) system="macOS" ;;
   linux) system="Linux"; libc='
   "libc": ["glibc"],' ;;
-  win32) system="Windows"; bin="bin/whisp.exe" ;;
+  # npm takes a name like this for spam, unless it is in an account's own scope.
+  win32) system="Windows"; bin="bin/whisp.exe"; name="@twok211/$name" ;;
   *) echo "unknown platform: $platform" >&2; exit 1 ;;
 esac
 mkdir -p "$out/bin"
@@ -25,7 +26,7 @@ if [ -n "$app" ]; then
 fi
 cat > "$out/package.json" <<JSON
 {
-  "name": "whisp-cli-$platform",
+  "name": "$name",
   "version": "$version",
   "description": "The $system $cpu binary for whisp-cli. Install whisp-cli instead.",
   "license": "MIT",

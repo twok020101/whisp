@@ -667,13 +667,13 @@ On GitHub: **Actions → CI and release → Run workflow** on `main`, with *rele
 
 The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon, Intel, Linux and Windows runners, creates the GitHub
 release, and publishes five npm packages: `whisp-cli` (the `whisp` command) plus
-`whisp-cli-darwin-arm64`, `whisp-cli-darwin-x64`, `whisp-cli-linux-x64` and `whisp-cli-win32-x64`,
+`whisp-cli-darwin-arm64`, `whisp-cli-darwin-x64`, `whisp-cli-linux-x64` and `@twok211/whisp-cli-win32-x64`,
 which hold the binaries. npm installs only the one that matches the computer.
 
 npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers): each of the
 packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
-no npm token is stored anywhere. That works only for a package that exists, so a new one is published
-once by hand: download the release's artifact, `npm publish --access public` in its `npm-…` folder, then
+no npm token is stored anywhere. That works only for a package that exists, so a new one starts as an
+empty version 0.0.1, published by hand before its name is written down anywhere public, and then
 `npm trust github <package> --file release.yml --repo twok020101/whisp --env release --allow-publish`.
 Until then a release leaves the Linux or Windows package out, with a warning. Installed copies pick the release up within a day (see
 `[update]`).
