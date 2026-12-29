@@ -208,7 +208,7 @@ fn every_screen_draws() {
         all.push_str(&draw(&mut app, &mut term, &format!("{w}-naming")));
         app.naming = None;
     }
-    assert!(all.contains("⌃⌥M"), "shortcuts read the macOS way");
+    assert!(all.contains(if cfg!(target_os = "macos") { "⌃⌥M" } else { "Ctrl+Alt+M" }), "shortcuts read the way the system writes them");
     assert!(all.contains("Standup"));
     assert!(all.contains("Kshitij"));
     assert!(all.contains("1 voice without a name"), "the note says a voice needs a name");

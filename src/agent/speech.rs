@@ -232,8 +232,9 @@ impl Speaker {
         if sentence.is_empty() {
             return;
         }
-        self.inner.speaking.store(true, Ordering::SeqCst);
         if let Ok(mut q) = self.inner.queue.lock() {
+            // Under the queue's lock: the voice's thread falls silent when it finds nothing there.
+            self.inner.speaking.store(true, Ordering::SeqCst);
             q.push_back(sentence.to_owned());
         }
         self.inner.wake.notify_one();

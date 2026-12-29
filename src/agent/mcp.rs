@@ -10,8 +10,6 @@
 //! whisp started, through its Claude Code, gets an answer.
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -20,6 +18,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
 use super::tools::Toolbox;
+use crate::os::{only_you, UnixListener, UnixStream};
 
 /// The name Claude Code knows the server by: tools arrive as `mcp__whisp__<tool>`.
 pub const SERVER_NAME: &str = "whisp";
@@ -31,7 +30,7 @@ pub struct Server {
 }
 
 impl Server {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -57,7 +56,7 @@ pub fn serve(tools: Arc<Toolbox>, path: &Path) -> Result<Server> {
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).with_context(|| format!("opening {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    only_you(path)?;
     let stop = Arc::new(AtomicBool::new(false));
     // One tool at a time: two plans acting on the screen at once would trip over each other.
     let serial = Arc::new(Mutex::new(()));
@@ -235,7 +234,7 @@ pub fn write_config(file: &Path, socket: &Path) -> Result<()> {
         }
     });
     std::fs::write(file, serde_json::to_string_pretty(&config)?)?;
-    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    only_you(file)?;
     Ok(())
 }
 
@@ -276,8 +275,12 @@ mod tests {
         let b = bench("mcp", true, Arc::new(NoScreen));
         let socket = b.dir.join("agent.sock");
         let server = serve(b.tools.clone(), &socket).unwrap();
-        let mode = std::fs::metadata(server.path()).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "only this user may open the socket");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(server.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "only this user may open the socket");
+        }
 
         let listed = forward(&socket, &json!({ "id": 7, "method": "tools/list" }));
         let names: Vec<&str> = listed["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();

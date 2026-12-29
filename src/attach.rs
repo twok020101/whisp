@@ -7,12 +7,12 @@
 //! `WHISP_STANDALONE=1` keeps the old way (everything in the terminal's own process).
 
 use crate::config;
+use crate::os::UnixStream;
 use crate::serve::socket_path;
 use crate::shortcut::{Action, Shortcut, Shortcuts};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};

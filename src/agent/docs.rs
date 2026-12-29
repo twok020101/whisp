@@ -810,6 +810,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_part_that_unpacks_to_more_than_fits_is_cut() {
         let d = dir("cut");
         let file = d.join("small.docx");
@@ -850,6 +851,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_workbook_reads_as_named_sheets_of_rows() {
         let d = dir("xlsx");
         let file = d.join("Brokerage Q3.xlsx");
@@ -874,6 +876,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_deck_reads_slide_by_slide_in_shown_order_with_its_notes() {
         let d = dir("pptx");
         let file = d.join("deck.pptx");
@@ -894,6 +897,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_word_file_reads_as_its_paragraphs() {
         let d = dir("docx");
         let file = d.join("note.docx");

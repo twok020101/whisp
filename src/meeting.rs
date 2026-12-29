@@ -107,9 +107,17 @@ struct Tracks {
 /// The call's audio: everything the Mac plays except whisp, once the calling app uses audio.
 /// Without a calling app (a meeting in the room), only the microphone is recorded.
 /// What to do when whisp gets no sound from the call.
-const NO_CALL_SOUND: &str = "whisp hears no sound from the call, so everyone the microphone picks up is \
+const NO_CALL_SOUND: &str = if cfg!(target_os = "macos") {
+    "whisp hears no sound from the call, so everyone the microphone picks up is \
     labelled as you. Allow your terminal app under System Settings → Privacy & Security → Screen & \
-    System Audio Recording, in \"System Audio Recording Only\", quit the terminal (⌘Q) and start whisp again.";
+    System Audio Recording, in \"System Audio Recording Only\", quit the terminal (⌘Q) and start whisp again."
+} else {
+    "whisp hears no sound from the call, so everyone the microphone picks up is labelled as you. Check that \
+    the call is not muted and plays on this computer."
+};
+
+const BEHIND: &str = "This computer needs longer to listen than people need to talk. Everything is recorded, and the \
+    note comes once all of it is read. A graphics card or a smaller speech model makes whisp quicker.";
 
 fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
     if objects.is_empty() {
@@ -126,9 +134,14 @@ fn open_app_tap(objects: &[u32]) -> Option<AppAudioTap> {
 }
 
 /// What to do when a room meeting can't hear what the laptop plays.
-const ROOM_ONLY: &str = "whisp hears the people in the room, but not a call or anything else this Mac \
+const ROOM_ONLY: &str = if cfg!(target_os = "macos") {
+    "whisp hears the people in the room, but not a call or anything else this Mac \
     plays. Allow whisp (or your terminal app) under System Settings → Privacy & Security → Screen & \
-    System Audio Recording, in \"System Audio Recording Only\", then start the recording again.";
+    System Audio Recording, in \"System Audio Recording Only\", then start the recording again."
+} else {
+    "whisp hears the people in the room, but not a call or anything else this computer plays. Check that a \
+    speaker or headphones are connected, then start the recording again."
+};
 
 /// What the Mac plays during a room meeting, whether or not whisp sees a call: people may be on
 /// one in an app it doesn't know, or join later.
@@ -140,7 +153,7 @@ fn open_room_tap() -> Option<AppAudioTap> {
         AppAudioTap::start_all()
     };
     tap.map_err(|e| {
-        log::warn!("recording the room only; the Mac's sound is unavailable: {e:#}");
+        log::warn!("recording the room only; the computer's sound is unavailable: {e:#}");
         status::push_alert("Only the room is being recorded".to_owned(), ROOM_ONLY.to_owned());
     })
     .ok()
@@ -150,7 +163,7 @@ fn open_room_mic() -> Result<MicRecorder> {
     let default = crate::audio::input_name(None);
     let wanted = room::microphone(default.as_deref());
     if wanted.is_some() {
-        log::info!("using the Mac's microphone for the room: {} hears only you", default.unwrap_or_default());
+        log::info!("using the computer's own microphone for the room: {} hears only you", default.unwrap_or_default());
     }
     MicRecorder::start_named(wanted)
 }
@@ -191,7 +204,7 @@ fn record(
     let mut live = recover::create_live(&live_path)?;
     log::info!("● recording \"{}\" (live transcript: {})", crate::logfile::private(&title), crate::logfile::private(live_path.display()));
     if room_from_ms.is_some() {
-        log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the Mac plays" } else { "" });
+        log::info!("a room meeting: everyone the microphone hears{}", if tracks.app.is_some() { ", and what the computer plays" } else { "" });
     } else if tracks.app.is_none() {
         log::info!("microphone only: every line will be labelled {}", crate::logfile::private(&cfg.meeting.my_name));
     }
@@ -261,8 +274,13 @@ fn record(
     let mut lit: BTreeMap<u64, String> = BTreeMap::new();
     let mut dropped_muted = 0usize;
 
+    // The chunk that was read last has been waiting since then.
+    let mut taken = Instant::now();
+    let mut told_behind = false;
+
     loop {
-        let deadline = Instant::now() + chunk;
+        // Where reading takes long the next chunk is ready by now, and a wait would only add to it.
+        let deadline = (taken + chunk).max(Instant::now() + LOOK_AROUND);
         let mut next_preview = Instant::now() + PREVIEW_EVERY;
         while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(200));
@@ -277,7 +295,7 @@ fn record(
             captions.level(&tracks);
             if room_from_ms.is_none() && teams.unanswered(started) {
                 captions.partial = Some(RINGING.to_owned());
-            } else if Instant::now() >= next_preview {
+            } else if crate::stt::quick() && Instant::now() >= next_preview {
                 let preview_opts = Options { language: &cfg.meeting.language, words: &call_words, i_use: false, vad: false };
                 captions.partial = preview(&stt, &tracks, &mic_focus, &cfg, room_from_ms.is_some(), &preview_opts);
                 next_preview = Instant::now() + PREVIEW_EVERY;
@@ -286,6 +304,7 @@ fn record(
         }
         let stopping = stop.load(Ordering::Relaxed);
 
+        taken = Instant::now();
         pending_mic.extend(take(&tracks.mic.buffer));
         if let Some(tap) = &tracks.app {
             pending_app.extend(take(&tap.buffer));
@@ -361,7 +380,12 @@ fn record(
         }
 
         // A sentence still being said waits for its end, so no word is cut in two.
-        let len = if stopping || becomes_room { len } else { focus::pause_near_end(&pending_mic, &pending_app, WAIT_FOR_PAUSE_S) };
+        let len = if stopping || becomes_room {
+            len
+        } else {
+            let now = |track: &[f32]| track.len().min(crate::stt::worth_reading(len));
+            focus::pause_near_end(&pending_mic[..now(&pending_mic)], &pending_app[..now(&pending_app)], WAIT_FOR_PAUSE_S)
+        };
         let next_mic = pending_mic.split_off(len.min(pending_mic.len()));
         let next_app = pending_app.split_off(len.min(pending_app.len()));
         let mic_audio = std::mem::replace(&mut pending_mic, next_mic);
@@ -457,6 +481,11 @@ fn record(
         }
         captions.partial = None;
         captions.publish();
+        if !told_behind && !stopping && taken.elapsed() > FAR_BEHIND {
+            told_behind = true;
+            log::warn!("the text is {} s behind the meeting", taken.elapsed().as_secs());
+            status::push_alert("The meeting's text comes later".to_owned(), BEHIND.to_owned());
+        }
         if cfg.meeting.alert_on_name && !names.is_empty() {
             for line in added.iter().filter(|l| l.speaker != cfg.meeting.my_name && l.speaker != ROOM) {
                 if mention::find(&line.text, &names).is_none() {
@@ -655,6 +684,10 @@ const SHARING_EVERY: Duration = Duration::from_secs(1);
 const TITLE_EVERY: Duration = Duration::from_secs(3);
 /// How often the live captions re-read the words being said, and how much of them.
 const PREVIEW_EVERY: Duration = Duration::from_millis(1500);
+/// Between two chunks there is at least this long to see who is in the call and what is said.
+const LOOK_AROUND: Duration = Duration::from_millis(400);
+/// A chunk that takes longer than this to read: the text is that far behind the talk.
+const FAR_BEHIND: Duration = Duration::from_secs(60);
 const PREVIEW_SECONDS: usize = 6;
 /// How much of the end of a chunk may wait for the next one, to end in a pause.
 const WAIT_FOR_PAUSE_S: f32 = 5.0;
@@ -776,7 +809,8 @@ pub fn transcribe_recording(stt: &Transcriber, audio: &[f32], chunk_seconds: u32
     while read < audio.len() {
         read = (read + chunk).min(audio.len());
         let waiting = &audio[from..read];
-        let end = if read == audio.len() { waiting.len() } else { focus::pause_near_end(waiting, &[], WAIT_FOR_PAUSE_S) };
+        let now = crate::stt::worth_reading(waiting.len());
+        let end = if read == audio.len() { waiting.len() } else { focus::pause_near_end(&waiting[..now], &[], WAIT_FOR_PAUSE_S) };
         let at_ms = from as u64 * 1000 / u64::from(WHISPER_RATE);
         let pieces = transcribe_kept(stt, &waiting[..end], &focus::audible(&waiting[..end]), opts)?;
         out.extend(pieces.into_iter().map(|p| Piece { start_ms: at_ms + p.start_ms, end_ms: at_ms + p.end_ms, ..p }));

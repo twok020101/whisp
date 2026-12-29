@@ -2,6 +2,7 @@
 //! someone, so a recording starts while it still rings; its call clock runs only once someone is
 //! there. Until then nothing is transcribed (the ringing sound turns into made-up words), and a
 //! call that ends that way leaves no meeting.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the Mac reads windows so far
 
 /// The call clock in the Teams window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

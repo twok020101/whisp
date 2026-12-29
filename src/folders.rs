@@ -15,6 +15,7 @@ pub fn create(dir: &Path) -> io::Result<()> {
     if let Some(above) = dir.parent() {
         std::fs::create_dir_all(above)?;
     }
+    #[cfg_attr(windows, expect(unused_mut, reason = "a folder in your profile is closed to others there"))]
     let mut new = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);

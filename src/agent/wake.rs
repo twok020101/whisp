@@ -4,7 +4,8 @@
 //! small Whisper model (base.en, about 60 MB) on the Mac, which is asked whether they start
 //! with the name. In an office nobody waits for quiet before they say it, so the name is also
 //! looked for by its shape in running talk (`called.rs`): the second that ends with a vowel, a
-//! hiss and a stop. An idle room costs next to nothing, talk costs one short check per sentence,
+//! hiss and a stop. When the small model isn't sure of the name, the bigger one that reads the
+//! requests decides. An idle room costs next to nothing, talk costs one short check per sentence,
 //! and an office that talks all day at most one in two seconds. Nothing leaves the Mac.
 //!
 //! A keyword model (sherpa-onnx's 3.3 M English spotter) did this before. It heard test voices
@@ -47,7 +48,7 @@ pub fn installed(models_dir: &Path) -> bool {
 /// The model that checks each sentence's start, loaded on first use and freed after
 /// `unload_after_minutes` idle like the main one.
 pub fn checker(models_dir: &Path, unload_after_minutes: u32) -> Arc<Transcriber> {
-    let t = Arc::new(Transcriber::new(models_dir.join(MODEL), models_dir.join("none"), unload_after_minutes));
+    let t = Arc::new(Transcriber::new(models_dir.join(MODEL), models_dir.join("none"), unload_after_minutes).first_try_only());
     stt::register(&t);
     t
 }
@@ -294,45 +295,99 @@ pub fn is_called(text: &str, phrases: &[String]) -> bool {
 /// `whisp agent wake-test` prints each check.
 pub static SHOW_CHECKS: AtomicBool = AtomicBool::new(false);
 
-/// What the checker writes for some sound (16 kHz), with the name as a hint or without.
-fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<String> {
+/// The two speech models that know the name.
+pub struct Ears {
+    /// The small one that listens all day.
+    pub checker: Arc<Transcriber>,
+    /// The one that reads the request. It is asked when the small one isn't sure of the name.
+    pub bigger: Arc<Transcriber>,
+}
+
+/// What a model wrote for some sound.
+struct Wrote {
+    text: String,
+    /// Each word of it, and how sure the model was of that word.
+    words: Vec<(String, f32)>,
+}
+
+/// What a model writes for some sound (16 kHz), with the name as a hint or without.
+fn read(stt: &Transcriber, sound: &[f32], hint: bool) -> Option<Wrote> {
     // The name as a hint, so Whisper spells it the way it is listened for. A whisper is
     // brought up to speaking level first.
-    let words = if hint { vec!["Hey Wisp".to_owned()] } else { Vec::new() };
-    let opts = Options {
-        language: "en",
-        words: &words,
-        i_use: false,
-        vad: false,
-    };
-    Some(stt::join_text(&stt.transcribe(&audio::leveled(sound), &opts).ok()?))
+    let words = if hint { vec![stt::WAKE_HINT.to_owned()] } else { Vec::new() };
+    let opts = Options { language: "en", words: &words, i_use: false, vad: false };
+    let pieces = stt.transcribe(&audio::leveled(sound), &opts).ok()?;
+    Some(Wrote { text: stt::join_text(&pieces), words: pieces.into_iter().flat_map(|p| p.words).collect() })
+}
+
+/// Whether the checker is sure enough of the name it wrote to be believed. With the name as a
+/// hint it also writes "Hey Wisp" for "Hey Vishesh" and "Hi Vishwas", but then it is seldom sure.
+///
+/// How sure it must be depends on what stands before the name. "Okay Wisp" is not what the hint
+/// says, so there the "okay" was heard and less will do. The name alone is a single short word,
+/// and "Lisp is an old language" came out as one with 0.91.
+fn sure_enough(words: &[(String, f32)], phrases: &[String]) -> bool {
+    let said: Vec<String> = words.iter().map(|w| squash(&w.0)).collect();
+    let phrases: Vec<String> = phrases.iter().map(|p| squash(p)).collect();
+    (0..said.len()).any(|i| {
+        let sure = words[i].1;
+        let before = i.checked_sub(1).map_or("", |b| said[b].as_str());
+        if NAMES.contains(&said[i].as_str()) {
+            return match before {
+                "hey" | "hi" => sure >= SURE,
+                "ok" | "okay" => sure >= SURE_AFTER_OKAY,
+                _ => sure >= SURE_ALONE,
+            };
+        }
+        // Other words somebody chose to call it by. The hint doesn't name them.
+        phrases.contains(&said[i]) && sure >= SURE_ALONE || i > 0 && phrases.contains(&format!("{before}{}", said[i])) && sure * words[i - 1].1 >= SURE
+    })
+}
+
+/// Chosen on made-up voices (docs/hearing-you.md, "Measured"). In simulated offices 136 of 140 real
+/// "Hey Wisp"s came with 0.85 or more.
+const SURE: f32 = 0.85;
+const SURE_AFTER_OKAY: f32 = 0.6;
+const SURE_ALONE: f32 = 0.9;
+
+/// Whether the bigger model heard the name too. It gets no hint, so it writes the name only when
+/// that is what it heard: "Hey Vicious!", "Hi, Bishop." and "Lisp is an old language." for what
+/// the checker took for it. "A whisp, open Slack" is the name with its greeting misheard.
+fn heard_too(text: &str, phrases: &[String]) -> bool {
+    is_called(text, phrases) || text.split_whitespace().any(|w| NAMES.contains(&squash(w).as_str()))
 }
 
 /// Asks the checker whether the name is called in this sound (at `rate`): a sentence start, or
 /// `in_talk` a second of running talk that ends the way the name does.
-fn check(stt: &Transcriber, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Checked {
-    let audio = audio::resample(sound, rate, WHISPER_RATE);
-    let Some(text) = read(stt, &audio, true) else { return Checked::Unsure };
+fn check(ears: &Ears, phrases: &[String], sound: &[f32], rate: u32, in_talk: bool) -> Checked {
+    let sound = audio::resample(sound, rate, WHISPER_RATE);
+    let show = SHOW_CHECKS.load(Ordering::Relaxed);
+    let Some(Wrote { text, words }) = read(&ears.checker, &sound, true) else { return Checked::Unsure };
     log::debug!("wake check: \"{}\"", crate::logfile::private(&text));
-    if SHOW_CHECKS.load(Ordering::Relaxed) {
+    if show {
         println!("    heard {}: \"{}\"", if in_talk { "in running talk" } else { "at a sentence start" }, text.trim());
     }
     if !is_called(&text, phrases) {
         return Checked::No;
     }
-    if in_talk {
-        // With the hint Whisper also writes the name over a second of somebody's Hindi. Without
-        // it, it writes what is there.
-        let Some(plain) = read(stt, &audio, false) else { return Checked::Unsure };
-        if !sounds_called(&plain) {
-            log::info!("wake word heard in running talk ({}), but a second look wrote \"{}\": ignored", crate::logfile::private(text.trim()), crate::logfile::private(plain.trim()));
-            if SHOW_CHECKS.load(Ordering::Relaxed) {
-                println!("    ✗ a second look without the hint wrote \"{}\"", plain.trim());
-            }
-            return Checked::Unsure;
-        }
+    let sure = sure_enough(&words, phrases);
+    if sure && !in_talk {
+        return Checked::Called(text);
     }
-    Checked::Called(text)
+    // With the hint the checker also writes the name for another name, or over a second of
+    // somebody's Hindi. Without it, both models write what is there.
+    let (model, who) = if sure { (&ears.checker, "a second look") } else { (&ears.bigger, "the bigger model") };
+    let Some(plain) = read(model, &sound, false).map(|w| w.text) else { return Checked::Unsure };
+    let called = if sure { sounds_called(&plain) } else { heard_too(&plain, phrases) };
+    if called {
+        return Checked::Called(text);
+    }
+    // What it wrote are somebody's words that weren't for whisp: not for the log.
+    log::info!("the name may have been said ({}), but {who} heard something else: ignored", crate::logfile::private(text.trim()));
+    if show {
+        println!("    ✗ {who} wrote \"{}\" without the hint", plain.trim());
+    }
+    Checked::Unsure
 }
 
 /// What a check came to.
@@ -341,8 +396,8 @@ enum Checked {
     Called(String),
     /// It wrote something else.
     No,
-    /// It wrote the name with the hint and not without, or could not read: no call, and the
-    /// sentence start that may follow is still worth its own check.
+    /// It wrote the name with the hint, and nothing like it was heard without; or could not read: no
+    /// call, and the sentence start that may follow is still worth its own check.
     Unsure,
 }
 
@@ -434,7 +489,7 @@ pub struct Aside {
 
 /// Starts listening for the wake word. While `busy` is set (whisp is already listening) nothing
 /// is checked. Each time the name is heard, a capture goes to `heard`.
-pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, aside: Option<Aside>, heard: Sender<Capture>) -> Result<Listener> {
+pub fn start(ears: Ears, phrases: &[String], mic: &str, busy: Arc<AtomicBool>, aside: Option<Aside>, heard: Sender<Capture>) -> Result<Listener> {
     let phrases = phrases.to_vec();
     let stop = Arc::new(AtomicBool::new(false));
     let mic = mic.to_owned();
@@ -533,7 +588,7 @@ pub fn start(stt: Arc<Transcriber>, phrases: &[String], mic: &str, busy: Arc<Ato
                         continue;
                     }
                     let sound = ring().between(look.from, look.to);
-                    let text = match check(&stt, &phrases, &sound, rate, look.name.is_some()) {
+                    let text = match check(&ears, &phrases, &sound, rate, look.name.is_some()) {
                         Checked::Called(text) => text,
                         Checked::No => {
                             if look.name.is_some() {
@@ -814,6 +869,39 @@ mod tests {
             assert!(h.push(&quiet).is_none(), "a short breath does not start a new sentence");
         }
         assert!(h.push(&loud).is_none());
+    }
+
+    #[test]
+    fn a_name_the_checker_is_not_sure_of_is_not_taken_at_its_word() {
+        let phrases = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        let sure = |said: &[(&str, f32)]| sure_enough(&said.iter().map(|(w, p)| (w.to_string(), *p)).collect::<Vec<_>>(), &phrases);
+        // Said clearly, and in a loud office.
+        assert!(sure(&[("Hey", 0.98), ("Wisp,", 0.95), ("open", 0.9), ("Slack.", 0.7)]));
+        assert!(sure(&[("report", 0.8), ("on", 0.9), ("Monday.", 0.9), ("Hey", 0.6), ("Wisp.", 0.87)]));
+        assert!(sure(&[("Okay", 0.4), ("Wisp.", 0.7)]));
+        assert!(sure(&[("Wisp,", 0.93), ("play", 0.9), ("some", 0.9), ("music.", 0.9)]));
+        // "Hey, wisdom tooth", "Hi Vishwas", "Okay, wise choice", "Risk is low".
+        assert!(!sure(&[("Hey", 0.9), ("Wisp.", 0.82)]));
+        assert!(!sure(&[("Hi", 0.9), ("Wisp.", 0.55)]));
+        assert!(!sure(&[("Okay,", 0.9), ("Wisp", 0.45), ("choice.", 0.3)]));
+        assert!(!sure(&[("Wisp", 0.79), ("is", 0.99), ("low.", 0.9)]));
+        assert!(!sure(&[]), "nothing to go by");
+        // A name of somebody's own.
+        let own = vec!["hey jarvis".to_owned(), "computer".to_owned()];
+        let sure = |said: &[(&str, f32)]| sure_enough(&said.iter().map(|(w, p)| (w.to_string(), *p)).collect::<Vec<_>>(), &own);
+        assert!(sure(&[("Hey,", 0.95), ("Jarvis!", 0.95)]) && sure(&[("Computer,", 0.95), ("stop.", 0.9)]));
+        assert!(!sure(&[("Hey,", 0.95), ("Jarvis!", 0.6)]) && !sure(&[("Computer", 0.5)]));
+    }
+
+    #[test]
+    fn the_bigger_model_has_the_last_word_on_a_doubtful_name() {
+        let phrases = vec!["wisp".to_owned(), "whisp".to_owned(), "hey wisp".to_owned()];
+        for yes in ["Hey, wisp, open slide.", "A whisp closed the door.", "Okay, Wisp.", "Wisp. Play some."] {
+            assert!(heard_too(yes, &phrases), "{yes}");
+        }
+        for no in ["Hey Vicious!", "Hi, Bishop.", "Hey Whiskey.", "Lisp is an old language.", "Whisper is a model.", "Hey, wish me.", "Risk is low.", ""] {
+            assert!(!heard_too(no, &phrases), "{no}");
+        }
     }
 
     #[test]

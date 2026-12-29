@@ -481,6 +481,7 @@ done
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn words_stream_out_and_are_not_repeated() {
         let (mut cc, _b) = fake("stream");
         let (said, heard) = ask(&mut cc, "say hi");
@@ -493,6 +494,7 @@ done
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn an_interruption_stops_it_and_keeps_what_was_said() {
         let (mut cc, _b) = fake("stop");
         let cancel = Arc::new(AtomicBool::new(false));
@@ -514,6 +516,7 @@ done
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn not_signed_in_is_told_apart() {
         let (mut cc, _b) = fake("auth");
         let (said, heard) = ask(&mut cc, "who am I");
@@ -536,6 +539,7 @@ done
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_crash_is_reported_and_the_next_request_starts_again() {
         let (mut cc, _b) = fake("crash");
         let (said, _) = ask(&mut cc, "die");
@@ -545,6 +549,7 @@ done
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn its_settings_offer_only_the_bridge() {
         let (mut cc, b) = fake("settings");
         cc.prepare();

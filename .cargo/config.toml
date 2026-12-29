@@ -2,3 +2,10 @@
 # before it is compiled: see the file it names.
 [env]
 CMAKE_PROJECT_INCLUDE_BEFORE = { value = "patches/whisper.cmake", relative = true }
+# Windows only, no effect elsewhere: whisper.cpp takes the C runtime in, like everything below.
+CMAKE_POLICY_DEFAULT_CMP0091 = "NEW"
+CMAKE_MSVC_RUNTIME_LIBRARY = "MultiThreaded"
+
+# The speaker model's Windows library brings its own C runtime, so everything has to.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

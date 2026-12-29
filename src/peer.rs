@@ -5,8 +5,7 @@
 //! So on a Mac the engine answers programs that carry whisp's own signature: the app, and the
 //! `whisp` in a terminal. The agent's tools answer only what this whisp started itself.
 
-use std::os::unix::net::UnixStream;
-
+use crate::os::UnixStream;
 use crate::signer;
 
 /// Whether the other end may tell whisp's engine what to do.
@@ -17,7 +16,7 @@ use crate::signer;
 /// A whisp built on this Mac has no signature to compare, and other systems don't tie such rights
 /// to a program.
 pub fn may_command(conn: &UnixStream) -> bool {
-    pid_of(conn) == Some(std::os::unix::process::parent_id()) || signer::ours().is_none_or(|ours| signer::of_peer(conn).as_ref() == Some(ours))
+    pid_of(conn) == Some(crate::os::parent_id()) || signer::ours().is_none_or(|ours| signer::of_peer(conn).as_ref() == Some(ours))
 }
 
 /// Whether the other end is this process or one that it started, at any remove.
@@ -56,6 +55,23 @@ fn parent(pid: u32) -> Option<u32> {
     stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
 }
 
+#[cfg(windows)]
+fn pid_of(conn: &UnixStream) -> Option<u32> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{WSAIoctl, SIO_AF_UNIX_GETPEERPID};
+    let (mut pid, mut got) = (0u32, 0u32);
+    let failed = unsafe {
+        WSAIoctl(conn.as_raw_socket() as _, SIO_AF_UNIX_GETPEERPID, std::ptr::null(), 0, (&raw mut pid).cast(), 4, &mut got, std::ptr::null_mut(), None)
+    };
+    (failed == 0 && pid != 0).then_some(pid)
+}
+
+/// Only the agent's tools ask, and the agent isn't on Windows yet.
+#[cfg(windows)]
+fn parent(_pid: u32) -> Option<u32> {
+    None
+}
+
 #[cfg(target_os = "macos")]
 mod mac {
     use std::ffi::c_void;
@@ -90,7 +106,7 @@ mod mac {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;

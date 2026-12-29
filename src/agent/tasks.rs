@@ -488,13 +488,13 @@ impl Tasks {
             (t.rec.name.clone(), t.rec.pid, t.rec.watch)
         };
         if !watch {
-            shell::kill_group(pid, "TERM");
+            crate::os::stop_tree(pid, false);
             let started = Instant::now();
             while shell::alive(pid) && started.elapsed() < Duration::from_secs(3) {
                 std::thread::sleep(Duration::from_millis(50));
             }
             if shell::alive(pid) {
-                shell::kill_group(pid, "KILL");
+                crate::os::stop_tree(pid, true);
             }
         }
         Ok(format!("stopped {name}"))
@@ -651,6 +651,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_watch_speaks_when_its_condition_holds() {
         let d = dir("watch");
         std::fs::create_dir_all(&d).unwrap();

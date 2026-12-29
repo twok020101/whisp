@@ -860,12 +860,12 @@ impl App {
             KeyCode::Char('t') => self.start_renaming(),
             KeyCode::Char('o') | KeyCode::Enter => {
                 if let Some(p) = self.selected_note() {
-                    let _ = std::process::Command::new("open").arg(&p).spawn();
+                    crate::os::open(&p);
                 }
             }
             KeyCode::Char('f') => {
                 if let Some(p) = self.selected_note() {
-                    let _ = std::process::Command::new("open").arg("-R").arg(&p).spawn();
+                    crate::os::reveal(&p);
                 }
             }
             KeyCode::Char('c') => {
@@ -1239,7 +1239,7 @@ impl App {
         let missing = crate::permissions::missing();
         vec![
             SetupStep {
-                title: "Allow whisp in macOS",
+                title: if cfg!(target_os = "macos") { "Allow whisp in macOS" } else { "Allow whisp to listen" },
                 detail: if missing.is_empty() {
                     "microphone, keys, pasting".into()
                 } else {
@@ -1250,7 +1250,7 @@ impl App {
             },
             SetupStep {
                 title: "Download the speech model",
-                detail: if speech { "runs on this Mac".into() } else { "whisp models pull".into() },
+                detail: if speech { crate::os::here("runs on this Mac").into_owned() } else { "whisp models pull".into() },
                 done: speech,
                 go: Cmd::Hint("Run `whisp models pull` in another terminal tab, then come back."),
             },

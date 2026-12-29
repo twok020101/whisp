@@ -127,8 +127,8 @@ mod tests {
 
     #[test]
     fn the_key_reads_well_in_a_sentence() {
-        assert_eq!(key_name("right_command"), "right ⌘");
-        assert_eq!(key_name("ctrl+option+m"), "⌃⌥M");
+        assert_eq!(key_name("right_shift"), if cfg!(target_os = "macos") { "right ⇧" } else { "right Shift" });
+        assert_eq!(key_name("ctrl+option+m"), if cfg!(target_os = "macos") { "⌃⌥M" } else { "Ctrl+Alt+M" });
         assert_eq!(key_name("fn"), "fn");
         for none in ["", "off", "none", "banana"] {
             assert_eq!(key_name(none), "", "{none}");

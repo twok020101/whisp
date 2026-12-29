@@ -57,14 +57,18 @@ How it differs from tools you may know (December 2026; corrections are welcome):
 | Your company's Bedrock | free, with the AWS profile on the Mac | Enterprise plan, through an OpenWhispr sign-in | not listed | not listed |
 | Built with | Rust, SwiftUI | Electron | Tauri, Rust | Electron |
 
-Limits to know before you install: whisp needs macOS 14.4 or later, speaker names need the
-people to be visible in the call's window (Teams, Zoom, Google Meet, Slack or Webex; other call apps
-get `Speaker 1`, `Speaker 2`), and cleanup and notes need a
+Limits to know before you install: this page is about the Mac, where whisp needs macOS 14.4 or later;
+[Linux and Windows](docs/linux-and-windows.md) have dictation and meetings in the terminal, without the
+app, the voice agent and the names of who speaks. Speaker names need the people to be visible in the
+call's window (Teams, Zoom, Google Meet, Slack or Webex; other call apps get `Speaker 1`, `Speaker 2`),
+and cleanup and notes need a
 [text model](docs/models.md) (with `provider = "none"`, whisp pastes what it heard and saves
 transcripts only). whisp records on your own Mac and does not announce itself, so tell the people
 on the call; see [Questions people ask](docs/faq.md).
 
 ## Install
+
+On Linux or Windows, see [Linux and Windows](docs/linux-and-windows.md).
 
 Needs macOS 14.4 or later (for call audio). Apple Silicon is recommended; Intel Macs work but
 transcribe slower.
@@ -153,7 +157,9 @@ is missing.
 
 **Dictation keys:** hold to talk and release to paste. A quick tap starts hands-free dictation;
 it finishes by itself when you pause for 2 seconds after speaking (`auto_stop_seconds`), or when
-you press the key again. Using the key with another key (Option+e) cancels the recording.
+you press the key again. Using the key with another key (Option+e), or with a click in its first
+second, cancels the recording. Nothing chimes or shows until the key has been down by itself for a
+quarter of a second.
 
 **While you dictate** a small panel floats at the bottom of the screen, over whatever app you are
 typing into (it never takes focus or clicks): a level meter, the words as you speak them, the
@@ -407,7 +413,8 @@ Speak, or Spoken Content → System voice → Manage Voices) and whisp uses it. 
 
 **From your meetings.** Ask what somebody said or what a meeting decided, and it looks through your saved
 notes and transcripts, and says which meeting it has the answer from
-(see [Questions across meetings](#questions-across-meetings)).
+(see [Questions across meetings](#questions-across-meetings)). "What do I owe this week?" is answered from the tasks
+whisp wrote down in them.
 
 **In meetings.** whisp knows when you are on a call (and, in Teams, whether you are muted). It
 answers on screen instead of aloud and does not listen for replies on its own. Only the key or
@@ -423,10 +430,15 @@ plain it needs no model at all; otherwise the model hands the whole errand over 
 | "Open Chrome", "next tab", "scroll down" | Done by rule |
 | "Open the brokerage plan Excel", "where is the rent agreement PDF?" | Finds the file by name in your folders and opens it, or shows it in Finder and tells you where it is |
 | "Play Tum Hi Ho", "…on Spotify", "next song", "volume down" | Plays it in Spotify, YouTube Music or Apple Music, whichever you use |
+| "Brightness up", "set the brightness to 40%", "volume down", "pause" | Changes it at once |
+| "Take a screenshot", "show the desktop", "put this window on the left", "lock my screen", "go to desktop 2" | Uses the Mac's own shortcuts, with the keys you have set for them; "press command shift 5" presses any other |
 | "Google flights to Pune", "search for … on YouTube" | Opens the search in your browser |
 | "Mail Asha that the release moved to Friday" | A written, addressed draft in your mail app; add "send it" and whisp asks, then sends |
 | "Message Asha on Teams saying I'll be ten minutes late" | Opens the chat in Teams or Slack, types it, asks "send it?" with the full name, sends after your yes |
 | "Anything new on Teams?", "what did Asha write on Slack?" | Reads the app's window and tells you |
+
+Sleep, log out, restart and shut down ask first, each time. A shortcut you have switched off in System Settings stays off:
+whisp says so.
 
 A message or mail never goes out without a yes (unless you set `confirm = "never"`). If two people fit a name, whisp
 asks which one and remembers it. If the chat that opens is not with that person, or a draft of yours is already in the
@@ -635,9 +647,13 @@ call and is freed after 10 idle minutes. Transcribing uses the GPU for about a s
 
 ## Development
 
-`cargo test` runs anywhere; the macOS parts (shortcuts, paste, call detection, Teams audio, probe)
-are stubbed on other systems. whisper.cpp gets a small [patch](patches/whisper.cmake) while it builds,
-for quicker short dictations. CI builds and tests on an Apple Silicon runner.
+`cargo test` runs on all three systems. What each does its own way (shortcuts, paste, call detection,
+sound) is in `src/platform`; reading windows, the voice agent and the app exist on the Mac only. The
+tests that need a desktop and sound are left out of `cargo test`: `tests/linux-desktop.sh` runs them on
+Linux on a desktop of their own, and `cargo test -- --ignored desktop_` on a Windows computer nobody
+is using (`tests/windows-sound.ps1` gives one in the cloud a sound card). `tests/end-to-end.sh`
+plays speech to whisp and checks what it types and writes down. whisper.cpp gets a small [patch](patches/whisper.cmake) while it builds,
+for quicker short dictations. CI builds and tests on Apple Silicon, Linux and Windows.
 
 ## Releasing
 
@@ -649,14 +665,17 @@ On GitHub: **Actions → CI and release → Run workflow** on `main`, with *rele
 (Pushing a tag yourself still works: bump `version` in `Cargo.toml`, commit, then
 `git tag v0.3.0 && git push origin v0.3.0`.)
 
-The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon and Intel runners, creates the GitHub
-release, and publishes three npm packages: `whisp-cli` (the `whisp` command) plus
-`whisp-cli-darwin-arm64` and `whisp-cli-darwin-x64`, which hold the binaries. npm installs only the
-one that matches the Mac.
+The workflow (`.github/workflows/release.yml`, which also runs as CI on every push) tests and builds on Apple Silicon, Intel, Linux and Windows runners, creates the GitHub
+release, and publishes five npm packages: `whisp-cli` (the `whisp` command) plus
+`whisp-cli-darwin-arm64`, `whisp-cli-darwin-x64`, `whisp-cli-linux-x64` and `whisp-cli-win32-x64`,
+which hold the binaries. npm installs only the one that matches the computer.
 
 npm publishing uses [trusted publishing](https://docs.npmjs.com/trusted-publishers): each of the
-three packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
-no npm token is stored anywhere. Installed copies pick the release up within a day (see
+packages on npmjs.com trusts workflow `release.yml` in environment `release` of this repo, so
+no npm token is stored anywhere. That works only for a package that exists, so a new one is published
+once by hand: download the release's artifact, `npm publish --access public` in its `npm-…` folder, then
+`npm trust github <package> --file release.yml --repo twok020101/whisp --env release --allow-publish`.
+Until then a release leaves the Linux or Windows package out, with a warning. Installed copies pick the release up within a day (see
 `[update]`).
 
 ## Contributing

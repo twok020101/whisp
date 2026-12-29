@@ -264,7 +264,7 @@ impl Provider for ClaudeCodeText {
     }
 
     fn describe(&self) -> String {
-        "Claude Code signed in on this Mac".into()
+        crate::os::here("Claude Code signed in on this Mac").into_owned()
     }
 }
 

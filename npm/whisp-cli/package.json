@@ -1,17 +1,19 @@
 {
   "name": "whisp-cli",
   "version": "0.0.0",
-  "description": "Local dictation and Teams meeting notes for macOS. Speech stays on the Mac; only text goes to your organization's model (Bedrock).",
+  "description": "Local dictation and meeting notes for macOS, Linux and Windows. Speech stays on your computer; only text goes to your organization's model (Bedrock).",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/twok020101/whisp.git" },
   "homepage": "https://github.com/twok020101/whisp#readme",
-  "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "meeting-notes", "microsoft-teams", "speaker-diarization", "voice-assistant", "mcp", "claude-code", "local-first"],
+  "keywords": ["dictation", "speech-to-text", "whisper", "bedrock", "macos", "linux", "windows", "meeting-notes", "microsoft-teams", "speaker-diarization", "voice-assistant", "mcp", "claude-code", "local-first"],
   "bin": { "whisp": "bin/whisp.js" },
   "files": ["bin/whisp.js", "README.md", "LICENSE"],
-  "os": ["darwin"],
+  "os": ["darwin", "linux", "win32"],
   "engines": { "node": ">=18" },
   "optionalDependencies": {
     "whisp-cli-darwin-arm64": "0.0.0",
-    "whisp-cli-darwin-x64": "0.0.0"
+    "whisp-cli-darwin-x64": "0.0.0",
+    "whisp-cli-linux-x64": "0.0.0",
+    "whisp-cli-win32-x64": "0.0.0"
   }
 }

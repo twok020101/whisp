@@ -342,7 +342,8 @@ pub struct Llm {
 impl Default for Dictation {
     fn default() -> Self {
         Self {
-            hotkey: "right_option".into(),
+            // Alt on its own opens the menus of many apps outside the Mac.
+            hotkey: if cfg!(target_os = "macos") { "right_option" } else { "right_control" }.into(),
             language: "en".into(),
             cleanup: true,
             words: Vec::new(),
@@ -673,7 +674,7 @@ mod tests {
     fn empty_file_gives_defaults() {
         let c: Config = toml::from_str("").unwrap();
         assert!(c.agent.screenshots);
-        assert_eq!(c.dictation.hotkey, "right_option");
+        assert_eq!(c.dictation.hotkey, if cfg!(target_os = "macos") { "right_option" } else { "right_control" });
         assert_eq!(c.llm.aws_profile, "claude-code");
     }
 
@@ -710,14 +711,14 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("whisp-cfg-model-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (p, marker) = (dir.join("config.toml"), dir.join("marker"));
-        let named = |name: &str| format!("[models]\ndir = \"{}\"\nwhisper = \"{name}\"\n", dir.display());
+        let named = |name: &str| format!("[models]\ndir = '{}'\nwhisper = \"{name}\"\n", dir.display());
         let load = |text: &str| {
             std::fs::write(&p, text).unwrap();
             let mut m = Config::load(Some(&p)).unwrap().models;
             speech_model_once(&p, &mut m, &marker);
             m.whisper
         };
-        let unnamed = format!("[models]\ndir = \"{}\"\n", dir.display());
+        let unnamed = format!("[models]\ndir = '{}'\n", dir.display());
 
         // It has the old one: that stays in use until the new one is there.
         std::fs::write(dir.join(OLD_SPEECH_MODEL), "old").unwrap();

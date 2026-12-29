@@ -1,0 +1,3 @@
+# Windows would otherwise check files out with its own line ends, and patches/whisper.cmake then no
+# longer fits whisper.cpp.
+* text=auto eol=lf

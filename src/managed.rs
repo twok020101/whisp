@@ -37,6 +37,7 @@ const WORDS: &[(&str, &[&str])] = &[
     ("agent.brain", &["auto", "bedrock", "claude-code"]),
     ("llm.provider", &["auto", "bedrock", "claude-code", "openai", "none", "off"]),
     ("update.auto", &["install", "notify", "off"]),
+    ("usage.share", &["yes", "no"]),
 ];
 
 /// Where macOS puts the settings of a configuration profile for whisp.
@@ -365,13 +366,24 @@ pub mod tests {
     }
 
     #[test]
+    fn the_example_for_companies_holds_only_settings_whisp_has() {
+        let page = include_str!("../docs/companies.md");
+        let strict = page.split("```toml\n").nth(1).unwrap().split("```").next().unwrap();
+        // Also the lines that are there to be switched on.
+        let all: String = strict.lines().map(|l| if l.contains(" = ") { l.trim_start_matches("# ") } else { l }).map(|l| format!("{l}\n")).collect();
+        let m = Managed::parse(&all, Path::new("m")).unwrap();
+        assert!(m.names().iter().any(|n| n == "agent.early_start") && m.names().iter().any(|n| n == "usage.share"), "{all}");
+        assert!(m.unknown().is_empty() && slips(&m).is_empty(), "{:?} {:?}", m.unknown(), slips(&m));
+    }
+
+    #[test]
     fn the_file_is_read_when_it_is_there() {
         let file = settings("there", "[agent]\nenabled = false\n");
         let m = Managed::read(&file, None).unwrap();
         assert_eq!((m.names(), &m.from), (vec!["agent.enabled".to_owned()], &vec![file.clone()]));
         std::fs::remove_file(&file).unwrap();
         assert_eq!(Managed::read(&file, Some(&file)).unwrap(), Managed::default());
-        assert!(Managed::read(&std::env::temp_dir(), None).is_err(), "there, but it can't be read");
+        assert!(Managed::read(file.parent().unwrap(), None).is_err(), "there, but it can't be read");
         // Of two, the later one wins, setting by setting.
         let mut both = Managed::parse("[agent]\nconfirm = \"all\"\nspeak = false\n", Path::new("a")).unwrap();
         both.add(Managed::parse("[agent]\nconfirm = \"risky\"\n", Path::new("b")).unwrap());

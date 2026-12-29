@@ -488,7 +488,7 @@ impl App {
     fn hero_working(&mut self, f: &mut Frame, area: Rect, st: &Status, since: Duration) {
         let (color, what) = match st.live.phase {
             Phase::Cleaning => (ACCENT, format!("Tidying it up with {}", short_model(&self.llm.model(Role::Cleanup)))),
-            _ => (WARN, "Turning your speech into text, on this Mac".to_owned()),
+            _ => (WARN, crate::os::here("Turning your speech into text, on this Mac").into_owned()),
         };
         let mid = area.y + area.height.saturating_sub(3) / 2;
         let row = Rect { x: area.x + 1, y: mid, width: area.width.saturating_sub(2), height: 1 };
@@ -1328,7 +1328,11 @@ impl App {
 
     fn draw_prompt(&mut self, f: &mut Frame, area: Rect) {
         let (title, explain): (String, &str) = match &self.input {
-            Input::Shortcut(a) => (format!("{} shortcut", a.label()), "Type it like  ctrl+option+m,  f5  or  right_option.  off  turns it off."),
+            Input::Shortcut(a) => (format!("{} shortcut", a.label()), if cfg!(target_os = "macos") {
+                "Type it like  ctrl+option+m,  f5  or  right_option.  off  turns it off."
+            } else {
+                "Type it like  ctrl+alt+m,  f5  or  right_control.  off  turns it off."
+            }),
             Input::NoteTitle(_) => ("Meeting title".into(), "The note's file is renamed with it."),
             Input::MyName => ("Your name".into(), "How you appear in transcripts. Name alerts listen for it in calls."),
             Input::HeardAs => ("Also heard as".into(), "Nicknames and other spellings, separated by commas. Hindi script works too."),
@@ -1364,8 +1368,16 @@ impl App {
         let inner = Self::dialog(f, area, 62, 11, &format!("New {} shortcut", action.label().to_lowercase()), ACCENT);
         let pulse = if (self.tick / 4) % 2 == 0 { "●" } else { "○" };
         let what = match action {
-            Action::Dictation | Action::Agent => "A right-hand modifier on its own (Right ⌥, Right ⌘, fn), or a key with modifiers (⌃⌥D, F5).",
-            Action::Meeting => "A key with modifiers, like ⌃⌥M, or a function key like F6.",
+            Action::Dictation | Action::Agent => if cfg!(target_os = "macos") {
+                "A right-hand modifier on its own (Right ⌥, Right ⌘, fn), or a key with modifiers (⌃⌥D, F5)."
+            } else {
+                "A right-hand modifier on its own (Right Ctrl, Right Shift), or a key with modifiers (Ctrl+Alt+D, F5)."
+            },
+            Action::Meeting => if cfg!(target_os = "macos") {
+                "A key with modifiers, like ⌃⌥M, or a function key like F6."
+            } else {
+                "A key with modifiers, like Ctrl+Alt+M, or a function key like F6."
+            },
         };
         let mut k = hint("Esc", "keep the old one");
         k.extend(hint("e", "type it instead"));

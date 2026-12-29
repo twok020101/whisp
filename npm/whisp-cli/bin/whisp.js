@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Runs the native whisp binary that npm installed for this Mac's chip.
+// Runs the native whisp binary that npm installed for this computer.
 "use strict";
 const { spawn } = require("child_process");
 const fs = require("fs");
@@ -7,12 +7,12 @@ const fs = require("fs");
 const pkg = `whisp-cli-${process.platform}-${process.arch}`;
 let bin;
 try {
-  bin = require.resolve(`${pkg}/bin/whisp`);
+  bin = require.resolve(`${pkg}/bin/whisp${process.platform === "win32" ? ".exe" : ""}`);
 } catch {
-  const hint =
-    process.platform === "darwin"
-      ? `The package ${pkg} is missing. Reinstall without --omit=optional or --no-optional:\n  npm install -g whisp-cli`
-      : `whisp runs on macOS only (this is ${process.platform}-${process.arch}).`;
+  const built = ["darwin-arm64", "darwin-x64", "linux-x64", "win32-x64"].includes(`${process.platform}-${process.arch}`);
+  const hint = built
+    ? `The package ${pkg} is missing. Reinstall without --omit=optional or --no-optional:\n  npm install -g whisp-cli`
+    : `there is no whisp for ${process.platform}-${process.arch}: it runs on macOS, and on Linux and Windows with an Intel or AMD processor.`;
   console.error(`whisp: ${hint}`);
   process.exit(1);
 }

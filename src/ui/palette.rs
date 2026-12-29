@@ -58,7 +58,8 @@ pub(crate) struct Item {
 }
 
 fn item(group: &'static str, icon: &'static str, title: impl Into<String>, detail: impl Into<String>, keys: &'static str, cmd: Cmd) -> Item {
-    Item { icon, title: title.into(), detail: detail.into(), keys, group, cmd }
+    let detail = detail.into();
+    Item { icon, title: title.into(), detail: crate::os::here(&detail).into_owned(), keys, group, cmd }
 }
 
 impl App {
@@ -318,7 +319,7 @@ impl App {
                         self.notify_tone(help, Tone::Info);
                     }
                 }
-                None => self.notify_tone("macOS permissions are all set", Tone::Good),
+                None => self.notify_tone("Everything whisp needs is allowed", Tone::Good),
             },
         }
         if self.input != Input::None && !matches!(self.input, Input::ModelFilter | Input::NoteFilter) {

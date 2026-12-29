@@ -370,9 +370,8 @@ fn sync_in(places: &Places, folder: &Path, people: bool, now: i64) -> Result<Cha
 }
 
 fn new_id() -> Result<String> {
-    use std::io::Read;
     let mut b = [0u8; 4];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+    getrandom::fill(&mut b).context("no random number")?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -411,7 +410,7 @@ pub fn sync_command(cfg: &Config, config_file: Option<&Path>, folder: Option<Pat
     }
     println!("synced with {}: {changed}", folder.display());
     if !people {
-        println!("Voices and people stay on this Mac (add --people to carry them; the folder then holds voiceprints).");
+        println!("Voices and people stay on this computer (add --people to carry them; the folder then holds voiceprints).");
     }
     println!("A running whisp looks at the folder every {} minutes. Changed shortcuts apply from its next start.", EVERY.as_secs() / 60);
     Ok(())
@@ -446,7 +445,7 @@ pub fn export(config_file: Option<&Path>, file: &Path, people: bool) -> Result<(
     let entries: Entries = local.into_iter().map(|(k, v)| (k, Entry { at, value: Some(v) })).collect();
     let n = entries.len();
     write_whole(file, &serde_json::to_string_pretty(&Setup { whisp_setup: VERSION, mac: "export".into(), entries })?)?;
-    println!("wrote {} ({n} entries). On the other Mac: whisp import {}", file.display(), file.display());
+    println!("wrote {} ({n} entries). On the other computer: whisp import {}", file.display(), file.display());
     if people {
         println!("It holds voiceprints of people you named: send it only to yourself.");
     }
@@ -459,7 +458,7 @@ pub fn import(config_file: Option<&Path>, file: &Path, people: bool) -> Result<(
     let (local, _) = collect(&places, people)?;
     let changed = apply(&places, &local, &read_setup(file)?.entries, people)?;
     println!("{changed}. Restart whisp to use it.");
-    println!("Not carried, set them on this Mac: AWS profile or model server, folders, and whether the agent is on.");
+    println!("Not carried, set them on this computer: AWS profile or model server, folders, and whether the agent is on.");
     Ok(())
 }
 

@@ -22,6 +22,19 @@ Mac, with nothing sent anywhere.
 
 ## In an office
 
+**What starts it.** Only its name, the key, or the app's button.
+
+- **The name.** The small speech model that listens all day is told to expect "Hey Wisp", so it also
+  writes that for "Hey Vishesh", "Hi Vishwas" or "Hey, wish me luck". It says how sure it is of each word,
+  and of those it is seldom sure. When it isn't, the bigger model that reads your requests hears the same
+  second or two without being told what to expect, and it starts only if that one writes the name too
+  (`check` in `src/agent/wake.rs`). That takes it about half a second longer; what you say meanwhile is
+  kept. All of it stays on the Mac.
+- **The key.** Right ⌘ is also half of every shortcut you press with it. So nothing sounds or shows until
+  it has been down by itself for a quarter of a second, or was tapped. Another key pressed with it, or a
+  click within the first second, takes the whole thing back, and pressed while ⇧, ⌥ or ⌃ is down it is
+  part of a shortcut from the start. What you say from the moment you press it is still heard.
+
 **Whose words count.** The request belongs to whoever said the name or pressed the key. You need
 not teach it anything first.
 
@@ -296,6 +309,16 @@ mostly with a colleague as loud as the user.
 The name, 90 calls: 69 heard (66 before it was looked for in running talk). Quiet rooms 11 of 11,
 office 23 of 28, loud 16 of 26, whispered 8 of 12, Hindi rooms 11 of 13. No false call in an hour
 of other people's talk, which only shows fewer than about three an hour.
+
+Starting by itself, with computer-made voices, many of them Indian: 1,308 sentences full of words that
+sound like the name ("Hey Vishesh", "Hi, is this the finance team?", "Okay, which slide?"). 2.9 started
+for 143 of them, now 19 do, and most of those are nearly the name ("Hey Wes", "Hey, waste paper", "Okay,
+whisk it"). 2,000 everyday sounds, 2,400 single words and over an hour of ordinary talk did not start it.
+
+The price is a few calls that were heard before. Of 372 in a quiet room 309 are heard, against 330: "Hey
+Wisp" 161 of 186 (168 before), the name alone 49 of 66 (58 before). "Hey Wisp" is the surest way to call it.
+Of 180 calls in simulated offices, in other voices, 139 are heard, against 140. The limits were chosen on
+part of these recordings, so expect a little less in real life.
 
 Short words, six voices: "Stop." was read 6 of 6 times alone and 5 of 6 over a colleague two metres
 away. ruko, ruk jao, bas karo and "ek minute ruko" came out as a stop or a wait 14 of 16 times alone and

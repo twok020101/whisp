@@ -2,7 +2,6 @@
 //! holds the microphone; Google Meet and other calls in a browser by the browser holding it
 //! while one of its windows shows the call's page. Only window titles are looked at for that,
 //! and only while the browser uses the microphone.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code))] // only the Mac lists processes
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -52,6 +51,14 @@ const SITES: &[(&str, &str)] = &[
 pub struct Browser {
     audio: &'static str,
     pub processes: &'static [&'static str],
+}
+
+impl Browser {
+    /// Whether an app is this browser, by its ID.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn is(&self, app_id: &str) -> bool {
+        app_id.to_ascii_lowercase().starts_with(self.audio)
+    }
 }
 
 /// What a Chromium browser's installed web apps run as.
@@ -123,9 +130,25 @@ pub struct CallState {
     pub apps: Vec<AppAudio>,
     pub pids: Vec<i32>,
     pub bundle_ids: Vec<String>,
+    /// Programs with a call's shape (microphone and sound at once) that are none of `apps`: an app
+    /// whisp doesn't know, or a page whose title it can't see. Never recorded on its own; a
+    /// recording started by hand takes it in.
+    pub unknown: Vec<u32>,
 }
 
 impl CallState {
+    /// Adds the programs that may be on a call whisp can't name.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    pub fn with_unknown(mut self, processes: &[AudioProcess]) -> Self {
+        let any = |of: &AudioProcess, does: fn(&AudioProcess) -> bool| processes.iter().any(|p| p.bundle_id == of.bundle_id && does(p));
+        self.unknown = processes
+            .iter()
+            .filter(|p| !self.bundle_ids.contains(&p.bundle_id) && any(p, |p| p.mic) && any(p, |p| p.sound))
+            .map(|p| p.object)
+            .collect();
+        self
+    }
+
     /// The app a call is on, if one is.
     pub fn on_call(&self) -> Option<&AppAudio> {
         let mut on = self.apps.iter().filter(|a| a.starting());
@@ -139,11 +162,9 @@ impl CallState {
         match self.on_call() {
             Some(a) => a.source(),
             // A Teams call may still be joined: its window says nothing until then.
-            None => Source {
-                objects: self.apps.iter().find(|a| a.is_teams()).map(|a| a.objects.clone()).unwrap_or_default(),
-                teams: true,
-                may_ring: false,
-                app: String::new(),
+            None => match self.apps.iter().find(|a| a.is_teams()) {
+                Some(teams) => Source { objects: teams.objects.clone(), teams: true, may_ring: false, app: String::new() },
+                None => Source { objects: self.unknown.clone(), teams: self.unknown.is_empty(), may_ring: false, app: String::new() },
             },
         }
     }
@@ -172,6 +193,7 @@ impl Source {
 }
 
 /// What the browsers' processes with windows are called.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn browser_processes() -> impl Iterator<Item = &'static str> {
     BROWSERS.iter().flat_map(|b| b.processes).copied()
 }
@@ -202,7 +224,7 @@ pub fn call_state(
     };
     let mut taken: Vec<u32> = Vec::new();
     for b in BROWSERS.iter().filter(|_| !sites.is_empty()) {
-        let own: Vec<&AudioProcess> = processes.iter().filter(|p| p.bundle_id.to_ascii_lowercase().starts_with(b.audio)).collect();
+        let own: Vec<&AudioProcess> = processes.iter().filter(|p| b.is(&p.bundle_id)).collect();
         let mic = own.iter().any(|p| p.mic);
         let mut sound = own.iter().any(|p| p.sound);
         let known = seen.0.get(b.audio).copied();
@@ -337,6 +359,16 @@ mod tests {
         assert_eq!(s.on_call(), None);
         assert!(s.source().objects.is_empty());
         assert!(state(&[p(1, "com.microsoft.teams2", true, false)]).on_call().is_some(), "Teams: the microphone is enough");
+    }
+
+    #[test]
+    fn a_call_whisp_cannot_name_is_taken_in_by_hand_only() {
+        let processes = [p(1, "com.google.Chrome", true, true), p(2, "spotify", false, true), p(3, "obs", true, false)];
+        let s = state(&processes).with_unknown(&processes);
+        assert_eq!(s.on_call(), None, "its title says no call");
+        assert_eq!(s.source(), Source { objects: vec![1], teams: false, may_ring: false, app: String::new() });
+        let processes = [p(1, "us.zoom.xos", true, true)];
+        assert!(state(&processes).with_unknown(&processes).unknown.is_empty());
     }
 
     #[test]

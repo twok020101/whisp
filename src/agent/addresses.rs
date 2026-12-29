@@ -276,6 +276,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn what_is_opened_is_looked_at_first() {
         let p = policy();
         for t in [

@@ -1,6 +1,7 @@
 //! Microphone capture, resampling to 16 kHz mono, and audio file decoding.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -12,6 +13,9 @@ pub const WHISPER_RATE: u32 = 16_000;
 
 /// The longest a microphone is waited for before listening anyway.
 const MIC_READY_MAX: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// How soon a microphone that went away is asked for again.
+const LOOK_AT_MIC_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// Mono samples at a known rate, shared between a capture callback and its reader.
 #[derive(Clone)]
@@ -60,7 +64,7 @@ fn opened(ready: &mpsc::Receiver<Result<SharedBuffer>>, within: std::time::Durat
         Ok(buffer) => buffer,
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(anyhow!("microphone thread ended")),
         Err(mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
-            "the microphone did not open in {} seconds. If macOS is asking something on the screen, answer it and try again",
+            "the microphone did not open in {} seconds. If a question is on the screen, answer it and try again",
             within.as_secs()
         )),
     }
@@ -85,18 +89,32 @@ impl MicRecorder {
         let thread = std::thread::Builder::new()
             .name("whisp-mic".into())
             .spawn(move || {
-                let stream = match open_input(wanted.as_deref()) {
-                    Ok((stream, buffer)) => {
-                        let _ = ready_tx.send(Ok(buffer));
-                        stream
-                    }
+                let broken = Arc::new(AtomicBool::new(false));
+                let (stream, buffer) = match open_input_into(wanted.as_deref(), None, broken.clone()) {
+                    Ok(opened) => opened,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
                         return;
                     }
                 };
-                let _ = stop_rx.recv();
-                drop(stream);
+                let _ = ready_tx.send(Ok(buffer.clone()));
+                if cfg!(target_os = "macos") {
+                    let _ = stop_rx.recv();
+                    return;
+                }
+                // Linux and Windows end the stream when the microphone is pulled out or the sound
+                // server starts anew, and what is said after that would be lost.
+                let mut stream = Some(stream);
+                while stop_rx.recv_timeout(LOOK_AT_MIC_EVERY) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    if broken.load(Ordering::Relaxed) {
+                        drop(stream.take());
+                        broken.store(false, Ordering::Relaxed);
+                        match open_input_into(wanted.as_deref(), Some(buffer.clone()), broken.clone()) {
+                            Ok((again, _)) => stream = Some(again),
+                            Err(_) => broken.store(true, Ordering::Relaxed),
+                        }
+                    }
+                }
             })?;
         // Given up, `stop_tx` goes too: a microphone that opens later is closed at once.
         let buffer = opened(&ready_rx, MIC_OPENS_WITHIN)?;
@@ -208,12 +226,23 @@ fn named_input(host: &cpal::Host, wanted: &str) -> Option<cpal::Device> {
 /// The name of the microphone `open_input` would open.
 pub fn input_name(wanted: Option<&str>) -> Option<String> {
     let host = cpal::default_host();
-    wanted.and_then(|w| named_input(&host, w)).or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
+    let named = wanted.and_then(|w| named_input(&host, w));
+    #[cfg(target_os = "linux")]
+    if let Some(name) = crate::platform::microphone_name().filter(|_| named.is_none()) {
+        return Some(name);
+    }
+    named.or_else(|| host.default_input_device()).and_then(|d| d.name().ok())
 }
 
 /// Opens a microphone: the one named, or the system's default input when it is `None` or not
 /// found. The stream records into the buffer until it is dropped.
 pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> {
+    open_input_into(wanted, None, Arc::default())
+}
+
+/// The same, going on with a `buffer` there is already. `broken` is set when the stream ends by
+/// itself.
+fn open_input_into(wanted: Option<&str>, buffer: Option<SharedBuffer>, broken: Arc<AtomicBool>) -> Result<(cpal::Stream, SharedBuffer)> {
     let host = cpal::default_host();
     let device = wanted
         .and_then(|w| named_input(&host, w))
@@ -226,8 +255,14 @@ pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> 
     log::info!("microphone: {} ({rate} Hz)", device.name().unwrap_or_else(|_| "unnamed".into()));
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
-    let buffer = SharedBuffer::new(rate);
-    let err_fn = |e| log::warn!("microphone stream error: {e}");
+    let buffer = buffer.unwrap_or_else(|| SharedBuffer::new(rate));
+    // Linux reports a lost sound server thousands of times a second.
+    let err_fn = move |e| {
+        if !broken.swap(true, Ordering::Relaxed) {
+            log::warn!("microphone stream error: {e}");
+        }
+    };
+    let push = move |b: &SharedBuffer, heard: Vec<f32>| if b.rate == rate { b.push(&heard) } else { b.push(&resample(&heard, rate, b.rate)) };
 
     // Only the first channel is kept: on a stereo mic both carry the same voice, and some
     // interfaces carry it on the first input only.
@@ -236,7 +271,7 @@ pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> 
             let b = buffer.clone();
             device.build_input_stream(
                 &config,
-                move |data: &[f32], _| b.push(&first_channel(data, channels, |s| s)),
+                move |data: &[f32], _| push(&b, first_channel(data, channels, |s| s)),
                 err_fn,
                 None,
             )?
@@ -246,7 +281,7 @@ pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> 
             device.build_input_stream(
                 &config,
                 move |data: &[i16], _| {
-                    b.push(&first_channel(data, channels, |s| s as f32 / i16::MAX as f32))
+                    push(&b, first_channel(data, channels, |s| s as f32 / i16::MAX as f32))
                 },
                 err_fn,
                 None,
@@ -257,7 +292,7 @@ pub fn open_input(wanted: Option<&str>) -> Result<(cpal::Stream, SharedBuffer)> 
             device.build_input_stream(
                 &config,
                 move |data: &[i32], _| {
-                    b.push(&first_channel(data, channels, |s| s as f32 / i32::MAX as f32))
+                    push(&b, first_channel(data, channels, |s| s as f32 / i32::MAX as f32))
                 },
                 err_fn,
                 None,

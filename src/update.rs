@@ -58,7 +58,7 @@ pub enum Install {
 }
 
 pub fn install_kind(exe: &Path) -> Install {
-    let s = exe.to_string_lossy();
+    let s = exe.to_string_lossy().replace('\\', "/");
     if s.contains(".app/Contents/") {
         Install::App
     } else if s.contains("/node_modules/whisp-cli") {
@@ -100,9 +100,13 @@ pub async fn install(to: Version) -> Result<String> {
     match this_install()? {
         Install::Npm | Install::App => {
             let spec = format!("whisp-cli@{to}");
-            let out = tokio::task::spawn_blocking(move || std::process::Command::new("npm").args(["install", "-g", "--ignore-scripts", &spec]).output())
-                .await?
-                .context("running npm (is Node.js on your PATH?)")?;
+            let out = tokio::task::spawn_blocking(move || {
+                let aside = Aside::make_way()?;
+                let out = crate::os::npm().args(["install", "-g", "--ignore-scripts", &spec]).output();
+                drop(aside);
+                out.context("running npm (is Node.js on your PATH?)")
+            })
+            .await??;
             if !out.status.success() {
                 let err = String::from_utf8_lossy(&out.stderr);
                 let hint = if err.contains("EACCES") { " (npm's global folder needs admin rights: run `sudo npm install -g whisp-cli@latest`)" } else { "" };
@@ -125,37 +129,103 @@ pub async fn install(to: Version) -> Result<String> {
     }
 }
 
-/// Downloads the release archive for this Mac, checks that the binary inside is signed by whoever
-/// signed this one, runs and reports the right version, then swaps it in place (a rename, so a running whisp keeps working).
-async fn replace_binary(path: &Path, to: Version) -> Result<()> {
-    let arch = match std::env::consts::ARCH {
+/// What the release calls the build for a system, and how it is packed.
+fn archive(os: &str, arch: &str, to: Version) -> Result<String> {
+    let arch = match arch {
         "aarch64" => "arm64",
         "x86_64" => "x64",
         other => bail!("no whisp release for {other}"),
     };
-    let url = format!("{RELEASES_URL}/v{to}/whisp-{to}-darwin-{arch}.tar.gz");
+    Ok(match os {
+        "macos" => format!("whisp-{to}-darwin-{arch}.tar.gz"),
+        "windows" => format!("whisp-{to}-windows-{arch}.zip"),
+        other => format!("whisp-{to}-{other}-{arch}.tar.gz"),
+    })
+}
+
+/// The running whisp, moved out of the way of the one that takes its place. Windows neither
+/// overwrites nor deletes a program that is running (npm then leaves the old one behind), but it
+/// lets it be moved. Elsewhere a running program is no obstacle, and this does nothing.
+struct Aside {
+    moved: Option<(PathBuf, PathBuf)>,
+}
+
+/// How the names of moved programs start, in whisp's data folder.
+const OLD: &str = "whisp-old-";
+
+impl Aside {
+    fn make_way() -> Result<Self> {
+        if !cfg!(windows) || cfg!(test) {
+            return Ok(Self { moved: None });
+        }
+        let exe = std::env::current_exe().context("finding the whisp binary")?;
+        Self::move_away(&exe, &crate::config::data_dir())
+    }
+
+    fn move_away(exe: &Path, to: &Path) -> Result<Self> {
+        std::fs::create_dir_all(to)?;
+        let old = to.join(format!("{OLD}{}.exe", std::process::id()));
+        std::fs::rename(exe, &old).with_context(|| format!("{} is in use: stop whisp and update it by hand", exe.display()))?;
+        Ok(Self { moved: Some((exe.to_owned(), old)) })
+    }
+}
+
+impl Drop for Aside {
+    /// Puts it back if nothing took its place.
+    fn drop(&mut self) {
+        if let Some((exe, old)) = &self.moved {
+            if !exe.exists() {
+                if let Err(e) = std::fs::rename(old, exe) {
+                    log::warn!("could not put {} back: {e}", exe.display());
+                }
+            }
+        }
+    }
+}
+
+/// Deletes programs an update moved away. One that still runs stays until next time.
+pub fn tidy() {
+    if cfg!(windows) {
+        tidy_in(&crate::config::data_dir());
+    }
+}
+
+fn tidy_in(dir: &Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if f.file_name().to_string_lossy().starts_with(OLD) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
+/// Downloads the release archive for this computer, checks that the binary inside is signed by whoever
+/// signed this one, runs and reports the right version, then swaps it in place (a rename, so a running whisp keeps working).
+async fn replace_binary(path: &Path, to: Version) -> Result<()> {
+    let name = archive(std::env::consts::OS, std::env::consts::ARCH, to)?;
+    let url = format!("{RELEASES_URL}/v{to}/{name}");
     let dir = path.parent().context("binary has no folder")?;
     let work = dir.join(format!(".whisp-update-{}", std::process::id()));
     std::fs::create_dir_all(&work).with_context(|| format!("cannot write next to {} (no permission?)", path.display()))?;
     let result = async {
         let resp = reqwest::get(&url).await?;
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            bail!("the {to} release has no build for this Mac yet; try again later");
+            bail!("the {to} release has no build for {} yet; try again later", crate::os::here("this Mac"));
         }
         let bytes = resp.error_for_status()?.bytes().await?;
-        let archive = work.join("whisp.tar.gz");
+        let archive = work.join(&name);
         std::fs::write(&archive, &bytes)?;
-        let status = std::process::Command::new("tar").arg("-xzf").arg(&archive).arg("-C").arg(&work).status()?;
+        let status = crate::os::tar().arg("-xf").arg(&archive).arg("-C").arg(&work).status()?;
         if !status.success() {
             bail!("could not unpack {url}");
         }
-        let new = work.join("whisp");
+        let new = work.join(format!("whisp{}", std::env::consts::EXE_SUFFIX));
         crate::signer::check(&new, path)?;
         let out = std::process::Command::new(&new).arg("--version").output().context("running the new whisp")?;
         let said = String::from_utf8_lossy(&out.stdout);
         if !said.contains(&to.to_string()) {
             bail!("the downloaded whisp says \"{}\", not {to}", said.trim());
         }
+        let _aside = Aside::make_way()?;
         std::fs::rename(&new, path).with_context(|| format!("replacing {}", path.display()))?;
         Ok(())
     }
@@ -205,6 +275,7 @@ pub fn plan(settings: &Update, current: Version, latest: Version, install: &Inst
 /// The check whisp runs in the background (UI and `whisp run`): at most once per
 /// `check_hours`, then installs or announces a newer version. Never fails loudly.
 pub async fn background(settings: Update) {
+    tidy();
     if settings.auto == "off" {
         return;
     }
@@ -303,6 +374,49 @@ mod tests {
         assert!(matches!(install_kind(Path::new("/Users/k/whisp/target/release/whisp")), Install::Dev(_)));
         assert!(matches!(install_kind(Path::new("/usr/local/bin/whisp")), Install::Binary(_)));
         assert_eq!(install_kind(Path::new("/Applications/Whisp.app/Contents/Helpers/whisp")), Install::App);
+        let npm = Path::new(r"\\?\C:\Users\k\AppData\Roaming\npm\node_modules\whisp-cli\node_modules\whisp-cli-win32-x64\bin\whisp.exe");
+        assert_eq!(install_kind(npm), Install::Npm);
+        assert!(matches!(install_kind(Path::new(r"D:\whisp\target\release\whisp.exe")), Install::Dev(_)));
+    }
+
+    #[test]
+    fn each_system_has_its_archive() {
+        let v = Version(3, 0, 1);
+        assert_eq!(archive("macos", "aarch64", v).unwrap(), "whisp-3.0.1-darwin-arm64.tar.gz");
+        assert_eq!(archive("linux", "x86_64", v).unwrap(), "whisp-3.0.1-linux-x64.tar.gz");
+        assert_eq!(archive("windows", "x86_64", v).unwrap(), "whisp-3.0.1-windows-x64.zip");
+        assert!(archive("linux", "riscv64", v).is_err());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_running_program_makes_way_and_comes_back() {
+        let dir = std::env::temp_dir().join(format!("whisp-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (bin, data) = (dir.join("bin"), dir.join("data"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("whisp.exe");
+        std::fs::copy(Path::new(&std::env::var_os("SystemRoot").unwrap()).join(r"System32\ping.exe"), &exe).unwrap();
+        let mut running = std::process::Command::new(&exe).args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn().unwrap();
+
+        drop(Aside::move_away(&exe, &data).unwrap());
+        assert!(exe.exists(), "npm failed: the old one is back");
+
+        // Without it this is what fails.
+        assert!(std::fs::remove_file(&exe).is_err());
+        let aside = Aside::move_away(&exe, &data).unwrap();
+        std::fs::remove_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(&exe, "the new one").unwrap();
+        drop(aside);
+        assert_eq!(std::fs::read(&exe).unwrap(), b"the new one");
+        assert!(running.try_wait().unwrap().is_none(), "and the old one still runs");
+
+        running.kill().unwrap();
+        running.wait().unwrap();
+        tidy_in(&data);
+        assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! whisp: local dictation and meeting notes for macOS. Speech is transcribed on the Mac; only
-//! text goes to your organization's model.
+//! whisp: local dictation and meeting notes for macOS, Windows and Linux. Speech is transcribed on the
+//! computer; only text goes to your organization's model.
 
 mod agent;
 mod app;
@@ -10,6 +10,7 @@ mod background;
 mod calls;
 mod callview;
 mod config;
+mod control;
 mod diarize;
 mod dictionary;
 mod dictation;
@@ -33,6 +34,7 @@ mod models;
 mod notes;
 mod naming;
 mod notes_mcp;
+mod os;
 mod overlay;
 mod peer;
 mod permissions;
@@ -74,14 +76,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
 use crate::config::Config;
 use crate::stt::{Options, Transcriber};
 
 #[derive(Parser)]
-#[command(name = "whisp", version, about = "Local dictation and meeting notes for macOS")]
+#[command(name = "whisp", version, about = "Local dictation and meeting notes")]
 struct Cli {
     /// Config file (default ~/.config/whisp/config.toml).
     #[arg(long, global = true)]
@@ -195,7 +197,7 @@ enum Command {
         #[arg(long)]
         check: bool,
     },
-    /// Keep the same dictionary and settings on your Macs through a folder they all see
+    /// Keep the same dictionary and settings on your computers through a folder they all see
     /// (iCloud Drive, OneDrive, a git checkout). Without a folder: sync now with the one set.
     Sync {
         folder: Option<PathBuf>,
@@ -209,7 +211,7 @@ enum Command {
         #[arg(long, conflicts_with_all = ["folder", "people", "no_people"])]
         off: bool,
     },
-    /// Write your dictionary and settings to a file, for another Mac.
+    /// Write your dictionary and settings to a file, for another computer.
     Export {
         #[arg(default_value = "whisp-setup.json")]
         file: PathBuf,
@@ -217,7 +219,7 @@ enum Command {
         #[arg(long)]
         people: bool,
     },
-    /// Read a file made by `whisp export`. What it has wins; what only this Mac has stays.
+    /// Read a file made by `whisp export`. What it has wins; what only this computer has stays.
     Import {
         file: PathBuf,
         /// Take the voiceprints and people in it too.
@@ -292,6 +294,13 @@ enum Command {
     },
     /// Stop whisp running in the background.
     Stop,
+    /// Start dictating in the whisp that is running, or finish: for a keyboard shortcut of your
+    /// desktop's own, where whisp cannot see the keyboard.
+    #[cfg(not(target_os = "macos"))]
+    Dictate,
+    /// Start recording a meeting in the whisp that is running, or stop and write its notes.
+    #[cfg(not(target_os = "macos"))]
+    Record,
     /// The agent's natural voice: status, download, or say something.
     Voice {
         #[command(subcommand)]
@@ -620,6 +629,9 @@ fn real_main(cli: Cli) -> Result<()> {
             for a in &state.apps {
                 println!("  {}: microphone {}, sound {}", a.app, if a.mic { "on" } else { "off" }, if a.sound { "on" } else { "off" });
             }
+            if !state.unknown.is_empty() {
+                println!("  a program whisp doesn't know: microphone on, sound on (a recording you start takes it in)");
+            }
             println!("processes: {}", if state.bundle_ids.is_empty() { "none using audio".into() } else { state.bundle_ids.join(", ") });
             println!("pids: {:?}", state.pids);
             Ok(())
@@ -648,6 +660,7 @@ fn real_main(cli: Cli) -> Result<()> {
         }
         Command::Export { file, people } => setup::export(cli.config.as_deref(), &file, people),
         Command::Import { file, people } => setup::import(cli.config.as_deref(), &file, people),
+        Command::Ask { .. } | Command::Agent { .. } if !agent::AVAILABLE => bail!(agent::NOT_HERE),
         Command::Ask { text, say } => agent::ask(cfg.clone(), &text.join(" "), say, runtime()),
         Command::Agent { what } => agent::command(&cfg, cli.config.as_deref(), &what),
         Command::ProbeApps => {
@@ -708,6 +721,10 @@ fn real_main(cli: Cli) -> Result<()> {
             background::stop()
         }
         Command::Stop => background::stop(),
+        #[cfg(not(target_os = "macos"))]
+        Command::Dictate => control::send("dictate").map(|_| ()),
+        #[cfg(not(target_os = "macos"))]
+        Command::Record => control::send("meeting").map(|said| println!("{said}")),
         Command::Voice { action } => voice_command(action.unwrap_or(VoiceAction::Status)),
         Command::AgentMcp { socket } => agent::mcp::bridge(&socket),
         Command::Mcp { action: None } => notes_mcp::serve(cfg.meeting.notes_dir.clone()),
@@ -838,7 +855,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
     let shortcuts = Arc::new(shortcuts);
     // The agent can be switched on and off later from whisp's window.
     let agent = agent::Switch::new(stt.clone(), runtime(), shortcuts.clone());
-    if cfg.agent.enabled {
+    if cfg.agent.enabled && agent::AVAILABLE {
         match agent.start(cfg.clone()) {
             Ok(Some(problem)) => log::warn!("{problem}"),
             Ok(None) => {}
@@ -866,6 +883,34 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
             }
         })?;
     }
+    let toggle_meeting = |manual: &meeting::Manual| {
+        manual.toggle(|r| match r {
+            Ok(_) => {} // the recorder logs where the note went
+            Err(e) => log::error!("meeting not saved: {e:#}"),
+        })
+    };
+    if !cfg!(target_os = "macos") {
+        let (manual, keys, quit) = (manual.clone(), key_tx.clone(), quit.clone());
+        let listening = control::listen(move |word| match word {
+            // A tap of the dictation key: starts hands-free dictation, or ends the one in progress.
+            "dictate" => {
+                keys.send(platform::KeyEvent::Down).and_then(|()| keys.send(platform::KeyEvent::Up)).context("dictation is not running")?;
+                Ok("listening, or finishing what you said".into())
+            }
+            "meeting" => Ok(match toggle_meeting(&manual)? {
+                meeting::Toggled::Started(t) => format!("recording \"{t}\". `whisp record` again stops it"),
+                _ => "finishing the meeting: writing its notes".into(),
+            }),
+            "stop" => {
+                quit.store(true, Ordering::Relaxed);
+                Ok("stopping".into())
+            }
+            other => anyhow::bail!("this whisp does not know \"{other}\""),
+        });
+        if let Err(e) = listening {
+            log::warn!("`whisp dictate` and `whisp record` will not reach this whisp: {e:#}");
+        }
+    }
     {
         let manual = manual.clone();
         std::thread::Builder::new().name("whisp-shortcuts".into()).spawn(move || {
@@ -874,10 +919,7 @@ fn start_background(cfg: &Arc<Config>, config_file: Option<PathBuf>, meetings: b
                     platform::Hit::Dictation(k) => {
                         let _ = key_tx.send(k);
                     }
-                    platform::Hit::Meeting => match manual.toggle(|r| match r {
-                        Ok(_) => {} // the recorder logs where the note went
-                        Err(e) => log::error!("meeting not saved: {e:#}"),
-                    }) {
+                    platform::Hit::Meeting => match toggle_meeting(&manual) {
                         Ok(meeting::Toggled::Started(t)) => log::info!("● recording \"{t}\": press the meeting shortcut again to stop", t = crate::logfile::private(&t)),
                         Ok(meeting::Toggled::Stopping) => log::info!("finishing the meeting: writing notes…"),
                         Ok(meeting::Toggled::Widened) => {} // `toggle` never widens
@@ -939,8 +981,13 @@ fn leave(code: i32) -> ! {
         // SAFETY: _exit only ends the process; output was flushed above.
         unsafe { _exit(code) }
     }
-    #[cfg(not(unix))]
-    std::process::exit(code)
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        // SAFETY: ends this process only, as `_exit` does; output was flushed above.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        std::process::exit(code)
+    }
 }
 
 static WATCHER: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
@@ -1091,9 +1138,9 @@ fn run_serve(cfg: Arc<Config>, meetings: bool) -> Result<()> {
     // Started by Whisp.app: go when the app goes, even if it was killed without a word. An
     // engine left behind would lose the app as its "responsible" process, and macOS would then
     // judge Input Monitoring and the rest by the engine alone, which nobody can allow.
-    let app_parent = std::env::var_os("WHISP_APP").map(|_| std::os::unix::process::parent_id());
+    let app_parent = std::env::var_os("WHISP_APP").map(|_| os::parent_id());
     while !quit.load(Ordering::Relaxed) && !serve::QUIT.load(Ordering::Relaxed) {
-        if app_parent.is_some_and(|p| std::os::unix::process::parent_id() != p) {
+        if app_parent.is_some_and(|p| os::parent_id() != p) {
             log::info!("Whisp.app has gone; stopping");
             break;
         }
@@ -1152,6 +1199,11 @@ fn doctor(cfg: &Config) -> Result<()> {
         let p = cfg.models.dir.join(&f.name);
         println!("{} model   {}", ok(p.exists()), p.display());
     }
+    #[cfg(not(target_os = "macos"))]
+    match stt::graphics_card() {
+        Some((_, name)) => println!("✓ speech runs on {name}"),
+        None => println!("  speech runs on the processor: no graphics card with a Vulkan driver, so text takes longer"),
+    }
     match platform::call_state(&cfg.meeting.apps) {
         Ok(s) => println!("✓ call detection works (in a call: {})", s.on_call().map_or("no", |a| a.app.as_str())),
         Err(e) => println!("✗ call detection: {e:#}"),
@@ -1160,7 +1212,9 @@ fn doctor(cfg: &Config) -> Result<()> {
         Ok(l) => println!("  text model: {} (run `whisp test-llm` to check access)", l.describe()),
         Err(e) => println!("✗ text model: {e:#}"),
     }
-    if cfg.agent.enabled {
+    if !agent::AVAILABLE {
+        println!("  no agent here: {}", agent::NOT_HERE);
+    } else if cfg.agent.enabled {
         let brain = match cfg.agent.brain.as_str() {
             "bedrock" => "Bedrock".to_owned(),
             _ => match agent::claude_code::find_exe() {

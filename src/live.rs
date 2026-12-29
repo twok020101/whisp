@@ -15,7 +15,8 @@ use crate::audio::{self, SharedBuffer, WHISPER_RATE};
 use crate::config::Config;
 use crate::focus::{self, Focus};
 use crate::stt::{self, Options, Transcriber};
-use crate::{dictionary, overlay, status};
+use crate::dictation::alone;
+use crate::{dictionary, overlay, platform, status};
 
 const TICK: Duration = Duration::from_millis(100);
 /// The preview transcribes at most this much of the most recent audio, so it stays quick.
@@ -150,12 +151,14 @@ pub struct Session {
 }
 
 impl Session {
-    /// Starts the meter (and the preview when `[dictation] live_preview` is on).
+    /// Starts the meter (and the preview when `[dictation] live_preview` is on). `pressed`: the key
+    /// went down then, and chimes unless it was for another shortcut.
     pub fn start(
         cfg: &Config,
         buffer: SharedBuffer,
         stt: Arc<Transcriber>,
         id: u64,
+        pressed: Option<Instant>,
         auto_stop: Sender<AutoStop>,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -163,12 +166,12 @@ impl Session {
         let partial = Arc::new(Mutex::new(String::new()));
         let stop_after = cfg.dictation.auto_stop_seconds;
         let quieter_db = cfg.dictation.only_my_voice.then_some(cfg.dictation.background_db);
-        let show_overlay = cfg.dictation.overlay;
+        let (show_overlay, sounds) = (cfg.dictation.overlay, cfg.dictation.sounds);
         {
             let (stop, hands_free, partial, buffer) = (stop.clone(), hands_free.clone(), partial.clone(), buffer.clone());
             std::thread::Builder::new()
                 .name("whisp-meter".into())
-                .spawn(move || meter(buffer, stop, hands_free, partial, stop_after, quieter_db, show_overlay, id, auto_stop))
+                .spawn(move || meter(buffer, stop, hands_free, partial, stop_after, quieter_db, show_overlay, sounds, id, pressed, auto_stop))
                 .ok();
         }
         if cfg.dictation.live_preview {
@@ -206,7 +209,10 @@ fn meter(
     stop_after: f32,
     quieter_db: Option<f32>,
     show_overlay: bool,
+    sounds: bool,
     id: u64,
+    // The key that may turn out to be another shortcut's.
+    mut pressed: Option<Instant>,
     auto_stop: Sender<AutoStop>,
 ) {
     let mut read = 0usize;
@@ -233,7 +239,13 @@ fn meter(
             _ => None,
         };
         status::set_auto_stop_in(countdown);
-        if show_overlay {
+        if pressed.is_some_and(|at| alone(at, free, Instant::now())) && !stop.load(Ordering::Relaxed) {
+            pressed = None;
+            if sounds {
+                platform::play_sound("Tink");
+            }
+        }
+        if show_overlay && pressed.is_none() {
             overlay::show_unless(&stop, &overlay::State {
                 phase: overlay::Phase::Listening,
                 text: partial.lock().map(|p| p.clone()).unwrap_or_default(),
@@ -423,7 +435,7 @@ mod tests {
         let buffer = SharedBuffer::new(rate);
         let stt = Arc::new(Transcriber::new("/nonexistent".into(), "/nonexistent".into(), 0));
         let (tx, rx) = std::sync::mpsc::channel();
-        let session = Session::start(&cfg, buffer.clone(), stt, 7, tx);
+        let session = Session::start(&cfg, buffer.clone(), stt, 7, None, tx);
         session.hands_free.store(true, Ordering::Relaxed);
         let tone = move |secs: f32, amp: f32| -> Vec<f32> {
             (0..(secs * rate as f32) as usize).map(|i| amp * (i as f32 * 0.07).sin() * if i % 1600 < 800 { 1.0 } else { 0.6 }).collect()

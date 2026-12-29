@@ -1,10 +1,11 @@
 //! Who signed a program. whisp's releases are all signed with one certificate, so the engine can tell
 //! whisp's own programs from others (`peer.rs`), and an update from something else in its place.
 
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use anyhow::{bail, Result};
+
+use crate::os::UnixStream;
 
 /// A certificate, as its bytes.
 type Certificate = Vec<u8>;

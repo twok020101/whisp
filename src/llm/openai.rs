@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -235,11 +235,11 @@ fn base_url(setting: &str) -> Result<Url> {
     let s = setting.trim().trim_end_matches('/');
     let s = s.strip_suffix("/chat/completions").unwrap_or(s).trim_end_matches('/');
     if s.is_empty() {
-        bail!("llm.provider is \"openai\" but [llm] base_url is empty. Ollama on this Mac is http://localhost:11434/v1");
+        bail!("llm.provider is \"openai\" but [llm] base_url is empty. Ollama on this computer is http://localhost:11434/v1");
     }
     let mut url = Url::parse(s).with_context(|| format!("[llm] base_url \"{s}\" is not a web address"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        bail!("[llm] base_url must start with https:// (or http:// for this Mac)");
+        bail!("[llm] base_url must start with https:// (or http:// for this computer)");
     }
     if !url.username().is_empty() || url.password().is_some() {
         bail!("[llm] base_url holds a name or password. Use api_key_env or api_key_command for the key");
@@ -289,8 +289,8 @@ fn key_from_env(name: &str) -> Result<String> {
 
 /// Runs the user's own command and returns what it prints. Its output never goes in an error.
 fn key_from_command(command: &str) -> Result<String> {
-    let mut cmd = Command::new("/bin/sh");
-    cmd.args(["-c", command]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut cmd = crate::os::shell(command);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(env) = shell::login_env() {
         cmd.envs(env);
     }
@@ -522,7 +522,7 @@ impl Provider for OpenAi {
 
     fn describe(&self) -> String {
         match &self.inner.base {
-            Ok(u) if is_this_mac(u) => format!("a model on this Mac ({})", host_label(u)),
+            Ok(u) if is_this_mac(u) => format!("a model on {} ({})", crate::os::here("this Mac"), host_label(u)),
             Ok(u) => format!("OpenAI-compatible server at {}", host_label(u)),
             Err(e) => e.clone(),
         }
@@ -630,7 +630,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let count = dir.join("n");
         let (url, got) = server(vec![says("One."), refuses(401, "token expired"), says("Two.")]);
-        let p = provider(&url, |c| c.api_key_command = format!("echo x >> '{0}'; echo token-$(wc -l < '{0}' | tr -d ' ')", count.display()));
+        // How many times it was asked, in each system's shell.
+        let p = provider(&url, |c| {
+            c.api_key_command = if cfg!(windows) {
+                format!("(echo x)>>\"{0}\" & for /f %n in ('%SystemRoot%\\System32\\find.exe /c /v \"\" ^< \"{0}\"') do @echo token-%n", count.display())
+            } else {
+                format!("echo x >> '{0}'; echo token-$(wc -l < '{0}' | tr -d ' ')", count.display())
+            }
+        });
         assert_eq!(p.clean("one", &[]).unwrap(), "One.");
         assert_eq!(p.clean("two", &[]).unwrap(), "Two.");
         let keys: Vec<_> = got.iter().map(|g| g.auth.unwrap()).collect();

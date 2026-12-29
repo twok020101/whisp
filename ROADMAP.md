@@ -24,7 +24,8 @@ it finds out by itself how that app shows who speaks. Wanted:
 
 - An optional notice pasted into the meeting chat, saying the call is being transcribed.
 - More languages for meetings, beyond English and Hindi.
-- Windows.
+- On [Linux and Windows](docs/linux-and-windows.md): an app window, names from Teams, and the voice agent.
+  Shortcuts and pasting on Wayland, through the desktop's own portals.
 - A notarised download and a Homebrew cask. Both need a paid Apple Developer account; the npm
   install works without one ([why](docs/faq.md#why-isnt-whisp-notarised)).
 

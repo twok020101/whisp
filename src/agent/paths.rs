@@ -234,6 +234,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn a_path_leads_where_the_mac_takes_it() {
         for (text, to) in [
             ("~", "/Users/me"),
@@ -253,6 +254,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(windows, ignore = "the agent is not on Windows yet")]
     fn places_that_matter_are_known() {
         let home = Path::new("/Users/me");
         for p in ["/Users/me/.zshrc", "/Users/me/Library/LaunchAgents/a.plist", "/users/ME/library/Preferences/x", "/etc/hosts", "/Applications/A.app", "/Users/me/Projects/a/.git/hooks/pre-commit", ".zshrc", "a/.git/config"] {

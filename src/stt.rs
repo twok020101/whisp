@@ -19,6 +19,130 @@ use whisper_rs::{
 use crate::audio::WHISPER_RATE;
 use crate::focus::Joined;
 
+/// The downloads for Linux and Windows are made for processors with these (Intel since 2013, AMD
+/// since 2015). On an older one whisper.cpp would end whisp on the spot, without a word.
+#[cfg(all(target_arch = "x86_64", not(target_os = "macos")))]
+fn processor_will_do() -> Result<()> {
+    use std::is_x86_feature_detected as has;
+    if has!("avx2") && has!("fma") && has!("f16c") && has!("bmi2") {
+        return Ok(());
+    }
+    bail!("this computer's processor is too old to turn speech into text: whisp needs one with AVX2 (Intel since 2013, AMD since 2015)")
+}
+
+#[cfg(not(all(target_arch = "x86_64", not(target_os = "macos"))))]
+fn processor_will_do() -> Result<()> {
+    Ok(())
+}
+
+/// The graphics card to listen with: its place among whisper.cpp's, and its name. One with memory of
+/// its own comes before the one inside the processor. None: the processor does the work.
+#[cfg(not(target_os = "macos"))]
+pub fn graphics_card() -> Option<&'static (c_int, String)> {
+    extern "C" {
+        fn ggml_backend_dev_count() -> usize;
+        fn ggml_backend_dev_get(index: usize) -> *mut c_void;
+        fn ggml_backend_dev_type(device: *mut c_void) -> c_int;
+        fn ggml_backend_dev_description(device: *mut c_void) -> *const std::ffi::c_char;
+    }
+    const OWN_MEMORY: c_int = 1;
+    const INSIDE_THE_PROCESSOR: c_int = 2;
+    static CARD: OnceLock<Option<(c_int, String)>> = OnceLock::new();
+    if CARD_FAILED.load(Ordering::Relaxed) {
+        return None;
+    }
+    CARD.get_or_init(|| {
+        // SAFETY: the devices whisper.cpp found stay as they are until whisp ends.
+        let devices = (0..unsafe { ggml_backend_dev_count() }).map(|i| unsafe { ggml_backend_dev_get(i) });
+        let cards = devices.map(|d| (d, unsafe { ggml_backend_dev_type(d) })).filter(|(_, kind)| [OWN_MEMORY, INSIDE_THE_PROCESSOR].contains(kind));
+        let (place, (card, _)) = cards.enumerate().min_by_key(|(_, (_, kind))| *kind)?;
+        let name = unsafe { std::ffi::CStr::from_ptr(ggml_backend_dev_description(card)) };
+        Some((place as c_int, name.to_string_lossy().into_owned()))
+    })
+    .as_ref()
+}
+
+/// The graphics card couldn't take the speech model: the processor does the work until whisp ends.
+#[cfg(not(target_os = "macos"))]
+static CARD_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// The card helps, but not enough to listen to anything twice: those inside older processors.
+#[cfg(not(target_os = "macos"))]
+static CARD_SLOW: AtomicBool = AtomicBool::new(false);
+
+/// What the shortest window may take before a card counts as slow. A meeting is up to ten of them
+/// for every 15 seconds, when both sides talk and each phrase is asked for its language first.
+#[cfg(not(target_os = "macos"))]
+const SLOW: Duration = Duration::from_millis(800);
+
+/// Has the card listen to two made-up sounds. The driver makes its programs for the first one, which
+/// your first words would have to wait for; the second tells how fast it is.
+#[cfg(not(target_os = "macos"))]
+fn warm_up(state: &mut whisper_rs::WhisperState, own: bool) -> Option<Duration> {
+    let length = WINDOWS[0].0 as usize * WHISPER_RATE as usize;
+    // SAFETY: it only sets a number for this thread.
+    unsafe { whisp_set_lang_audio_ctx(if own { window(length) } else { 0 }) };
+    let mut listen = |pitch: f32| {
+        let hum: Vec<f32> = (0..length).map(|i| (i as f32 * pitch).sin() * 0.1).collect();
+        let started = Instant::now();
+        state.pcm_to_mel(&hum, threads() as usize).and_then(|_| state.lang_detect(0, threads() as usize)).ok()?;
+        Some(started.elapsed())
+    };
+    listen(0.05)?;
+    listen(0.1)
+}
+
+/// Loads a model, on the graphics card when there is one and it fits.
+fn load(path: &str, own: bool) -> Result<WhisperContext> {
+    #[cfg(target_os = "macos")]
+    let _ = own;
+    let open = |card: Option<c_int>| {
+        let mut params = WhisperContextParameters::default();
+        // Made for graphics cards: on a processor it took a tenth longer.
+        params.flash_attn(cfg!(target_os = "macos") || card.is_some());
+        if cfg!(not(target_os = "macos")) {
+            params.use_gpu(card.is_some()).gpu_device(card.unwrap_or(0));
+        }
+        WhisperContext::new_with_params(path, params).map_err(|e| anyhow!("loading the speech model: {e}"))
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some((place, name)) = graphics_card() {
+        // A state is what it needs to listen, and may be what doesn't fit.
+        if let Some((ctx, mut state)) = open(Some(*place)).ok().and_then(|c| c.create_state().ok().map(|s| (c, s))) {
+            let took = warm_up(&mut state, own).unwrap_or_default();
+            let slow = took > if own { SLOW } else { 3 * SLOW }; // another model listens to 30 seconds, not 10
+            CARD_SLOW.store(slow, Ordering::Relaxed);
+            log::info!("speech runs on {name}{}, {} ms for a sentence", if slow { ", a slow one" } else { "" }, took.as_millis());
+            return Ok(ctx);
+        }
+        log::warn!("the speech model doesn't fit on {name}: the processor does the work");
+        CARD_FAILED.store(true, Ordering::Relaxed);
+    }
+    open(None)
+}
+
+/// Listening costs next to nothing, so it may be done more than once. Not so on a processor, which
+/// needs about as long as people talk, or on a slow graphics card.
+pub fn quick() -> bool {
+    #[cfg(target_os = "macos")]
+    return true;
+    #[cfg(not(target_os = "macos"))]
+    return graphics_card().is_some() && !CARD_SLOW.load(Ordering::Relaxed);
+}
+
+/// A meeting is read in stretches that fit the shortest window, and each is listened to once, for its
+/// language and its words together (patches/whisper.cmake). Only without a quick graphics card: with one,
+/// a longer stretch and the voice detector's cut are worth listening twice.
+fn listens_once(own: bool) -> bool {
+    own && !quick()
+}
+
+/// How much of a meeting's waiting audio to read now. A stretch costs the same however short it is
+/// where it is listened to once, so what would only begin another one waits for more.
+pub fn worth_reading(samples: usize) -> usize {
+    if quick() { samples } else { crate::focus::filling(samples, WINDOWS[0].0) }
+}
+
 /// One piece of recognised speech, timed relative to the audio it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Piece {
@@ -29,6 +153,8 @@ pub struct Piece {
     pub lang: String,
     /// Mean token probability Whisper gave this piece, 0–1.
     pub confidence: f32,
+    /// Each word as Whisper wrote it, and how sure it was of that word, 0–1.
+    pub words: Vec<(String, f32)>,
 }
 
 #[derive(Clone, Copy)]
@@ -84,6 +210,8 @@ pub struct Transcriber {
     hindi_missed: tokio::sync::Notify,
     /// How much Hindi that was so far, in samples.
     hindi_heard: std::sync::atomic::AtomicUsize,
+    /// See `first_try_only`.
+    first_try_only: bool,
 }
 
 struct Loaded {
@@ -107,7 +235,16 @@ impl Transcriber {
             hindi: OnceLock::new(),
             hindi_missed: Default::default(),
             hindi_heard: Default::default(),
+            first_try_only: false,
         }
+    }
+
+    /// What Whisper isn't happy with it writes again, up to five times, each time more of a guess,
+    /// and it calls itself surer of a guess than of what it heard. A model that is asked how sure
+    /// it is should not.
+    pub fn first_try_only(mut self) -> Self {
+        self.first_try_only = true;
+        self
     }
 
     /// With a second model for the Hindi in a meeting, used from the moment its file is there.
@@ -205,14 +342,12 @@ impl Transcriber {
                     model.display()
                 );
             }
+            processor_will_do()?;
             let started = Instant::now();
             let path = model.to_str().ok_or_else(|| anyhow!("model path is not UTF-8"))?;
-            let mut params = WhisperContextParameters::default();
-            params.flash_attn(true);
-            let ctx = WhisperContext::new_with_params(path, params)
-                .map_err(|e| anyhow!("loading the speech model: {e}"))?;
-            log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
             let own = model.file_name().is_some_and(|n| n == crate::config::SPEECH_MODEL);
+            let ctx = load(path, own)?;
+            log::info!("speech model loaded in {:.1}s", started.elapsed().as_secs_f32());
             *guard = Some(Loaded { ctx, own, last_used: Instant::now() });
         }
         Ok(guard.as_mut().expect("loaded above"))
@@ -254,13 +389,23 @@ impl Transcriber {
         let mut state =
             loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        let once = opts.vad && listens_once(loaded.own);
+        if once && has_voice(&self.vad_model, samples) == Some(false) {
+            return Ok(Some(Vec::new()));
+        }
         let lang: String = if opts.language == "auto" {
-            self.pick_language(&mut state, samples, loaded.own, false).to_owned()
+            self.pick_language(&mut state, samples, loaded.own, once).to_owned()
         } else {
             opts.language.to_owned()
         };
         if stop.load(Ordering::Relaxed) {
             return Ok(None); // finding the language takes as long as listening does
+        }
+        if once && opts.language == "auto" && lang == "hi" {
+            let hindi = self.for_hindi(samples.len());
+            if !std::ptr::eq(hindi, self) {
+                return hindi.read(samples, &Options { language: "hi", ..*opts }, prompted, stop);
+            }
         }
         params.set_language(Some(&lang));
         params.set_detect_language(false);
@@ -271,13 +416,18 @@ impl Transcriber {
         params.set_print_realtime(false);
         params.set_print_timestamps(false);
         params.set_suppress_blank(true);
-        params.set_n_threads(threads());
-        let short = if loaded.own && !opts.vad { window(samples.len()) } else { 0 };
+        params.set_n_threads(if once { threads_beside_a_call() } else { threads() });
+        if self.first_try_only {
+            params.set_temperature_inc(0.0);
+        }
+        let short = if loaded.own && (!opts.vad || once) { window(samples.len()) } else { 0 };
+        let timed = short == 0 || once;
         if short > 0 {
             params.set_audio_ctx(short);
             // The model writes its times as if the window were 30 seconds, so a sentence that ends
-            // half way looked like the end of the clip, and Whisper left out the rest.
-            params.set_no_timestamps(true);
+            // half way looked like the end of the clip, and Whisper left out the rest. Only the
+            // builds that listen once put them right (patches/whisper.cmake).
+            params.set_no_timestamps(!timed);
         }
         let written = |w: &[String]| {
             let lead = if loaded.own && opts.i_use && lang == "en" { lead_in(w) } else { "" };
@@ -293,7 +443,7 @@ impl Transcriber {
             params.set_initial_prompt(&prompt);
         }
         let vad_path = self.vad_model.to_str().map(str::to_owned);
-        if opts.vad {
+        if opts.vad && !once {
             if let Some(path) = vad_path.as_deref().filter(|_| self.vad_model.exists()) {
                 params.set_vad_model_path(Some(path));
                 let mut vad = WhisperVadParams::new();
@@ -321,8 +471,8 @@ impl Transcriber {
         let mut pieces = Vec::new();
         for seg in state.as_iter() {
             let text = seg.to_str_lossy().map(|t| whole_letters(t.trim())).unwrap_or_default();
-            let n = seg.n_tokens();
-            let probs: Vec<f32> = (0..n).filter_map(|i| seg.get_token(i)).map(|t| t.token_probability()).collect();
+            let tokens = || (0..seg.n_tokens()).filter_map(|i| seg.get_token(i));
+            let probs: Vec<f32> = tokens().map(|t| t.token_probability()).collect();
             let confidence = if probs.is_empty() { 0.0 } else { probs.iter().sum::<f32>() / probs.len() as f32 };
             if text.is_empty() || seg.no_speech_probability() > 0.8 {
                 continue;
@@ -342,19 +492,24 @@ impl Transcriber {
             if opts.i_use && is_sentence_echo(&text, opts.words) {
                 continue;
             }
-            let (start_ms, end_ms) = if short > 0 {
+            let (start_ms, end_ms) = if !timed {
                 (0, samples.len() as u64 * 1000 / u64::from(WHISPER_RATE)) // one piece, no times
             } else {
                 (seg.start_timestamp().max(0) as u64 * 10, seg.end_timestamp().max(0) as u64 * 10)
             };
+            // (What comes after the last word in the token list are times and marks, not text.)
+            let written = tokens().filter(|t| t.token_id() < loaded.ctx.token_eot());
+            let words = words(written.map(|t| (t.to_str_lossy().unwrap_or_default().into_owned(), t.token_probability())));
             pieces.push(Piece {
                 confidence,
+                words,
                 start_ms,
                 end_ms,
                 text,
                 lang: lang.clone(),
             });
         }
+        log::debug!("read {:.1} s of sound in {:.1} s", samples.len() as f32 / WHISPER_RATE as f32, loaded.last_used.elapsed().as_secs_f32());
         loaded.last_used = Instant::now();
         Ok(Some(without_repeats(pieces)))
     }
@@ -364,9 +519,8 @@ impl Transcriber {
     /// is transcribed by itself: heard as one, English among Hindi came out in Hindi letters and
     /// Hindi among English was translated or left out.
     pub fn transcribe_mixed(&self, audio: &Joined, opts: &Options) -> Result<Vec<Piece>> {
-        let runs = if opts.language == "auto" { self.languages(&audio.samples)? } else { vec![(0..audio.samples.len(), opts.language)] };
         let mut out = Vec::new();
-        for (run, language) in runs {
+        for (run, language) in self.stretches(&audio.samples, opts.language)? {
             let part = audio.part(run);
             let back = |ms: u64| part.original(ms as usize * WHISPER_RATE as usize / 1000) as u64 * 1000 / u64::from(WHISPER_RATE);
             // whisp's own model is half a model tuned on many languages and half Whisper as it
@@ -378,14 +532,22 @@ impl Transcriber {
         Ok(out)
     }
 
-    /// The stretches of `samples` in one language each.
-    fn languages(&self, samples: &[f32]) -> Result<Vec<(Range<usize>, &'static str)>> {
+    /// The stretches of `samples` to read one by one, each in one language, or in "auto" where `read`
+    /// finds it.
+    fn stretches<'a>(&self, samples: &[f32], language: &'a str) -> Result<Vec<(Range<usize>, &'a str)>> {
         let mut guard = self.state.lock().map_err(|_| anyhow!("model lock poisoned"))?;
         let loaded = self.ensure_loaded(&mut guard)?;
         loaded.last_used = Instant::now();
+        if listens_once(loaded.own) {
+            return Ok(crate::focus::clips(samples, WINDOWS[0].0).into_iter().map(|r| (r, language)).collect());
+        }
+        if language != "auto" {
+            return Ok(vec![(0..samples.len(), language)]);
+        }
         let mut state = loaded.ctx.create_state().map_err(|e| anyhow!("creating whisper state: {e}"))?;
         // Another model listens to 30 seconds for every phrase: too much work, so it is asked once.
-        let phrases = if loaded.own { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
+        // So is any model without a graphics card.
+        let phrases = if loaded.own && quick() { crate::focus::phrases(samples) } else { std::iter::once(0..samples.len()).collect() };
         let picks = phrases.into_iter().map(|r| {
             let lang = self.pick_language(&mut state, &samples[r.clone()], loaded.own, true);
             (r, lang)
@@ -398,6 +560,23 @@ impl Transcriber {
         let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
         recent.filter(|(_, at)| *at >= since).map(|(lang, _)| lang)
     }
+}
+
+/// Puts the pieces Whisper writes words in together: a word is as sure as all of its pieces are.
+/// A comma or full stop belongs to the word before it and says nothing about how sure that is.
+fn words(tokens: impl Iterator<Item = (String, f32)>) -> Vec<(String, f32)> {
+    let mut words: Vec<(String, f32)> = Vec::new();
+    for (text, sure) in tokens {
+        let sure = if text.chars().any(char::is_alphanumeric) { sure } else { 1.0 };
+        match words.last_mut().filter(|_| !text.starts_with(' ')) {
+            Some((word, all)) => {
+                word.push_str(&text);
+                *all *= sure;
+            }
+            None => words.push((text.trim_start().to_owned(), sure)),
+        }
+    }
+    words
 }
 
 /// Whisper's question "should I give up?", answered from the `AtomicBool` it was given.
@@ -427,6 +606,12 @@ extern "C" {
 
 fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| n.get().min(8) as i32).unwrap_or(4)
+}
+
+/// Leaves the call a core of its own. whisper.cpp's threads wait for the slowest of them: with one
+/// of four cores taken by something else, four needed 13.5 seconds where three needed 9.
+fn threads_beside_a_call() -> i32 {
+    std::thread::available_parallelism().map(|n| (n.get() - 1).clamp(1, 8) as i32).unwrap_or(4)
 }
 
 /// How long a clip's speech must be, and how far ahead one language must be, for "auto" to trust
@@ -470,11 +655,15 @@ impl Transcriber {
     fn pick_language(&self, state: &mut whisper_rs::WhisperState, samples: &[f32], own: bool, phrase: bool) -> &'static str {
         let speech = speech_only(samples);
         let seconds = speech.len() as f32 / WHISPER_RATE as f32;
+        // On a processor the clip as it is, unless most of it is silence: then reading it needs no
+        // second listening.
+        let threads = if listens_once(own) && phrase { threads_beside_a_call() } else { threads() } as usize;
+        let heard = if !quick() && 2 * speech.len() > samples.len() { samples } else { &speech };
         // SAFETY: it only sets a number for this thread.
-        unsafe { whisp_set_lang_audio_ctx(if own { window(speech.len()) } else { 0 }) };
+        unsafe { whisp_set_lang_audio_ctx(if own { window(heard.len()) } else { 0 }) };
         let probs = state
-            .pcm_to_mel(&speech, threads() as usize)
-            .and_then(|_| state.lang_detect(0, threads() as usize))
+            .pcm_to_mel(heard, threads)
+            .and_then(|_| state.lang_detect(0, threads))
             .map(|(_, p)| p);
         let p = match probs {
             Ok(p) => p,
@@ -796,6 +985,13 @@ mod tests {
     }
 
     #[test]
+    fn a_word_is_as_sure_as_its_pieces() {
+        let tokens = [(" Hey", 0.9), (" W", 0.5), ("isp", 0.8), (",", 0.1), (" open", 1.0), (".", 0.2)];
+        let words = words(tokens.into_iter().map(|(t, p)| (t.to_owned(), p)));
+        assert_eq!(words, [("Hey".to_owned(), 0.9), ("Wisp,".to_owned(), 0.4), ("open.".to_owned(), 1.0)]);
+    }
+
+    #[test]
     fn too_many_hints_lose_the_last_ones() {
         let words: Vec<String> = (0..50).map(|i| format!("w{i}")).collect();
         let room = |n: usize| move |w: &[String]| w.len() <= n;
@@ -824,7 +1020,7 @@ mod tests {
 
     #[test]
     fn words_heard_twice_are_written_once() {
-        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8 };
+        let piece = |start_ms, end_ms, text: &str| Piece { start_ms, end_ms, text: text.into(), lang: "hi".into(), confidence: 0.8, words: Vec::new() };
         let first = piece(3060, 3220, "प्लस फिर पहले मैं सोच रही थी कि flatmates देखूँ पर flatmates में भी");
         let again = piece(3220, 9840, "पहले मैं सोच रही थी कि flatmates देखूँ, बट flatmates में भी आगे है।");
         let before = piece(1020, 3060, "ये समझ नहीं आ रहा।");
@@ -963,7 +1159,7 @@ mod tests {
 
     #[test]
     fn join_keeps_order() {
-        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into(), confidence: 0.5 };
+        let p = |t: &str| Piece { start_ms: 0, end_ms: 0, text: t.into(), lang: "en".into(), confidence: 0.5, words: Vec::new() };
         assert_eq!(join_text(&[p("Hello"), p("world.")]), "Hello world.");
         assert_eq!(mean_confidence(&[p("Hello"), p("world.")]), 0.5);
     }

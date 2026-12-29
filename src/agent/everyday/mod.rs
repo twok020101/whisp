@@ -1,5 +1,6 @@
 //! The errands people run every day, as ready-made steps: find a file, play a song, write a
-//! mail, message someone on Teams or Slack, read what is new there.
+//! mail, message someone on Teams or Slack, read what is new there, set the brightness, use one of
+//! the Mac's own shortcuts.
 //!
 //! The model can do each of these with the general tools, but it has to work out the way first:
 //! look at a window, plan, look again. That is three to six round trips for something that is the
@@ -18,6 +19,7 @@ pub mod guides;
 pub mod mail;
 pub mod music;
 pub mod said;
+pub mod system;
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -60,6 +62,15 @@ pub enum Errand {
     Player { command: String },
     /// up, down, mute, unmute, or a number from 0 to 100.
     Volume { to: String },
+    /// up, down, or a number from 0 to 100.
+    Brightness { to: String },
+    /// Something the Mac does itself in every app, by its name in `system::ACTIONS`.
+    System {
+        #[serde(rename = "do")]
+        name: String,
+    },
+    /// Any other key combination, pressed as said.
+    Keys { combo: String },
     /// Search the web, or YouTube, in the browser.
     Search {
         what: String,
@@ -89,20 +100,23 @@ pub fn spec() -> Spec {
         name: "everyday",
         description: "Everyday errands as ready-made steps, done in ONE call. Always use this for them instead of `ui`, `applescript` or `look`; fall back on those only when it says it could not. action:\n\
 - file {name, kind?, open?}: find a file by words of its name, anywhere in their folders; opens it with open:true, else shows it in Finder and says where it is.\n\
-- play {what, app?}: a song, artist, album or mood on Spotify, YouTube Music or Apple Music (their own player unless they named one). player {command: pause|resume|next|previous}. volume {to: up|down|mute|unmute|0-100}.\n\
+- play {what, app?}: a song, artist, album or mood on Spotify, YouTube Music or Apple Music (their own player unless they named one). player {command: pause|resume|next|previous}. volume {to: up|down|mute|unmute|0-100}. brightness {to: up|down|0-100}: the screen's.\n\
+- system {do}: something the Mac does itself, in every app: screenshots, desktops and windows (window_* moves the window in front), Spotlight, Control Center, lock_screen, sleep and so on; also desktop_1 to desktop_9. It uses the keys the user has for it. whisp asks before sleep, log_out, restart and shut_down. keys {combo}: any other shortcut they name, like \"cmd+shift+5\" (cmd, shift, ctrl, option, fn).\n\
 - search {what, on: google|youtube}.\n\
 - mail {to:[…], cc?, subject, body, send?}: a new mail on screen, addressed, as a draft; to takes addresses or names. mail {reply:true or reply_all:true, body}: a reply to the mail that is open. send:true only when they asked to send it: whisp then reads out who it goes to, asks, and sends after their yes.\n\
 - message {to, text, app?}: a Teams or Slack message to one person. whisp opens the chat, types it, asks with the person's full name, and sends after their yes. Give the final text, written as the user would say it to that person.\n\
 - read {app: teams|slack, from?}: what is new in the app, or the chat with one person.",
         schema: json!({"type":"object","properties":{
-            "action":{"type":"string","enum":["file","play","player","volume","search","mail","message","read"]},
+            "action":{"type":"string","enum":["file","play","player","volume","brightness","system","keys","search","mail","message","read"]},
             "name":{"type":"string"},
             "kind":{"type":"string","enum":["excel","powerpoint","pdf","word","image","folder","any"]},
             "open":{"type":"boolean"},
             "what":{"type":"string"},
             "app":{"type":"string"},
             "command":{"type":"string","enum":["pause","resume","next","previous"]},
-            "to":{"description":"message: the person. mail: a list of addresses or names. volume: up, down, mute, unmute or a number.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
+            "do":{"type":"string","enum":system_names()},
+            "combo":{"type":"string"},
+            "to":{"description":"message: the person. mail: a list of addresses or names. volume: up, down, mute, unmute or a number. brightness: up, down or a number.","anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}]},
             "on":{"type":"string","enum":["google","youtube"]},
             "text":{"type":"string"},
             "from":{"type":"string"},
@@ -116,6 +130,11 @@ pub fn spec() -> Spec {
     }
 }
 
+fn system_names() -> Vec<String> {
+    let desktops = system::DESKTOPS.map(|n| format!("desktop_{n}"));
+    system::ACTIONS.iter().map(|a| a.name.to_owned()).chain(desktops).collect()
+}
+
 /// Whether this call only looks: nothing opens, plays, is typed or sent.
 pub fn only_reads(input: &Value) -> bool {
     input.get("action").and_then(Value::as_str) == Some("read") && input.get("from").and_then(Value::as_str).is_none_or(|f| f.trim().is_empty())
@@ -124,7 +143,7 @@ pub fn only_reads(input: &Value) -> bool {
 /// Whether what an errand gave back may hold words others wrote. A file's name counts as the
 /// Mac's own, as it does for `ls`; who a mail or a message went to is read off the window.
 pub fn from_outside(input: &Value) -> bool {
-    !matches!(input.get("action").and_then(Value::as_str), Some("file" | "search" | "player" | "volume"))
+    !matches!(input.get("action").and_then(Value::as_str), Some("file" | "search" | "player" | "volume" | "brightness" | "system" | "keys"))
 }
 
 impl Toolbox {
@@ -142,6 +161,9 @@ impl Toolbox {
             Errand::Play { what, app } => self.play(what.trim(), app),
             Errand::Player { command } => self.player(command),
             Errand::Volume { to } => self.volume(to),
+            Errand::Brightness { to } => self.brightness(to),
+            Errand::System { name } => self.system(name),
+            Errand::Keys { combo } => self.press_keys(combo),
             Errand::Search { what, on } => self.search_web(what, on),
             Errand::Mail(mail) => self.mail(mail),
             Errand::Message { to, text, app } => self.message(to, text, app),
@@ -309,6 +331,9 @@ mod tests {
             json!({"action":"play","what":"tum hi ho"}),
             json!({"action":"player","command":"pause"}),
             json!({"action":"volume","to":"up"}),
+            json!({"action":"brightness","to":"40"}),
+            json!({"action":"system","do":"mission_control"}),
+            json!({"action":"keys","combo":"cmd+shift+5"}),
             json!({"action":"search","what":"x","on":"youtube"}),
             json!({"action":"mail","to":["asha@example.com"],"subject":"Hi","body":"There"}),
             json!({"action":"mail","to":"asha@example.com","subject":"Hi","body":"There"}),
@@ -329,6 +354,7 @@ mod tests {
         // Opening a chat marks it as read, and changes what is on screen.
         assert!(!only_reads(&json!({"action":"read","app":"teams","from":"Asha"})));
         assert!(!only_reads(&json!({"action":"message","to":"Asha","text":"hi"})));
+        assert!(!only_reads(&json!({"action":"brightness","to":"up"})) && !only_reads(&json!({"action":"system","do":"lock_screen"})));
         assert!(!only_reads(&json!({})));
     }
 
@@ -343,7 +369,7 @@ mod tests {
         seen.forget();
         // The question which Asha is meant shows names from the window.
         assert!(b.tools.call("everyday", &json!({"action":"message","to":"Asha","text":"Hi","app":"teams"})).error && seen.outside());
-        for (action, outside) in [("read", true), ("play", true), ("mail", true), ("message", true), ("file", false), ("volume", false), ("", true)] {
+        for (action, outside) in [("read", true), ("play", true), ("mail", true), ("message", true), ("file", false), ("volume", false), ("system", false), ("", true)] {
             assert_eq!(from_outside(&json!({ "action": action })), outside, "{action}");
         }
         std::fs::remove_dir_all(&b.dir).unwrap();

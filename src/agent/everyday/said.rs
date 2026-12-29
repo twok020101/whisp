@@ -4,7 +4,7 @@
 //! wrong thing before anyone could stop it. Everything else is the model's, which has the same
 //! errands as a tool.
 
-use super::Errand;
+use super::{system, Errand};
 
 /// A window a request is about, so that it can be read before the model is asked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub fn read(text: &str) -> Option<Errand> {
         return None;
     }
     // Everything after "saying" is the message, down to a "please" at the end of it.
-    message(all).or_else(|| player(said)).or_else(|| volume(said)).or_else(|| web(said)).or_else(|| play(said)).or_else(|| file(said))
+    message(all).or_else(|| player(said)).or_else(|| volume(said)).or_else(|| brightness(said)).or_else(|| system(said)).or_else(|| keys(said)).or_else(|| web(said)).or_else(|| play(said)).or_else(|| file(said))
 }
 
 fn player(said: Said) -> Option<Errand> {
@@ -142,12 +142,78 @@ fn volume(said: Said) -> Option<Errand> {
     if let Some((to, _)) = [("up", UP), ("down", DOWN), ("mute", MUTE), ("unmute", UNMUTE)].iter().find(|(_, ways)| said.is(ways)) {
         return Some(Errand::Volume { to: (*to).into() });
     }
+    if said.is(&["full volume", "volume full", "max volume", "maximum volume", "volume to the max"]) {
+        return Some(Errand::Volume { to: "100".into() });
+    }
     let level = said.after_any(&[
         &["set", "the", "volume", "to"], &["set", "volume", "to"], &["turn", "the", "volume", "to"], &["put", "the", "volume", "at"], &["put", "the", "volume", "to"], &["volume", "to"], &["volume", "at"], &["volume"],
     ])?;
-    let level = level.before(&["percent"]).unwrap_or(level);
-    let [n] = level.words else { return None };
-    n.low.parse::<u8>().ok().filter(|n| *n <= 100).map(|n| Errand::Volume { to: n.to_string() })
+    percent(level).map(|to| Errand::Volume { to })
+}
+
+/// A number from 0 to 100, and nothing else.
+fn percent(said: Said) -> Option<String> {
+    let said = said.before_any(&[&["percent"], &["per", "cent"]]).unwrap_or(said);
+    let [n] = said.words else { return None };
+    n.low.parse::<u8>().ok().filter(|n| *n <= 100).map(|n| n.to_string())
+}
+
+fn brightness(said: Said) -> Option<Errand> {
+    const UP: &[&str] = &[
+        "brightness up", "turn up the brightness", "turn the brightness up", "turn brightness up", "increase the brightness", "increase brightness", "increase the screen brightness", "increase screen brightness", "raise the brightness",
+        "brighter", "make it brighter", "make the screen brighter", "make my screen brighter", "brighten the screen", "brightness badhao", "brightness badha do", "screen ki brightness badhao", "brightness बढ़ाओ", "brightness बढ़ा दो", "ब्राइटनेस बढ़ाओ",
+    ];
+    const DOWN: &[&str] = &[
+        "brightness down", "turn down the brightness", "turn the brightness down", "turn brightness down", "decrease the brightness", "decrease brightness", "decrease the screen brightness", "decrease screen brightness", "reduce the brightness",
+        "reduce brightness", "reduce the screen brightness", "lower the brightness", "lower brightness", "dim the screen", "dim my screen", "dim the display", "make the screen dimmer", "make the screen darker", "brightness kam karo", "brightness kam kar do",
+        "screen ki brightness kam karo", "brightness कम करो", "brightness कम कर दो", "ब्राइटनेस कम करो",
+    ];
+    const FULL: &[&str] = &["full brightness", "brightness full", "max brightness", "maximum brightness", "brightness to the max", "set the brightness to maximum", "set brightness to maximum", "set the brightness to full", "brightness full karo", "brightness full kar do"];
+    const LOWEST: &[&str] = &["lowest brightness", "minimum brightness", "min brightness", "set the brightness to minimum", "set brightness to minimum"];
+    if let Some((to, _)) = [("up", UP), ("down", DOWN), ("100", FULL), ("0", LOWEST)].iter().find(|(_, ways)| said.is(ways)) {
+        return Some(Errand::Brightness { to: (*to).into() });
+    }
+    let level = said.after_any(&[
+        &["set", "the", "brightness", "to"], &["set", "the", "brightness", "at"], &["set", "brightness", "to"], &["set", "the", "screen", "brightness", "to"], &["set", "screen", "brightness", "to"], &["turn", "the", "brightness", "to"],
+        &["put", "the", "brightness", "at"], &["put", "the", "brightness", "to"], &["screen", "brightness"], &["brightness", "to"], &["brightness", "at"], &["brightness"],
+    ])?;
+    percent(level).map(|to| Errand::Brightness { to })
+}
+
+fn system(said: Said) -> Option<Errand> {
+    let named = |name: &str| Some(Errand::System { name: name.into() });
+    if let Some(action) = system::ACTIONS.iter().find(|a| said.is(a.says)) {
+        return named(action.name);
+    }
+    let rest = said.after_any(&[&["go", "to", "desktop"], &["switch", "to", "desktop"], &["show", "desktop"], &["desktop"], &["go", "to", "space"]])?;
+    let [n] = rest.words else { return None };
+    const NUMBERS: &[&str] = &["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    let n = NUMBERS.iter().position(|w| *w == n.low).map(|i| i as i32 + 1).or_else(|| n.low.parse().ok()).filter(|n| system::DESKTOPS.contains(n))?;
+    named(&format!("desktop_{n}"))
+}
+
+/// "Press command shift 5": modifiers and one key, by name.
+fn keys(said: Said) -> Option<Errand> {
+    let rest = said.after_any(&[&["press"], &["hit"]])?;
+    let words: Vec<&str> = rest.words.iter().map(|w| w.low.as_str()).filter(|w| *w != "plus" && *w != "and").collect();
+    let (key, mods) = words.split_last()?;
+    let mods = mods
+        .iter()
+        .map(|m| match *m {
+            "command" | "cmd" => Some("cmd"),
+            "control" | "ctrl" => Some("ctrl"),
+            "option" | "alt" => Some("option"),
+            "shift" => Some("shift"),
+            "function" | "fn" | "globe" => Some("fn"),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if mods.is_empty() {
+        return None;
+    }
+    let combo = format!("{}+{key}", mods.join("+"));
+    crate::agent::uiplan::parse_keys(&combo).ok()?;
+    Some(Errand::Keys { combo })
 }
 
 /// "Message Asha on Teams saying I'll be late": a name, and the words themselves. Anything
@@ -393,6 +459,66 @@ mod tests {
         assert_eq!(read("set volume to 40 percent"), volume("40"));
         // A call's microphone, a slide, and a level that isn't one.
         for more in ["mute", "next", "stop", "volume 400"] {
+            assert_eq!(read(more), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn the_brightness_has_its_phrases_and_its_number() {
+        let brightness = |c: &str| Some(Errand::Brightness { to: c.into() });
+        assert_eq!(read("Can you increase the brightness?"), brightness("up"));
+        assert_eq!(read("Brightness kam karo."), brightness("down"));
+        assert_eq!(read("brightness बढ़ाओ"), brightness("up"));
+        assert_eq!(read("Set the brightness to 40%."), brightness("40"));
+        assert_eq!(read("brightness 70 percent"), brightness("70"));
+        assert_eq!(read("full brightness"), brightness("100"));
+        for more in ["brightness 400", "what's the brightness?", "increase the brightness of this photo", "set the brightness to normal", "make the logo brighter"] {
+            assert_eq!(read(more), None, "{more}");
+        }
+    }
+
+    #[test]
+    fn what_the_mac_does_itself_is_asked_for_in_whole_phrases() {
+        let system = |c: &str| Some(Errand::System { name: c.into() });
+        for (said, name) in [
+            ("Take a screenshot.", "screenshot"),
+            ("Lock my screen please", "lock_screen"),
+            ("laptop lock karo", "lock_screen"),
+            ("Can you show the desktop?", "show_desktop"),
+            ("Open Mission Control", "mission_control"),
+            ("Switch back to the last app", "previous_app"),
+            ("put this window on the left", "window_left"),
+            ("Go to desktop 2", "desktop_2"),
+            ("switch to desktop three", "desktop_3"),
+            ("dim the keyboard", "keyboard_light_down"),
+            ("Shut down my laptop", "shut_down"),
+        ] {
+            assert_eq!(read(said), system(name), "{said}");
+        }
+        // To whisp, to a server, to a file, or more than one thing.
+        for more in ["go to sleep", "sleep", "restart", "restart the server", "log out", "lock it", "shut down the docker containers", "take a screenshot and send it to Asha", "desktop 12", "open the desktop files", "hide this row"] {
+            assert!(!matches!(read(more), Some(Errand::System { .. })), "{more}: {:?}", read(more));
+        }
+    }
+
+    #[test]
+    fn a_phrase_means_one_thing_only() {
+        let mut seen = std::collections::HashMap::new();
+        for action in system::ACTIONS {
+            for says in action.says {
+                assert_eq!(read(says), Some(Errand::System { name: action.name.into() }), "\"{says}\" is read as something else");
+                assert_eq!(seen.insert(*says, action.name), None, "\"{says}\" is there twice");
+            }
+        }
+    }
+
+    #[test]
+    fn named_keys_are_pressed_as_said() {
+        let keys = |c: &str| Some(Errand::Keys { combo: c.into() });
+        assert_eq!(read("Press Command-Shift-5"), keys("cmd+shift+5"));
+        assert_eq!(read("press control plus up"), keys("ctrl+up"));
+        assert_eq!(read("hit command and k"), keys("cmd+k"));
+        for more in ["press enter", "press send", "press command", "press the save button", "press command and tell me what happens"] {
             assert_eq!(read(more), None, "{more}");
         }
     }

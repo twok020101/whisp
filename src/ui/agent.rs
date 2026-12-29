@@ -71,6 +71,10 @@ impl App {
         if self.agent_starting {
             return;
         }
+        if !crate::agent::AVAILABLE {
+            self.notify_tone(format!("Not here yet: {}", crate::agent::NOT_HERE), Tone::Info);
+            return;
+        }
         if let Err(e) = crate::managed::may_change("agent", "enabled") {
             self.notify_tone(format!("Not changed: {e}"), Tone::Warn);
             return;
@@ -202,7 +206,7 @@ impl App {
                 }
             }
             KeyCode::Char('f') => {
-                let _ = std::process::Command::new("open").arg("-R").arg(activity::log().path()).spawn();
+                crate::os::reveal(activity::log().path());
             }
             _ => {}
         }
@@ -241,7 +245,11 @@ impl App {
             .or_else(|| Shortcut::parse(&self.cfg.agent.hotkey).ok())
             .map(|s| key_label(&s));
         let mut how = Vec::new();
-        if on {
+        if !crate::agent::AVAILABLE {
+            how.push(label("Not here yet: "));
+            how.push(label(crate::agent::NOT_HERE));
+            how.push(label("."));
+        } else if on {
             how.push(keycap("space"));
             how.push(label(" talk to it here   "));
             if let Some(k) = &key {

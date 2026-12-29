@@ -1,9 +1,9 @@
-//! macOS integration (shortcuts, paste, call detection and audio, Teams window reading).
-//! Other systems get stubs, so the portable parts build and test anywhere.
+//! What each system does its own way: shortcuts, pasting, call detection, the sound of a call, and
+//! on the Mac reading Teams' window. One module each for macOS, Linux and Windows, with the same
+//! functions; `pc` holds what Linux and Windows share.
 
 /// A global shortcut was used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Hit {
     Dictation(KeyEvent),
     /// Start or stop a meeting recording.
@@ -16,7 +16,6 @@ pub enum Hit {
 
 /// A change of the dictation key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum KeyEvent {
     Down,
     Up,
@@ -24,12 +23,27 @@ pub enum KeyEvent {
     Chord,
 }
 
+mod keys;
+
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(target_os = "macos")]
 pub use mac::*;
 
 #[cfg(not(target_os = "macos"))]
-mod stub;
-#[cfg(not(target_os = "macos"))]
-pub use stub::*;
+mod pc;
+#[cfg(all(feature = "vulkan", not(target_os = "macos")))]
+mod vulkan;
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod desktop;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::*;
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::*;

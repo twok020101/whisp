@@ -140,6 +140,10 @@ impl Toolbox {
             let folders = self.document_folders();
             found = rank(docs::find(name, if kinds(kind).is_some() { kind } else { "" }, &folders, 50), name, kind, &self.home);
         }
+        // Spotlight also knows the folders macOS refused: whisp asks before it goes on into one.
+        for f in found.iter().take(CHOICES) {
+            self.not_refused_before("everyday", &serde_json::json!(f.path.to_string_lossy()))?;
+        }
         let Some(one) = sure(&found) else {
             if found.is_empty() {
                 bail!("there is no file with \"{name}\" in its name. Say so in a few words and ask what else it could be called; a name may also have been misheard.");
@@ -209,6 +213,19 @@ mod tests {
         assert_eq!(place(&all[0], home), "Reports in Documents");
         assert_eq!(place(&all[1], home), "Downloads");
         assert_eq!(place(&home.join("Library/CloudStorage/OneDrive-Acme/Plans/a.pdf"), home), "Plans in OneDrive");
+        std::fs::remove_dir_all(&b.dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_in_a_folder_macos_refused_is_asked_about_first() {
+        let b = bench("files-refused", true, Arc::new(NoScreen));
+        touch(&b.tools.home, "Desktop/atlantis budget.pdf");
+        assert!(b.tools.policy.seen.refused(&json!({"command":"ls ~/Desktop"}), "ls: Desktop: Operation not permitted"));
+        b.front.answer.lock().unwrap().0 = crate::agent::meant::Answer::No;
+        for open in [true, false] {
+            let out = b.tools.call("everyday", &json!({"action":"file","name":"atlantis budget","open":open}));
+            assert!(out.error && out.text.contains("macOS refused") && !out.text.contains("atlantis budget.pdf"), "{out:?}");
+        }
         std::fs::remove_dir_all(&b.dir).unwrap();
     }
 

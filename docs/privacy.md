@@ -6,6 +6,9 @@ and every host it contacts, so you can check it with a network monitor such as L
 LuLu. If you see a connection that is not on this page, that is a bug: please
 [report it](../SECURITY.md).
 
+It says Mac, and all of it holds on Linux and Windows too, where whisp has no voice agent yet. The
+folders have [other names there](linux-and-windows.md#where-things-are).
+
 ## What is sent, and where
 
 | What | Goes to | When |

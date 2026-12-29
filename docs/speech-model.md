@@ -42,14 +42,25 @@ model also works when it listens to less, so whisp gives it just enough:
 | up to 19 seconds | 20 seconds | 0.8 s (1.4 before) |
 | longer | 30 seconds | as before |
 
-The limits were chosen on the recordings above. The final pass over a meeting always gets the full
-30 seconds.
+The limits were chosen on the recordings above. The final pass over a meeting gets the full
+30 seconds, except on a computer without a graphics card (below).
 
 Two things had to change for this. whisper.cpp cut off the table that tells the model where in the
 audio it is; it has to be squeezed to the shorter window instead, or the model repeats itself. whisp
 changes that while it is built ([`patches/whisper.cmake`](../patches/whisper.cmake)). And the model
 writes its time marks as if the window were still 30 seconds, so whisper.cpp could take the end of
 a sentence for the end of the clip and drop the next one. Short windows run without time marks.
+
+### Without a graphics card
+
+On Linux and Windows a processor may have to do all the work, and there every window costs many
+times more: about 6 seconds for the 10 second window and 28 for the full one, on four slow cores.
+So a meeting, or a file, is read there in pieces of up to 8 seconds, each in the short window; its
+time marks are put right for the window's length; and what was heard to tell the language is used for the
+words too, instead of listening twice. A 10 second clip then takes 8.5 seconds instead of 51. A
+piece takes as long however short it is, so in a meeting what would only begin another one waits
+until there is more. Those four cores then need about 15 seconds for every 13 of talk without a pause.
+The price is a mistake now and then where a sentence is cut, since the model hears less around it.
 
 ## Meetings in two languages
 
