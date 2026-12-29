@@ -1,0 +1,45 @@
+name: Install from npm
+
+# Whether `npm install -g whisp-cli` gives a whisp that starts and hears speech, on Linux and Windows.
+# To run by hand after a release (Actions → this → Run workflow). It downloads the published version,
+# never this repo's code.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: [".github/workflows/install.yml"]
+
+permissions: {}
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-latest, windows-latest]   # 22.04 is the oldest it runs on
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: npm install -g whisp-cli
+      - name: It starts, and is the newest version
+        run: |
+          whisp --version
+          [ "$(whisp --version)" = "whisp $(npm view whisp-cli version)" ]
+          whisp doctor
+      - if: runner.os == 'Windows'
+        name: From PowerShell and the Command Prompt too
+        shell: pwsh
+        run: |
+          whisp --version
+          if ($LASTEXITCODE) { exit 1 }
+          cmd /c "whisp --version"
+          exit $LASTEXITCODE
+      - name: It hears speech
+        run: |
+          whisp models pull
+          curl -fsSL -o speech.wav --retry 3 https://github.com/ggml-org/whisper.cpp/raw/v1.8.3/samples/jfk.wav
+          whisp transcribe speech.wav | tee text
+          tr -s '[:space:]' ' ' <text | tr -d '[:punct:]' | grep -qiF "what your country can do for you"
