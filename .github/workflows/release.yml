@@ -340,7 +340,7 @@ jobs:
           owners() { npm view "$1" maintainers --json; }
           ours="$(owners whisp-cli)"
           [ -n "$ours" ]
-          args=(); systems=()
+          args=(); systems=(); sent=()
           for platform in darwin-arm64 darwin-x64 linux-x64 win32-x64; do
             dir="dist/npm-$platform"
             system="${platform%-*}"
@@ -359,7 +359,18 @@ jobs:
             [ -z "$(find "$dir/bin" -type f ! -perm -u+x)" ] || { echo "::error::$dir/bin holds a program that is not executable"; exit 1; }
             [ "$system" != darwin ] || test -s "$dir/app/Whisp.app.tar.gz" || { echo "::error::$dir has no Whisp.app"; exit 1; }
             (cd "$dir" && publish)
+            sent+=("$package")
             [[ " ${systems[*]} " == *" \"$system\" "* ]] || systems+=("\"$system\"")
+          done
+          # npm shows a new version only once it has checked it, which took more than five minutes for
+          # 2.11.0. With whisp-cli out before that, an update brings whisp without its program.
+          for package in "${sent[@]}"; do
+            for _ in {1..180}; do
+              code="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 "https://registry.npmjs.org/$package/$v")"
+              [ "$code" != 200 ] || break
+              sleep 20
+            done
+            [ "$code" = 200 ] || { echo "::error::npm doesn't show $package@$v after an hour. Run this job again once it does: whisp-cli is not out yet"; exit 1; }
           done
           cd npm/whisp-cli
           cp ../../README.md ../../LICENSE .
