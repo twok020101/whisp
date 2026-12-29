@@ -271,7 +271,7 @@ footer span{margin-right:auto}
   <h1>Meeting notes with real names. No bot in the call.</h1>
   <p>whisp is a free, open-source Mac app for dictation and meeting notes. Speech is transcribed on your Mac, and text goes only to the AI you already have.</p>
   <div class="act"><a class="btn" href="#install">Install whisp</a><a class="btn quiet" href="https://github.com/twok020101/whisp">See the code</a></div>
-  <p class="fine">MIT licence. macOS 14.4 or later, Apple Silicon recommended.</p>
+  <p class="fine">MIT licence. macOS 14.4 or later, Apple Silicon recommended. In the terminal on Windows and Linux.</p>
   <p class="fine"><a href="#switch">New in 2.9: meetings that switch between English and Hindi</a></p>
   <div class="gap" id="gap"></div>
 </div>
@@ -443,7 +443,7 @@ footer span{margin-right:auto}
     <div class="cmd"><span>npm install -g whisp-cli</span><button class="copy" type="button">Copy</button></div>
     <div class="cmd"><span>whisp app install</span><button class="copy" type="button">Copy</button></div>
   </div>
-  <p class="lead">Prefer a terminal? Skip the second command and run <code>whisp</code>.</p>
+  <p class="lead">Prefer a terminal, or on Windows or Linux? Skip the second command: run <code>whisp models pull</code> once, then <code>whisp</code>.</p>
 </div>
 </section>
 
@@ -456,7 +456,7 @@ footer span{margin-right:auto}
     <details><summary>Does it work with Zoom, Meet or Slack?</summary><p>Yes. Calls in Teams, Zoom, Google Meet, Slack and Webex are recorded on their own, WhatsApp too once you switch it on, and a shortcut records anything else. Teams has had by far the most use, so please report a call it misses in the others. Names are read from the call's window in those five; elsewhere people appear as Speaker 1 and Speaker 2, unless whisp already knows the voice.</p></details>
     <details><summary>Does the voice agent work in a noisy office?</summary><p>Better than it did, not perfectly. It cuts other people’s words out and no longer waits for the room to go quiet. A colleague as loud as you can still get in, and so can a plain “stop” from the next desk; “carry on” picks the task up again. If you turned the agent on, run <code>whisp agent voice</code> once so it learns your voice.</p></details>
     <details><summary>Is it really free?</summary><p>Yes. whisp is MIT licensed and has no paid version. If you use a hosted model you pay your own provider, and whisp shows an estimate of the cost.</p></details>
-    <details><summary>Is there a Windows version?</summary><p>Not yet. It’s on the <a href="https://github.com/twok020101/whisp/blob/main/ROADMAP.md">roadmap</a> as a later step.</p></details>
+    <details><summary>Does it run on Windows or Linux?</summary><p>Yes, in the terminal: dictation, and notes from your calls and meetings. The app window, everyone’s real name in a call and the voice agent are only on the Mac so far. A graphics card makes it quick; without one, a sentence takes about ten seconds. <a href="https://github.com/twok020101/whisp/blob/main/docs/linux-and-windows.md">What each system has, and what it needs</a>.</p></details>
   </div>
 </div>
 </section>
