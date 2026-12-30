@@ -104,7 +104,9 @@ impl App {
             // often still lit. The time in between tells turns apart best. "vdi-occlusion" and
             // "vdi-dynamic-occlusion" are always there.
             Self::Teams | Self::TeamsWeb => &[("class:vdi-frame-occlusion", 1_600)],
-            Self::Zoom => &[("says:active speaker", 1_200)],
+            // Zoom 7.2.5 (December 2026) draws its frame without saying so anywhere, but keeps
+            // whoever speaks last in the window's list of tiles, about a second after they begin.
+            Self::Zoom => &[("says:active speaker", 1_200), (LAST, 1_600)],
             // Measured on a call in December 2026. The first is the glow around someone's picture,
             // on while they speak; with a camera on there is no picture. The second is the frame
             // of the tile: on one person at a time, moved once a second, until someone else speaks.
@@ -129,6 +131,17 @@ pub fn mark_biggest(people: &mut [(Tile, BTreeSet<String>)], areas: &[f32]) {
     let next = people.iter().zip(areas).filter(|((t, _), _)| t.person.name != who).map(|(_, a)| *a).fold(0.0, f32::max);
     if most > 0.0 && most >= BIG_BY * next {
         people[at].1.insert(BIG.to_owned());
+    }
+}
+
+/// The mark of the last tile in a window. In Zoom that is whoever speaks, until someone else does:
+/// with everyone side by side only the order of the list changes, not the places on the screen.
+pub const LAST: &str = "~last";
+
+/// Gives the last tile of a window its mark; `people` are all its tiles in the window's order.
+pub fn mark_last(app: App, people: &mut [(Tile, BTreeSet<String>)]) {
+    if let (App::Zoom, Some((_, marks))) = (app, people.last_mut()) {
+        marks.insert(LAST.to_owned());
     }
 }
 
@@ -197,6 +210,22 @@ impl Tree {
             i += 1;
         }
         out
+    }
+
+    /// The part under one element, as a tree of its own.
+    pub fn part(&self, from: usize) -> Self {
+        let mut out = Self::default();
+        let mut new: BTreeMap<usize, usize> = BTreeMap::new();
+        for id in self.under(from) {
+            let parent = self.nodes[id].parent.and_then(|p| new.get(&p).copied());
+            new.insert(id, out.add(parent, self.nodes[id].clone()));
+        }
+        out
+    }
+
+    /// How many elements are above this one.
+    pub fn depth(&self, id: usize) -> usize {
+        std::iter::successors(self.nodes[id].parent, |p| self.nodes[*p].parent).count()
     }
 }
 

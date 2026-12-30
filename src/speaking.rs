@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::callview::LAST;
 use crate::voices::Turn;
 
 pub mod watch;
@@ -134,7 +135,7 @@ impl Lights {
         let to = self.moments.partition_point(|m| m.at_ms <= end_ms + LAG_MS as u64);
         let part = &self.moments[from..to.max(from)];
         let steps = (end_ms.saturating_sub(start_ms) / STEP_MS).max(1);
-        known.iter().find_map(|(mark, late_ms)| {
+        known.iter().filter(|(mark, _)| mark != LAST || self.has_moved(mark)).find_map(|(mark, late_ms)| {
             let on = self.on(mark, part);
             let first = start_ms.saturating_add_signed(*late_ms) / STEP_MS;
             let mut by: BTreeMap<usize, f32> = BTreeMap::new();
@@ -145,6 +146,15 @@ impl Lights {
             let (person, most) = by.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
             (most >= 0.7 * all && most >= 0.4 * steps as f32).then(|| self.people[person].as_str())
         })
+    }
+
+    /// Whether `mark` was ever on someone else, or on nobody. There is always a last tile, so one
+    /// that has stayed the same all along may only be how the window is laid out.
+    fn has_moved(&self, mark: &str) -> bool {
+        let Some(id) = self.mark_at.get(mark) else { return false };
+        let mut on = self.moments.iter().map(|m| m.tiles.iter().find(|(_, l)| self.looks[*l].contains(id)).map(|(p, _)| *p));
+        let first = on.next();
+        on.any(|now| Some(now) != first)
     }
 
     /// For each step of time, who shows `mark` and how much that says (their weights add to 1).
