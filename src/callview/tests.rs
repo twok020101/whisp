@@ -44,13 +44,7 @@ fn window(text: &str) -> Tree {
 
 /// The part of a window under one element, as the reader fetches it again.
 fn part(tree: &Tree, from: usize) -> Tree {
-    let mut out = Tree::default();
-    let mut new: BTreeMap<usize, usize> = BTreeMap::new();
-    for id in tree.under(from) {
-        let parent = tree.nodes[id].parent.and_then(|p| new.get(&p).copied());
-        new.insert(id, out.add(parent, tree.nodes[id].clone()));
-    }
-    out
+    tree.part(from)
 }
 
 fn people(tiles: &[Tile]) -> Vec<(&str, bool, bool)> {
@@ -218,6 +212,145 @@ Window "Zoom Meeting"
     assert_eq!(people(&t), vec![("Alex Lee", true, true), ("Asha Verma", false, false), ("Rohan Das", true, false), ("Mei Lin", false, false)]);
     assert!(marks_of(&w, &t, "Asha Verma").contains("says:active speaker"));
     assert!(!marks_of(&w, &t, "Rohan Das").contains("says:active speaker"));
+}
+
+/// The Zoom app 7.2.5 with everyone side by side: nothing it says tells who speaks, but the last
+/// tile is theirs. In its other views the same person has a large tile too.
+#[test]
+fn zooms_last_tile_is_who_speaks() {
+    let w = window(
+        r#"
+Window #zm.meeting.window.main "Zoom Meeting"
+  TabGroup d"Alex Lee, No audio connected, Video off"
+    Image
+    Button d"Alex Lee"
+  TabGroup d"Rohan Das, Computer audio unmuted, Video off"
+    Image
+    Button d"Rohan Das"
+  TabGroup d"Asha Verma, Computer audio unmuted, Video off"
+    Image
+    Button d"Asha Verma"
+"#,
+    );
+    let mut t: Vec<_> = tiles(App::Zoom, &w, "Alex Lee").into_iter().map(|t| (t, BTreeSet::new())).collect();
+    assert_eq!(t.len(), 3);
+    assert!(t.iter().all(|(t, _)| w.depth(t.node) == 1));
+    mark_last(App::Meet, &mut t);
+    assert!(t.iter().all(|(_, marks)| marks.is_empty()), "only Zoom's order is known to say this");
+    mark_last(App::Zoom, &mut t);
+    let last: Vec<&str> = t.iter().filter(|(_, marks)| marks.contains(LAST)).map(|(t, _)| t.person.name.as_str()).collect();
+    assert_eq!(last, ["Asha Verma"]);
+}
+
+/// While someone shares their screen, the picture and its label are no tiles, and the buttons come
+/// after the last tile.
+#[test]
+fn zooms_last_tile_beside_a_shared_screen() {
+    let w = window(
+        r#"
+Window #zm.meeting.window.main "Zoom Meeting"
+  Unknown d"Share content"
+  TabGroup d"Alex Lee, No audio connected, Video off"
+  TabGroup d"Rohan Das, Computer audio unmuted, Video on"
+  TabGroup d"Mei Lin, Computer audio unmuted, Video off"
+  Splitter
+  Button #MeetingTopBarInfoButton d"Alex Lee's Zoom Meeting"
+  Unknown d"Meeting"
+  Unknown d"Asha Verma's screen, selected"
+"#,
+    );
+    let mut t: Vec<_> = tiles(App::Zoom, &w, "Alex Lee").into_iter().map(|t| (t, BTreeSet::new())).collect();
+    mark_last(App::Zoom, &mut t);
+    let seen: Vec<(&str, bool)> = t.iter().map(|(t, marks)| (t.person.name.as_str(), marks.contains(LAST))).collect();
+    assert_eq!(seen, [("Alex Lee", false), ("Rohan Das", false), ("Mei Lin", true)]);
+}
+
+/// Two talks held in the Zoom app with computer voices, in ms: the turns, and from when on whose
+/// tile was last. The first with one person large, the second with everyone side by side.
+type Turns = &'static [(&'static str, u64, u64)];
+type LastFrom = &'static [(&'static str, u64)];
+#[rustfmt::skip]
+const ZOOM_TALKS: [(Turns, LastFrom); 2] = [
+        (
+            &[
+                ("Asha Verma", 0, 2089), ("Rohan Das", 2262, 3963), ("Mei Lin", 2829, 3729), ("Asha Verma", 4790, 8139),
+                ("Rohan Das", 8882, 10578), ("Mei Lin", 11343, 14762), ("Asha Verma", 14925, 17705), ("Mei Lin", 18089, 20234),
+                ("Asha Verma", 20791, 24698), ("Mei Lin", 25535, 26742), ("Asha Verma", 27569, 29320), ("Rohan Das", 29577, 34539),
+                ("Mei Lin", 35205, 38690), ("Rohan Das", 39563, 42298), ("Asha Verma", 42773, 47014), ("Mei Lin", 47661, 52663),
+                ("Rohan Das", 53066, 57948), ("Mei Lin", 58369, 64191),
+            ],
+            &[
+                ("Asha Verma", 445), ("Rohan Das", 3350), ("Asha Verma", 6035), ("Rohan Das", 9505), ("Mei Lin", 12227),
+                ("Asha Verma", 15525), ("Mei Lin", 18434), ("Asha Verma", 21330), ("Mei Lin", 26003), ("Asha Verma", 28730),
+                ("Rohan Das", 31438), ("Mei Lin", 35698), ("Rohan Das", 39992), ("Asha Verma", 43305), ("Mei Lin", 48170),
+                ("Rohan Das", 53426), ("Mei Lin", 58902),
+            ],
+        ),
+        (
+            &[
+                ("Asha Verma", 0, 1640), ("Rohan Das", 2186, 6203), ("Asha Verma", 6534, 12386), ("Mei Lin", 8484, 9384),
+                ("Mei Lin", 13220, 15379), ("Rohan Das", 13939, 14839), ("Asha Verma", 15965, 20117), ("Rohan Das", 17349, 18249),
+                ("Rohan Das", 20495, 25316), ("Mei Lin", 25592, 30806), ("Rohan Das", 31635, 36397), ("Asha Verma", 36731, 39199),
+                ("Mei Lin", 39976, 41620), ("Rohan Das", 42188, 44351), ("Mei Lin", 44883, 49213), ("Rohan Das", 49973, 51644),
+                ("Mei Lin", 52485, 54880), ("Rohan Das", 55863, 60870),
+            ],
+            &[
+                ("Asha Verma", 616), ("Rohan Das", 3253), ("Asha Verma", 6986), ("Mei Lin", 9961), ("Asha Verma", 12761),
+                ("Mei Lin", 15583), ("Rohan Das", 18216), ("Mei Lin", 26333), ("Rohan Das", 32219), ("Asha Verma", 37149),
+                ("Mei Lin", 40413), ("Rohan Das", 43266), ("Mei Lin", 45909), ("Rohan Das", 50466), ("Mei Lin", 53486),
+                ("Rohan Das", 56514),
+            ],
+        ),
+];
+
+#[test]
+fn a_real_zoom_call_by_its_last_tile() {
+    use crate::speaking::{decide, other_hands, Lights, Tile as Lit};
+    use crate::voices::Turn;
+    let names = ["Asha Verma", "Rohan Das", "Mei Lin"];
+    let known = Learnt::default().known(App::Zoom);
+    for (i, (talk, last_from)) in ZOOM_TALKS.iter().enumerate() {
+        for first in [0, 100, 200, 300] {
+            let mut lights = Lights::default();
+            for at in (first..68_000).step_by(400) {
+                let last = last_from.iter().rev().find(|(_, from)| *from <= at).map_or("Mei Lin", |(name, _)| *name);
+                let tile = |name: &&str| Lit { name: (*name).to_owned(), marks: (*name == last).then(|| LAST.to_owned()).into_iter().collect() };
+                lights.push(at, &names.iter().map(tile).collect::<Vec<_>>());
+            }
+            let turns: Vec<Turn> =
+                talk.iter().map(|(n, start_ms, end_ms)| Turn { start_ms: *start_ms, end_ms: *end_ms, speaker: names.iter().position(|m| m == n).unwrap() }).collect();
+            let live: Vec<Option<bool>> = turns.iter().map(|t| lights.who(t.start_ms, t.end_ms, &known).map(|who| who == names[t.speaker])).collect();
+            let right = live.iter().filter(|l| **l == Some(true)).count();
+            let wrong = live.iter().filter(|l| **l == Some(false)).count();
+            // Wrong only where two people talk over each other: a window has one last tile.
+            assert!(right >= [17, 13][i] && wrong <= [1, 2][i], "talk {i}, looks from {first}: {live:?}");
+            let found = lights.find(&turns, |m| known.iter().any(|(k, _)| k == m)).expect("a mark");
+            assert_eq!(found.mark, LAST);
+            let (voices, per_turn) = lights.evidence(&turns, &found);
+            assert!(other_hands(&turns, &voices, &per_turn).is_empty(), "talk {i}, looks from {first}");
+            // In the second, Asha is talked over so much that her name is right but not sure.
+            for (v, name) in names.iter().enumerate() {
+                assert!(decide(&voices[&v]).is_some_and(|n| n.name == *name && (n.sure || i == 1)), "talk {i}: {voices:?}");
+            }
+        }
+    }
+}
+
+/// There is a last tile even when Zoom's order says nothing, so one that never changes names nobody.
+#[test]
+fn a_last_tile_that_never_changes_names_nobody() {
+    use crate::speaking::{Lights, Tile as Lit};
+    let known = Learnt::default().known(App::Zoom);
+    let look = |last: &str| ["Asha Verma", "Rohan Das"].map(|name| Lit { name: name.to_owned(), marks: (name == last).then(|| LAST.to_owned()).into_iter().collect() });
+    let mut lights = Lights::default();
+    for at in (0..20_000).step_by(400) {
+        lights.push(at, &look("Rohan Das"));
+    }
+    assert_eq!(lights.who(10_000, 14_000, &known), None);
+    for at in (20_000..30_000).step_by(400) {
+        lights.push(at, &look("Asha Verma"));
+    }
+    assert_eq!(lights.who(22_000, 26_000, &known), Some("Asha Verma"));
 }
 
 const MEET: &str = r#"
@@ -544,6 +677,168 @@ fn a_real_meet_call_by_its_lights() {
             assert!(other_hands(&turns, &voices, &per_turn).is_empty(), "talk {i}, cameras {cameras:?}");
             for (v, (name, ..)) in talk.iter().enumerate() {
                 assert!(decide(&voices[&v]).is_some_and(|n| n.name == *name && n.sure), "talk {i}, cameras {cameras:?}: {voices:?}");
+            }
+        }
+    }
+}
+
+/// Tiles as a guest sees them, everyone's camera off: real ones, with other names and shorter
+/// class lists. Rohan speaks. The own tile has no outline.
+const TEAMS_GUEST: &str = r#"
+WebArea "Meeting | Microsoft Teams"
+  Group
+    MenuItem "Copy link"
+      Group
+        StaticText v"Copy link"
+  Button #microphone-button "Unmute mic"
+  Button #hangup-button "Leave"
+  Group %LandmarkMain "Shared content view"
+    Group
+      MenuItem "Mei Lin Unverified"
+        Group .___1jy157x
+          Group .fui-Primitive .bkg_MeiLin
+            Group %EmptyGroup
+              Image d"/svg+xml;base64"
+            Group
+              Group
+                StaticText v"Mei Lin"
+              Group %EmptyGroup "Unverified" d"Unverified"
+            Group %EmptyGroup .fui-Flex .___1ikhnuj .f1429bq1
+      MenuItem "Rohan Das Unverified"
+        Group .___1jy157x
+          Group .fui-Primitive .bkg_RohanDas
+            Group
+              Group
+                StaticText v"Rohan Das"
+              Group %EmptyGroup "Unverified" d"Unverified"
+            Group %EmptyGroup .fui-Flex .vdi-frame-occlusion .___lrjjjw0
+      MenuItem "Asha Verma"
+        Group .___1jy157x
+          Group .fui-Primitive .bkg_AshaVerma
+            Group
+              Group
+                StaticText v"Asha Verma"
+            Group %EmptyGroup .fui-Flex .___1ikhnuj .f1429bq1
+      MenuItem "Alex Lee"
+        Group .___1jy157x
+          Group .fui-Primitive .bkg_AlexLee
+            Group
+              Group
+                StaticText v"Alex Lee"
+      MenuItem "More options"
+        Image d"More"
+"#;
+
+#[test]
+fn a_guests_view_of_teams() {
+    let w = window(TEAMS_GUEST);
+    let t = tiles(App::TeamsWeb, &w, "Alex Lee");
+    assert_eq!(people(&t), vec![("Mei Lin", false, false), ("Rohan Das", false, false), ("Asha Verma", false, false), ("Alex Lee", false, true)]);
+    assert!(t.iter().all(|t| !t.mute_known));
+    let ring = "class:vdi-frame-occlusion";
+    assert!(marks_of(&w, &t, "Rohan Das").contains(ring) && !marks_of(&w, &t, "Mei Lin").contains(ring));
+    for t in &t {
+        assert_eq!(again(App::TeamsWeb, &part(&w, t.node), t).as_ref(), Some(t));
+        let kept = marks(&part(&w, t.node), &t.person.name);
+        assert!(!kept.iter().any(|m| m.contains("bkg_")), "a class with their name in it: {kept:?}");
+    }
+    assert_eq!(again(App::TeamsWeb, &part(&w, t[0].node), &t[1]), None, "the tile is someone else's now");
+}
+
+/// The same call as its host sees it.
+#[test]
+fn a_hosts_view_of_teams() {
+    let w = window(
+        r#"
+WebArea "Meeting | Microsoft Teams"
+  Group %LandmarkMain
+    MenuItem "Myself video, Asha Verma, Unmuted, Has context menu"
+      Group
+        StaticText v"Asha Verma"
+    MenuItem "Rohan Das (Guest), Context menu is available"
+      Group
+        StaticText v"Rohan Das"
+    MenuItem "Alex Lee (Guest), muted, Context menu is available"
+      Group
+        StaticText v"Alex Lee"
+"#,
+    );
+    let t = tiles(App::TeamsWeb, &w, "Asha Verma");
+    assert_eq!(people(&t), vec![("Asha Verma", false, true), ("Rohan Das", false, false), ("Alex Lee", true, false)]);
+    assert!(t.iter().all(|t| t.mute_known));
+}
+
+/// Two talks held in a real Teams call with computer voices, in ms: who spoke, from when to when,
+/// and from when to when the ring was on their tile.
+type RingTurn = (&'static str, u64, u64, u64, u64);
+const TEAMS_TALKS: [&[RingTurn]; 2] = [
+    &[
+        ("Asha Verma", 0, 2089, 1172, 4200),
+        ("Rohan Das", 2262, 3963, 3185, 6222),
+        ("Mei Lin", 2829, 3729, 4205, 6225),
+        ("Asha Verma", 4790, 8139, 6222, 10246),
+        ("Rohan Das", 8882, 10578, 10239, 13258),
+        ("Mei Lin", 11343, 14762, 12252, 17277),
+        ("Asha Verma", 14925, 17705, 16272, 20295),
+        ("Mei Lin", 18089, 20234, 19288, 22305),
+        ("Asha Verma", 20791, 24698, 21300, 27320),
+        ("Mei Lin", 25535, 26742, 26315, 29335),
+        ("Asha Verma", 27569, 29320, 28326, 31345),
+        ("Rohan Das", 29577, 34539, 30340, 36366),
+        ("Mei Lin", 35205, 38690, 36371, 41390),
+        ("Rohan Das", 39563, 42298, 40385, 44411),
+        ("Asha Verma", 42773, 47014, 43402, 49436),
+        ("Mei Lin", 47661, 52663, 48428, 55471),
+        ("Rohan Das", 53066, 57948, 54458, 60499),
+        ("Mei Lin", 58369, 64191, 59487, 66691),
+    ],
+    &[
+        ("Asha Verma", 0, 1640, 1305, 4323),
+        ("Rohan Das", 2186, 6203, 3320, 8340),
+        ("Asha Verma", 6534, 12386, 7335, 14377),
+        ("Mei Lin", 8484, 9384, 9347, 11358),
+        ("Mei Lin", 13220, 15379, 14383, 17419),
+        ("Rohan Das", 13939, 14839, 15388, 17415),
+        ("Asha Verma", 15965, 20117, 17415, 22456),
+        ("Rohan Das", 17349, 18249, 18430, 20441),
+        ("Rohan Das", 20495, 25316, 21446, 27480),
+        ("Mei Lin", 25592, 30806, 26471, 33505),
+        ("Rohan Das", 31635, 36397, 32495, 38523),
+        ("Asha Verma", 36731, 39199, 37516, 41542),
+        ("Mei Lin", 39976, 41620, 40536, 43562),
+        ("Rohan Das", 42188, 44351, 43559, 46572),
+        ("Mei Lin", 44883, 49213, 45570, 51584),
+        ("Rohan Das", 49973, 51644, 50579, 53599),
+        ("Mei Lin", 52485, 54880, 53604, 57617),
+        ("Rohan Das", 55863, 60870, 56612, 63370),
+    ],
+];
+
+#[test]
+fn a_real_teams_call_by_its_rings() {
+    use crate::speaking::{decide, other_hands, Lights, Tile as Lit};
+    use crate::voices::Turn;
+    let names = ["Asha Verma", "Rohan Das", "Mei Lin"];
+    let known = Learnt::default().known(App::TeamsWeb);
+    for (i, talk) in TEAMS_TALKS.iter().enumerate() {
+        // Whenever the looks fall.
+        for first in [0, 100, 200, 300] {
+            let mut lights = Lights::default();
+            for at in (first..68_000).step_by(400) {
+                let lit = |name: &str| talk.iter().any(|(n, _, _, on, off)| *n == name && (*on..*off).contains(&at));
+                let tile = |name: &&str| Lit { name: (*name).to_owned(), marks: lit(name).then(|| "class:vdi-frame-occlusion".to_owned()).into_iter().collect() };
+                lights.push(at, &names.iter().map(tile).collect::<Vec<_>>());
+            }
+            let turns: Vec<Turn> =
+                talk.iter().map(|(n, start_ms, end_ms, ..)| Turn { start_ms: *start_ms, end_ms: *end_ms, speaker: names.iter().position(|m| m == n).unwrap() }).collect();
+            let live: Vec<Option<bool>> = turns.iter().map(|t| lights.who(t.start_ms, t.end_ms, &known).map(|who| who == names[t.speaker])).collect();
+            let right = live.iter().filter(|l| **l == Some(true)).count();
+            assert!(!live.contains(&Some(false)) && right >= 14, "talk {i}, looks from {first}: {live:?}");
+            let found = lights.find(&turns, |m| known.iter().any(|(k, _)| k == m)).expect("a mark");
+            let (voices, per_turn) = lights.evidence(&turns, &found);
+            assert!(other_hands(&turns, &voices, &per_turn).is_empty(), "talk {i}, looks from {first}");
+            for (v, name) in names.iter().enumerate() {
+                assert!(decide(&voices[&v]).is_some_and(|n| n.name == *name && n.sure), "talk {i}: {voices:?}");
             }
         }
     }

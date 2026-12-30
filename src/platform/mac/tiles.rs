@@ -54,6 +54,9 @@ pub struct CallTiles {
     /// Where they were found. macOS lists only the windows of the desktop you are on, and a
     /// browser only the tab in front, but what was found before can still be read.
     parts: Vec<Element>,
+    /// The windows people were found in, where the order of the tiles counts: how deep the tiles
+    /// are, and whether macOS lists the window now.
+    ordered: Vec<(Element, usize, bool)>,
     next_scan: Instant,
     sight: Sight,
     /// Browsers asked to describe their pages, to be told when that is no longer needed.
@@ -62,19 +65,20 @@ pub struct CallTiles {
 
 impl CallTiles {
     pub fn new(app: App, me: &str) -> Self {
-        Self { app, me: me.to_owned(), reader: Reader::new(), held: Vec::new(), parts: Vec::new(), next_scan: Instant::now(), sight: Sight::Nobody, asked: Vec::new() }
+        Self { app, me: me.to_owned(), reader: Reader::new(), held: Vec::new(), parts: Vec::new(), ordered: Vec::new(), next_scan: Instant::now(), sight: Sight::Nobody, asked: Vec::new() }
     }
 
     /// Everyone in the call and what their tile looks like now.
     pub fn read(&mut self) -> Reading {
         if !super::accessibility_trusted(false) {
             self.held.clear();
+            self.ordered.clear();
             return Reading::nothing(Sight::NotAllowed);
         }
         if Instant::now() >= self.next_scan {
             self.scan();
         }
-        let people = self.look();
+        let people = if self.app == App::Zoom { self.look_in_order() } else { self.look() };
         if people.len() < self.held.len().min(MAX_TILES) {
             // A tile went, or is someone else's now.
             self.next_scan = self.next_scan.min(Instant::now() + SCAN_AGAIN / 2);
@@ -101,6 +105,29 @@ impl CallTiles {
         people
     }
 
+    /// Zoom's tiles, read from the window down to them: which one is last says who speaks.
+    fn look_in_order(&self) -> Vec<(Tile, std::collections::BTreeSet<String>)> {
+        let mut all = Vec::new();
+        for (window, depth, shown) in &self.ordered {
+            let Some(Grabbed { tree, elements, whole }) = self.reader.grab(window, MAX_NODES, *depth, Instant::now() + Duration::from_millis(700)) else { continue };
+            let (mut people, areas): (Vec<_>, Vec<_>) = callview::tiles(self.app, &tree, &self.me)
+                .into_iter()
+                .map(|mut tile| {
+                    tile.person.muted &= *shown || !tile.person.me;
+                    let marks = callview::marks(&tree.part(tile.node), &tile.person.name);
+                    let area = area(&elements[tile.node]);
+                    ((tile, marks), area)
+                })
+                .unzip();
+            callview::mark_biggest(&mut people, &areas);
+            if whole {
+                callview::mark_last(self.app, &mut people);
+            }
+            all.extend(people);
+        }
+        all
+    }
+
     fn scan(&mut self) {
         let from = Instant::now();
         self.sight = Sight::Shut;
@@ -114,6 +141,7 @@ impl CallTiles {
             }
         }
         self.held.clear();
+        self.ordered.clear();
         for (i, part) in parts.into_iter().enumerate() {
             let Some(Grabbed { tree, elements, .. }) = self.reader.grab(&part, MAX_NODES, MAX_DEPTH, Instant::now() + WINDOW_BUDGET) else { continue };
             if self.sight == Sight::Shut {
@@ -123,6 +151,8 @@ impl CallTiles {
             if tiles.is_empty() {
                 continue;
             }
+            let depth = tiles.iter().map(|t| tree.depth(t.node)).max().unwrap_or(0);
+            self.ordered.push((retained(&part), depth, i < shown));
             let mut elements: Vec<Option<Element>> = elements.into_iter().map(Some).collect();
             self.held.extend(tiles.into_iter().filter_map(|tile| Some(Held { element: elements[tile.node].take()?, tile, shown: i < shown })));
             self.parts.push(part);
