@@ -660,7 +660,9 @@ for quicker short dictations. CI builds and tests on Apple Silicon, Linux and Wi
 On GitHub: **Actions → CI and release → Run workflow** on `main`, with *release* set to `patch`,
 `minor`, `major` or a version like `0.3.0`. The run bumps `Cargo.toml` and `Cargo.lock`, commits
 "Release X.Y.Z" to `main`, tags `vX.Y.Z` and ships it. From a terminal:
-`gh workflow run release.yml -f release=patch`.
+`gh workflow run release.yml -f release=patch`. With `-f at=2027-01-01T00:00+05:30` everything is built
+and sent to npm first, and the release goes public at that time. Notes written in
+`.github/releases/X.Y.Z.md` go on the release page, above GitHub's own list of changes.
 
 (Pushing a tag yourself still works: bump `version` in `Cargo.toml`, commit, then
 `git tag v0.3.0 && git push origin v0.3.0`.)

@@ -26,12 +26,18 @@ on:
         description: "Release a new version: patch, minor, major or e.g. 0.3.0 (empty = only build)"
         required: false
         default: ""
+      at:
+        description: "With a release: go public at this time, e.g. 2027-01-01T00:00+05:30, at most 6 hours ahead (empty = when it is ready)"
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # A release has a group of its own: a push to main cancels what runs in main's, and a release may
+  # wait for hours.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ inputs.release && '-release' || '' }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && !inputs.release }}
 
 jobs:
@@ -48,6 +54,7 @@ jobs:
       - id: v
         env:
           WANT: ${{ inputs.release }}
+          AT: ${{ inputs.at }}
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
@@ -59,6 +66,10 @@ jobs:
             exit 0
           fi
           [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Release from main only"; exit 1; }
+          if [[ -n "$AT" ]]; then
+            at="$(date -d "$AT" +%s)" || { echo "::error::\"$AT\" is not a time"; exit 1; }
+            (( at - $(date +%s) < 6 * 3600 )) || { echo "::error::$AT is more than 6 hours away, and a job can't run longer"; exit 1; }
+          fi
           have="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           IFS=. read -r ma mi pa <<< "$have"
           case "$WANT" in
@@ -315,13 +326,19 @@ jobs:
           P12_PASSWORD: ${{ secrets.WHISP_SIGN_P12_PASSWORD }}
         run: npm/sign-archives.sh dist/*.tar.gz dist/*.zip
       - name: GitHub release
+        # A draft, which only the repository's own people see. It goes public in the next step.
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --generate-notes --verify-tag
+          notes=".github/releases/$VERSION.md"   # written by hand, above GitHub's own list; may be missing
+          [ -f "$notes" ] && own=(--notes-file "$notes") || own=()
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --generate-notes --verify-tag "${own[@]}"
           gh release upload "$TAG" dist/*.tar.gz dist/*.zip dist/*.sig dist/*.metallib.bz2 --clobber
-      - name: Publish to npm
+      - name: Publish to npm, and the GitHub release
         # Authenticates through npm trusted publishing (OIDC); no token is stored.
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AT: ${{ inputs.at }}
         run: |
           npm install -g npm@12.2.3
           v="$VERSION"
@@ -386,4 +403,11 @@ jobs:
           [ ${#args[@]} = 0 ] || npm pkg delete "${args[@]}"
           npm pkg set --json os="[$(IFS=,; echo "${systems[*]}")]"
           npm pkg set version="$v" $(node -p "Object.keys(require('./package.json').optionalDependencies).map((n) => 'optionalDependencies.' + n + '=$v').join(' ')")
+          # Everything is in place. whisp-cli is what people install and what updates go by.
+          if [ -n "$AT" ]; then
+            at="$(date -d "$AT" +%s)"
+            echo "Ready; going public at $AT"
+            while left=$((at - $(date +%s))); [ "$left" -gt 0 ]; do sleep $((left < 60 ? left : 60)); done
+          fi
+          gh release edit "$TAG" --draft=false --latest
           publish
